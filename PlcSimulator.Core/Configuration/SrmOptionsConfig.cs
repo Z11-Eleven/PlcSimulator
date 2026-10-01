@@ -43,6 +43,8 @@ public sealed class SrmOptionsConfig
 
     public int JitterMs { get; set; } = 200;
 
+    public SrmInteractionConfig Interaction { get; set; } = new();
+
     /// <summary>站台号 → 动作点。对应数据库 stationpoint 的 "1271,2;1273,3;" 形式。</summary>
     public Dictionary<string, int> StationPoints { get; set; } = new(StringComparer.Ordinal);
 
@@ -70,6 +72,11 @@ public sealed class SrmOptionsConfig
 
     /// <summary>初值是否带火警。用于在没有 WCS 时造避让场景。</summary>
     public bool FireAlarm { get; set; }
+}
+
+public sealed class SrmInteractionConfig
+{
+    public bool Enabled { get; set; }
 }
 
 /// <summary>堆垛机的一个位置（动作点 + 巷道排层深）。</summary>

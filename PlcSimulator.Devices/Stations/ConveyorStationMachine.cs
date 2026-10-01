@@ -1,6 +1,7 @@
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Faults;
 using PlcSimulator.Core.Protocols;
+using PlcSimulator.Core.Interactions;
 using PlcSimulator.Devices.Topology;
 
 namespace PlcSimulator.Devices.Stations;
@@ -60,6 +61,40 @@ public sealed class ConveyorStationMachine
     /// 标志保持为真——此时它表示「站上是别人送来的、等 WCS 处置的货」。
     /// </summary>
     private bool _cargoStays;
+    private bool _awaitingSrmDispatch;
+    private ushort _srmIncomingTask;
+    private ushort _srmIncomingTarget;
+
+    /// <summary>只能在本站引擎线程执行，不自动转发交接货物。</summary>
+    public HandoffResult TryHandoff(DeviceHandoffRequest request)
+    {
+        if (_manual || _state == StationState.Fault || _simulation.Initial.Fault)
+        {
+            return HandoffResult.Wait("站台手动或故障");
+        }
+        if (request.Operation == HandoffOperation.Pick)
+        {
+            if (_state != StationState.Loaded) { return HandoffResult.Wait("取货站台尚未有货待命"); }
+            SetLoaded(false);
+            RaiseChanged($"堆垛机 {request.DeviceId} 货叉{request.ForkNo} 取货交接完成，站台已清空");
+        }
+        else
+        {
+            if (_state != StationState.Idle) { return HandoffResult.Wait("放货站台被占用或正在作业"); }
+            ClearCargo();
+            _autoForward = false;
+            _cargoStays = true;
+            _activeTaskNum = 1000;
+            _station.WriteOutgoingU16("tasknum", 1000);
+            WriteHandshake(0);
+            _clearWaitMs = 0;
+            _srmIncomingTask = _station.ReadIncomingU16("tasknum");
+            _srmIncomingTarget = _station.ReadIncomingU16("to");
+            _awaitingSrmDispatch = true;
+            Transition(StationState.Loaded, $"堆垛机 {request.DeviceId} 货叉{request.ForkNo} 放货交接完成，任务号 1000，等待 WCS");
+        }
+        return HandoffResult.Done;
+    }
 
     // 在途货物的内容，进入 Transferring 时记录，送达时写入目标站台
     private ushort _cargoTaskNum;
@@ -209,6 +244,7 @@ public sealed class ConveyorStationMachine
             return;
         }
 
+        _awaitingSrmDispatch = false;
         _autoForward = false;
         _cargoStays = false;
         ClearCargo();
@@ -271,6 +307,7 @@ public sealed class ConveyorStationMachine
     /// <summary>把站台复位成配置初值（含手/自动，手动状态不会保留）。</summary>
     public void Reset()
     {
+        _awaitingSrmDispatch = false;
         StationInitializer.Apply(_station.Device, _station);
         _activeTaskNum = 0;
         _clearWaitMs = 0;
@@ -293,6 +330,7 @@ public sealed class ConveyorStationMachine
         string fromStationNo,
         string toStationNo)
     {
+        _awaitingSrmDispatch = false;
         _station.AcceptCargo(taskNum, barcode, goodsType, fromStationNo, toStationNo);
 
         // 随货的这几项直接记在内存里。寄存器那份是按**读布局**写的，而回读走的是写布局——
@@ -336,6 +374,16 @@ public sealed class ConveyorStationMachine
     private void TryAcceptTask()
     {
         ushort taskNum = _station.ReadIncomingU16("tasknum");
+
+        if (_awaitingSrmDispatch)
+        {
+            ushort target = _station.ReadIncomingU16("to");
+            if (taskNum == 0 || target == 0
+                || target.ToString() == _station.StationNo || _stationLookup?.Invoke(target.ToString()) == this
+                || (taskNum == _srmIncomingTask && target == _srmIncomingTarget)) { return; }
+            _awaitingSrmDispatch = false;
+            _cargoStays = false;
+        }
 
         if (taskNum == 0)
         {

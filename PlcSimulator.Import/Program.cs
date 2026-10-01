@@ -32,6 +32,7 @@ for (int i = 0; i < args.Length; i++)
                 : throw new ArgumentException("--transport 只能为 Socket 或 S7。");
             break;
         case "--loopback-ips": options.UseLoopbackIps = true; break;
+        case "--enable-device-interaction": options.EnableDeviceInteraction = true; break;
         case "--loopback-start-ip" when i + 1 < args.Length:
             options.LoopbackStartIp = args[++i];
             break;
@@ -188,6 +189,7 @@ static void PrintUsage()
     Console.WriteLine("      --protocol-type <协议>  对接协议（决定各字段的字节偏移），默认 NTI");
     Console.WriteLine("      --delay <ms>         模拟动作延时，默认 3000");
     Console.WriteLine("      --jitter <ms>        动作抖动，默认 200");
+    Console.WriteLine("      --enable-device-interaction  堆垛机启用站台交接（默认关闭）");
     Console.WriteLine("      --value-is-byte      把 value/signaltype 当字节解释");
     Console.WriteLine("      --value-is-register  把 value/signaltype 当寄存器解释（默认）");
     Console.WriteLine();

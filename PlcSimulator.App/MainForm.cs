@@ -1,6 +1,7 @@
 using PlcSimulator.App.Conveyor;
 using PlcSimulator.App.Shared;
 using PlcSimulator.App.Srm;
+using PlcSimulator.Hosting;
 
 namespace PlcSimulator.App;
 
@@ -22,6 +23,7 @@ internal sealed class MainForm : Form
     private const int ColumnPath = 4;
 
     private readonly AppSettings _settings = AppSettings.Load();
+    private readonly DeviceInteractionCoordinator _interactionCoordinator = new();
     private readonly System.Windows.Forms.Timer _uiTimer = new();
 
     private readonly ToolStrip _toolStrip = new();
@@ -214,7 +216,7 @@ internal sealed class MainForm : Form
             return false;
         }
 
-        if (!SessionFactory.TryLoad(configPath, out SimulatorSession session, out string failure))
+        if (!SessionFactory.TryLoad(configPath, out SimulatorSession session, out string failure, _interactionCoordinator))
         {
             MessageBox.Show(this, failure, "配置错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
             SetStatus("配置加载失败");

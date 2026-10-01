@@ -29,6 +29,7 @@ internal sealed class ConfigImportView : UserControl
     private readonly Label _transportLabel = new() { Text = "通讯方式", AutoSize = true };
     private readonly ComboBox _transport = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly CheckBox _loopback = new() { Text = "每台使用独立回环 IP", AutoSize = true, Checked = true };
+    private readonly CheckBox _interaction = new() { Text = "启用设备交互（等待输送机交接）", AutoSize = true };
     private readonly Label _loopbackStartLabel = new() { Text = "起始回环 IP", AutoSize = true };
     private readonly TextBox _loopbackStart = new() { Text = "127.0.0.1" };
     private readonly Label _travelLabel = new() { Text = "行走延时 (ms)", AutoSize = true };
@@ -123,7 +124,7 @@ internal sealed class ConfigImportView : UserControl
             _outputLabel, _outputPath, _browseOutput,
             _ipLabel, _ipOverride, _portLabel, _port, _protocolTypeLabel, _protocolType,
             _delayLabel, _delay, _jitterLabel, _jitter, _unitLabel, _valueUnit,
-            _hint, _generate,
+            _hint, _generate, _interaction,
         })
         {
             _form.Controls.Add(control);
@@ -163,6 +164,7 @@ internal sealed class ConfigImportView : UserControl
 
     private void UpdateDeviceKind()
     {
+        _interaction.Visible = IsSrm;
         bool s7 = IsSrm && _transport.SelectedItem?.ToString() == "S7";
         foreach (Control control in new Control[] { _transportLabel, _transport, _loopback, _travelLabel, _travel })
         {
@@ -267,6 +269,12 @@ internal sealed class ConfigImportView : UserControl
                 _valueUnit.SetBounds(x, y, 210, 24);
             }
             y += RowHeight + 4;
+
+            if (IsSrm)
+            {
+                _interaction.Location = new Point(Pad, y);
+                y += RowHeight;
+            }
 
             if (IsSrm && _transport.SelectedItem?.ToString() == "S7")
             {
@@ -411,6 +419,7 @@ internal sealed class ConfigImportView : UserControl
             UseLoopbackIps = IsSrm && _loopback.Checked,
             LoopbackStartIp = _loopbackStart.Text.Trim(),
             TravelDelayMs = (int)_travel.Value,
+            EnableDeviceInteraction = IsSrm && _interaction.Checked,
             S7 = new()
             {
                 Port = (int)_port.Value, CommandPayloadOffset = _payload.SelectedIndex == 0 ? 2 : 0,

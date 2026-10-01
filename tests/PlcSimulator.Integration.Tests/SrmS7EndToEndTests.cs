@@ -12,6 +12,56 @@ namespace PlcSimulator.Integration.Tests;
 
 public class SrmS7EndToEndTests
 {
+    [Fact]
+    public async Task RackCycle_ActionPoint1_InteractionEnabled_CompletesWithoutConveyor()
+    {
+        var config = Config(0);
+        config.Devices[0].Srm!.Interaction.Enabled = true;
+        await using var host = SimulatorHost.Create(config);
+        await host.StartAsync();
+        using var client = await Client.ConnectAsync(config.Devices[0].S7!.Port);
+        Assert.Equal(0xFF, await client.WriteAsync(60, 0, Command(0, SrmCommandType.GetC, 12345, 1)));
+        byte[] pick = await WaitAsync(client, SrmFunctionReport.GetDone);
+        Assert.Equal(SrmForkStatusBits.Fork1, pick[8]);
+        Assert.Equal(1, pick[10]);
+        Assert.Equal(0xFF, await client.WriteAsync(60, 0, Command(0, SrmCommandType.PutC, 12345, 1)));
+        byte[] put = await WaitAsync(client, SrmFunctionReport.PutDone);
+        Assert.Equal(0, put[8]);
+        Assert.Equal(1, put[10]);
+    }
+
+    [Fact]
+    public async Task LinkedCycle_S7Commands_ConveyorClearsThenReports1000()
+    {
+        var coordinator = new DeviceInteractionCoordinator();
+        var srmConfig = Config(0);
+        var options = srmConfig.Devices[0].Srm!;
+        options.Interaction.Enabled = true;
+        options.StationPoints = new() { ["1271"] = 2, ["1273"] = 3 };
+        options.PickStations = ["1271"];
+        options.PutStations = ["1273"];
+        int conveyorPort = TestPorts.Next();
+        var conveyorConfig = TestConfigFactory.BuildConveyor(conveyorPort, "1271", "1273");
+        conveyorConfig.Devices[0].Stations[0].Simulation.Initial.Loaded = true;
+        conveyorConfig.Devices[0].Stations[0].Simulation.Initial.Barcode = "PICK";
+        conveyorConfig.Devices[0].Stations[1].Simulation.Initial.Barcode = "WCS-PUT";
+        await using var srm = SimulatorHost.Create(srmConfig, coordinator: coordinator);
+        await using var conveyor = SimulatorHost.Create(conveyorConfig, coordinator: coordinator);
+        await conveyor.StartAsync(); await srm.StartAsync();
+        using var client = await Client.ConnectAsync(srmConfig.Devices[0].S7!.Port);
+        Assert.Equal(0xFF, await client.WriteAsync(60, 0, Command(0, SrmCommandType.GetC, 12345, 2)));
+        await WaitAsync(client, SrmFunctionReport.GetDone);
+        Assert.False(conveyor.Engine.Find("1271")!.Snapshot().Loaded);
+        Assert.Equal(string.Empty, conveyor.Devices[0].Stations[0].ReadOutgoingAscii("barcode"));
+        Assert.Equal(0xFF, await client.WriteAsync(60, 0, Command(0, SrmCommandType.PutC, 12345, 3)));
+        await WaitAsync(client, SrmFunctionReport.PutDone);
+        using var modbus = new MiniWcsClient("127.0.0.1", conveyorPort);
+        byte[] bytes = modbus.ReadBytes(15, 30);
+        Assert.Equal(1000, BinaryPrimitives.ReadUInt16BigEndian(bytes));
+        Assert.True(conveyor.Engine.Find("1273")!.Snapshot().Loaded);
+        Assert.Equal("WCS-PUT", conveyor.Devices[0].Stations[1].ReadOutgoingAscii("barcode"));
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(2)]
