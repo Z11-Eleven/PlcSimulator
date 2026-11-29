@@ -25,7 +25,7 @@ public abstract class SimulatorWindowBase : Form
     private readonly ToolStripLabel _statusLabel = new("就绪");
     private readonly Panel _banner = new();
     private readonly Label _bannerLabel = new();
-    private readonly TabControl _tabs = new();
+    private readonly ThemedTabControl _tabs = new();
     private readonly FrameLogView _frameView = new();
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _runLabel = new("已停止");
@@ -56,6 +56,7 @@ public abstract class SimulatorWindowBase : Form
 
         Session.Reloaded += OnSessionReloaded;
         Session.Logged += OnSessionLogged;
+        UiTheme.Changed += OnThemeChanged;
 
         _uiTimer.Interval = UiRefreshMs;
         _uiTimer.Tick += OnUiTick;
@@ -126,7 +127,23 @@ public abstract class SimulatorWindowBase : Form
         }
 
         UpdateRunState();
+        ApplyTheme();
         _uiTimer.Start();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UiTheme.ApplyWindowChrome(this);
+    }
+
+    /// <summary>响应全局主题切换；子类覆盖后可刷新自定义语义色。</summary>
+    protected virtual void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        UiTheme.Banner(_banner, _bannerLabel);
+        _frameView.ApplyTheme();
+        UpdateRunState();
     }
 
     /// <summary>
@@ -148,6 +165,7 @@ public abstract class SimulatorWindowBase : Form
     {
         Session.Reloaded -= OnSessionReloaded;
         Session.Logged -= OnSessionLogged;
+        UiTheme.Changed -= OnThemeChanged;
         base.OnFormClosed(e);
     }
 
@@ -167,13 +185,11 @@ public abstract class SimulatorWindowBase : Form
 
         _banner.Dock = DockStyle.Top;
         _banner.Height = 34;
-        _banner.BackColor = Color.FromArgb(255, 243, 205);
         _banner.Padding = new Padding(10, 0, 10, 0);
         _banner.Visible = false;
 
         _bannerLabel.Dock = DockStyle.Fill;
         _bannerLabel.TextAlign = ContentAlignment.MiddleLeft;
-        _bannerLabel.ForeColor = Color.FromArgb(120, 80, 0);
         _banner.Controls.Add(_bannerLabel);
 
         _tabs.Dock = DockStyle.Fill;
@@ -229,6 +245,15 @@ public abstract class SimulatorWindowBase : Form
         _runLabel.Text = running
             ? $"运行中（tick {Session.Host.Engine.TickInterval.TotalMilliseconds:F0} ms）"
             : "已停止";
+        _runLabel.ForeColor = running ? UiTheme.Colors.Ready.Fore : UiTheme.Colors.Muted;
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        if (!IsDisposed)
+        {
+            ApplyTheme();
+        }
     }
 
     private async void OnStartStopClick(object? sender, EventArgs e)

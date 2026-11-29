@@ -30,9 +30,12 @@ internal sealed class MainForm : Form
     private readonly ToolStripButton _startAllButton = new("全部启动");
     private readonly ToolStripButton _stopAllButton = new("全部停止");
     private readonly ToolStripButton _generateConfigButton = new("配置生成…");
+    private readonly ToolStripDropDownButton _settingsButton = new("设置");
+    private readonly ToolStripMenuItem _appearanceMenu = new("外观");
+    private readonly List<ToolStripMenuItem> _themeMenuItems = [];
     private readonly ToolStripLabel _statusLabel = new("未加载配置");
 
-    private readonly ListView _overview = new();
+    private readonly ThemedListView _overview = new();
 
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _summaryLabel = new();
@@ -58,7 +61,10 @@ internal sealed class MainForm : Form
         Size = new Size(1180, 620);
         StartPosition = FormStartPosition.CenterScreen;
 
+        UiTheme.Select(UiTheme.ParseOrDefault(_settings.Theme));
         BuildLayout();
+        ApplyTheme();
+        UiTheme.Changed += OnThemeChanged;
         LoadInitialConfigurations(configPaths);
 
         _uiTimer.Interval = UiRefreshMs;
@@ -119,8 +125,22 @@ internal sealed class MainForm : Form
         base.OnFormClosing(e);
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UiTheme.ApplyWindowChrome(this);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        UiTheme.Changed -= OnThemeChanged;
+        base.OnFormClosed(e);
+    }
+
     private void BuildLayout()
     {
+        BuildAppearanceMenu();
+
         _toolStrip.GripStyle = ToolStripGripStyle.Hidden;
         _toolStrip.Items.Add(_startAllButton);
         _toolStrip.Items.Add(_stopAllButton);
@@ -129,6 +149,8 @@ internal sealed class MainForm : Form
         _toolStrip.Items.Add(_closeConfigButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_generateConfigButton);
+        _toolStrip.Items.Add(new ToolStripSeparator());
+        _toolStrip.Items.Add(_settingsButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_statusLabel);
 
@@ -143,7 +165,6 @@ internal sealed class MainForm : Form
         _overview.FullRowSelect = true;
         _overview.MultiSelect = false;
         _overview.HideSelection = false;
-        _overview.GridLines = true;
 
         _overview.Columns.Add("配置", 220);
         _overview.Columns.Add("构成", 200);
@@ -296,7 +317,11 @@ internal sealed class MainForm : Form
 
         foreach (SimulatorSession session in _configs)
         {
-            var item = new ListViewItem(session.DisplayName) { Tag = session };
+            var item = new ListViewItem(session.DisplayName)
+            {
+                Tag = session,
+                UseItemStyleForSubItems = false,
+            };
             item.SubItems.Add(session.DeviceSummary);
             item.SubItems.Add(session.IsRunning ? "运行中" : "已停止");
             item.SubItems.Add(session.LogRevision.ToString());
@@ -320,6 +345,7 @@ internal sealed class MainForm : Form
             }
 
             SetSubItem(item, ColumnState, session.IsRunning ? "运行中" : "已停止");
+            ApplyOverviewStateStyle(item.SubItems[ColumnState], session.IsRunning);
             SetSubItem(item, ColumnFrames, session.LogRevision.ToString());
         }
 
@@ -332,6 +358,63 @@ internal sealed class MainForm : Form
         _summaryLabel.Text = hasAny
             ? $"{_configs.Count} 份配置，{running} 份运行中"
             : "未加载配置";
+    }
+
+    private static void ApplyOverviewStateStyle(ListViewItem.ListViewSubItem subItem, bool running)
+    {
+        Color back = running ? UiTheme.Colors.Ready.Back : Color.Empty;
+        Color fore = running ? UiTheme.Colors.Ready.Fore : UiTheme.Colors.Muted;
+
+        if (subItem.BackColor != back)
+        {
+            subItem.BackColor = back;
+        }
+
+        if (subItem.ForeColor != fore)
+        {
+            subItem.ForeColor = fore;
+        }
+    }
+
+    private void BuildAppearanceMenu()
+    {
+        foreach (AppTheme theme in new[] { AppTheme.ClassicBlue, AppTheme.LightGreen, AppTheme.DarkWatch })
+        {
+            var item = new ToolStripMenuItem(UiTheme.DisplayName(theme)) { Tag = theme };
+            item.Click += (_, _) => SelectTheme(theme);
+            _themeMenuItems.Add(item);
+            _appearanceMenu.DropDownItems.Add(item);
+        }
+
+        _settingsButton.DropDownItems.Add(_appearanceMenu);
+    }
+
+    private void SelectTheme(AppTheme theme)
+    {
+        _settings.Theme = theme.ToString();
+        _settings.Save();
+        UiTheme.Select(theme);
+        SetStatus($"已切换外观：{UiTheme.DisplayName(theme)}");
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        if (!IsDisposed)
+        {
+            ApplyTheme();
+        }
+    }
+
+    private void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        foreach (ToolStripMenuItem item in _themeMenuItems)
+        {
+            item.Checked = item.Tag is AppTheme theme && theme == UiTheme.Current;
+        }
+
+        RefreshOverview();
+        _overview.Invalidate();
     }
 
     private static void SetSubItem(ListViewItem item, int index, string value)

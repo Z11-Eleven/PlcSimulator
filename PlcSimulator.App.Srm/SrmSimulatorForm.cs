@@ -31,4 +31,10 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
     }
 
     protected override void RefreshSession() => _stateView.UpdateMachines();
+
+    protected override void ApplyTheme()
+    {
+        base.ApplyTheme();
+        _stateView.ApplyTheme();
+    }
 }

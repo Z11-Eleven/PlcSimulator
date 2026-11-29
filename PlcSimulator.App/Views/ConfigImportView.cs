@@ -75,7 +75,6 @@ internal sealed class ConfigImportView : UserControl
     {
         Text = "「设备 IP 覆盖」留空表示用数据库 userid 字段里的地址",
         AutoSize = true,
-        ForeColor = Color.FromArgb(130, 130, 130),
     };
 
     private readonly Button _generate = new() { Text = "生成配置" };
@@ -98,7 +97,6 @@ internal sealed class ConfigImportView : UserControl
         _log.ReadOnly = true;
         _log.ScrollBars = ScrollBars.Both;
         _log.WordWrap = false;
-        _log.BackColor = Color.White;
         _log.Dock = DockStyle.Fill;
 
         _protocolType.Items.AddRange(["NTI", "CATL"]);
@@ -160,6 +158,13 @@ internal sealed class ConfigImportView : UserControl
 
     /// <summary>读回当前填的路径，供退出/生成后记录到设置里。</summary>
     public (string Csv, string Output) ReadPaths() => (_csvPath.Text, _outputPath.Text);
+
+    public void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        UiTheme.MutedLabel(_hint);
+        UiTheme.AccentButton(_generate);
+    }
 
     private void UpdateDeviceKind()
     {
