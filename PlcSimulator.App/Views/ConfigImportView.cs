@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using PlcSimulator.App.Shared;
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Core.Protocols;
 using PlcSimulator.Import;
 
 namespace PlcSimulator.App.Views;
@@ -45,6 +46,21 @@ internal sealed class ConfigImportView : UserControl
     private readonly NumericUpDown _statusLength = new() { Minimum = 23, Maximum = 171, Value = 74 };
     private readonly Label _alarmLengthLabel = new() { Text = "报警长度", AutoSize = true };
     private readonly NumericUpDown _alarmLength = new() { Minimum = 1, Maximum = 100, Value = 100 };
+    private readonly Label _readDbLabel = new() { Text = "读 DB", AutoSize = true };
+    private readonly NumericUpDown _readDb = new() { Minimum = 1, Maximum = 65535, Value = 1 };
+    private readonly Label _writeDbLabel = new() { Text = "写 DB(0共用)", AutoSize = true };
+    private readonly NumericUpDown _writeDb = new() { Minimum = 0, Maximum = 65535, Value = 0 };
+    private readonly Label _readDbOffsetLabel = new() { Text = "读偏移", AutoSize = true };
+    private readonly NumericUpDown _readDbOffset = new() { Minimum = 0, Maximum = 65535, Value = 0 };
+    private readonly Label _writeDbOffsetLabel = new() { Text = "写偏移", AutoSize = true };
+    private readonly NumericUpDown _writeDbOffset = new() { Minimum = 0, Maximum = 65535, Value = 0 };
+    private readonly Label _modbusCmdOffsetLabel = new() { Text = "指令字节偏移", AutoSize = true };
+    private readonly NumericUpDown _modbusCmdOffset = new() { Minimum = 0, Maximum = 65535, Value = 0 };
+    private readonly Label _modbusStatusOffsetLabel = new() { Text = "状态字节偏移", AutoSize = true };
+    private readonly NumericUpDown _modbusStatusOffset = new() { Minimum = 0, Maximum = 65535, Value = 100 };
+    private readonly Label _modbusAlarmOffsetLabel = new() { Text = "报警字节偏移", AutoSize = true };
+    private readonly NumericUpDown _modbusAlarmOffset = new() { Minimum = 0, Maximum = 65535, Value = 200 };
+    private readonly CheckBox _embedProtocol = new() { Text = "内嵌自定义协议到配置", AutoSize = true, Checked = true };
 
     private bool IsSrm => _kind.SelectedIndex == 1;
     private string SourceTable => IsSrm ? "wcs_equipmentinfo" : "wcs_opcitem";
@@ -81,16 +97,15 @@ internal sealed class ConfigImportView : UserControl
     private readonly Button _generate = new() { Text = "生成配置" };
 
     private bool _layingOut;
-    private bool _previousSrm;
-    private string _previousTransport = "Socket";
+    private bool _updatingControls;
+    private bool _previousSrm = true;
+    private string _previousTransport = string.Empty;
 
     public ConfigImportView()
     {
         Dock = DockStyle.Fill;
         _kind.Items.AddRange(["输送机", "堆垛机"]);
         _kind.SelectedIndex = 0;
-        _transport.Items.AddRange(["Socket", "S7"]);
-        _transport.SelectedIndex = 0;
         _payload.Items.AddRange(["26 字节（负载偏移 2）", "23 字节（负载偏移 0）"]);
         _payload.SelectedIndex = 0;
 
@@ -101,9 +116,6 @@ internal sealed class ConfigImportView : UserControl
         _log.BackColor = Color.White;
         _log.Dock = DockStyle.Fill;
 
-        _protocolType.Items.AddRange(["NTI", "CATL"]);
-        _protocolType.SelectedIndex = 0;
-
         _valueUnit.Items.AddRange(["寄存器（默认）", "字节"]);
         _valueUnit.SelectedIndex = 0;
 
@@ -113,15 +125,18 @@ internal sealed class ConfigImportView : UserControl
         _kind.SelectedIndexChanged += (_, _) => UpdateDeviceKind();
         _transport.SelectedIndexChanged += (_, _) => UpdateDeviceKind();
         _loopback.CheckedChanged += (_, _) => UpdateDeviceKind();
+        _protocolType.DropDown += (_, _) => RefreshProtocolChoices();
 
         foreach (Control control in new Control[]
         {
             _kindLabel, _kind, _transportLabel, _transport, _loopback, _loopbackStartLabel, _loopbackStart, _travelLabel, _travel,
             _commandDbLabel, _commandDb, _statusDbLabel, _statusDb, _alarmDbLabel, _alarmDb,
             _payloadLabel, _payload, _statusLengthLabel, _statusLength, _alarmLengthLabel, _alarmLength,
+            _readDbLabel, _readDb, _writeDbLabel, _writeDb, _readDbOffsetLabel, _readDbOffset, _writeDbOffsetLabel, _writeDbOffset,
+            _modbusCmdOffsetLabel, _modbusCmdOffset, _modbusStatusOffsetLabel, _modbusStatusOffset, _modbusAlarmOffsetLabel, _modbusAlarmOffset,
             _csvLabel, _csvPath, _browseCsv,
             _outputLabel, _outputPath, _browseOutput,
-            _ipLabel, _ipOverride, _portLabel, _port, _protocolTypeLabel, _protocolType,
+            _ipLabel, _ipOverride, _portLabel, _port, _protocolTypeLabel, _protocolType, _embedProtocol,
             _delayLabel, _delay, _jitterLabel, _jitter, _unitLabel, _valueUnit,
             _hint, _generate,
         })
@@ -161,34 +176,108 @@ internal sealed class ConfigImportView : UserControl
     /// <summary>读回当前填的路径，供退出/生成后记录到设置里。</summary>
     public (string Csv, string Output) ReadPaths() => (_csvPath.Text, _outputPath.Text);
 
+    private void RefreshProtocolChoices()
+    {
+        string? previous = _protocolType.SelectedItem?.ToString();
+        ProtocolDeviceKind kind = IsSrm ? ProtocolDeviceKind.Srm : ProtocolDeviceKind.Conveyor;
+        IReadOnlyList<ProtocolDefinition> protocols = ProtocolCatalog.ListAll(kind);
+
+        _protocolType.Items.Clear();
+        foreach (ProtocolDefinition p in protocols)
+        {
+            _protocolType.Items.Add(p.Name);
+        }
+
+        if (previous is not null && _protocolType.Items.Contains(previous))
+        {
+            _protocolType.SelectedItem = previous;
+        }
+        else if (_protocolType.Items.Count > 0)
+        {
+            _protocolType.SelectedIndex = 0;
+        }
+    }
+
     private void UpdateDeviceKind()
     {
-        bool s7 = IsSrm && _transport.SelectedItem?.ToString() == "S7";
-        foreach (Control control in new Control[] { _transportLabel, _transport, _loopback, _travelLabel, _travel })
+        if (_updatingControls)
         {
-            control.Visible = IsSrm;
+            return;
         }
-        foreach (Control control in new Control[] { _commandDbLabel, _commandDb, _statusDbLabel, _statusDb,
-            _alarmDbLabel, _alarmDb, _payloadLabel, _payload, _statusLengthLabel, _statusLength, _alarmLengthLabel, _alarmLength })
+
+        _updatingControls = true;
+        try
         {
-            control.Visible = s7;
+            if (IsSrm != _previousSrm)
+            {
+                _transport.Items.Clear();
+                if (IsSrm)
+                {
+                    _transport.Items.AddRange(["Socket", "S7", "Modbus"]);
+                }
+                else
+                {
+                    _transport.Items.AddRange(["Modbus", "S7"]);
+                }
+
+                _transport.SelectedIndex = 0;
+                RefreshProtocolChoices();
+            }
+
+            string transport = _transport.SelectedItem?.ToString() ?? (IsSrm ? "Socket" : "Modbus");
+            bool srmS7 = IsSrm && transport == "S7";
+            bool srmModbus = IsSrm && transport == "Modbus";
+            bool conveyorS7 = !IsSrm && transport == "S7";
+
+            foreach (Control control in new Control[] { _loopback, _travelLabel, _travel })
+            {
+                control.Visible = IsSrm;
+            }
+
+            _transportLabel.Visible = _transport.Visible = true;
+            _protocolTypeLabel.Visible = _protocolType.Visible = true;
+            _embedProtocol.Visible = true;
+
+            foreach (Control control in new Control[] { _commandDbLabel, _commandDb, _statusDbLabel, _statusDb,
+                _alarmDbLabel, _alarmDb, _payloadLabel, _payload, _statusLengthLabel, _statusLength, _alarmLengthLabel, _alarmLength })
+            {
+                control.Visible = srmS7;
+            }
+
+            foreach (Control control in new Control[] { _readDbLabel, _readDb, _writeDbLabel, _writeDb,
+                _readDbOffsetLabel, _readDbOffset, _writeDbOffsetLabel, _writeDbOffset })
+            {
+                control.Visible = conveyorS7;
+            }
+
+            foreach (Control control in new Control[] { _modbusCmdOffsetLabel, _modbusCmdOffset,
+                _modbusStatusOffsetLabel, _modbusStatusOffset, _modbusAlarmOffsetLabel, _modbusAlarmOffset })
+            {
+                control.Visible = srmModbus;
+            }
+
+            _unitLabel.Visible = _valueUnit.Visible = !IsSrm;
+            _portLabel.Visible = _port.Visible = !IsSrm || srmS7 || srmModbus;
+            _ipOverride.Enabled = !IsSrm || !_loopback.Checked;
+            _ipLabel.Visible = _ipOverride.Visible = !IsSrm || !_loopback.Checked;
+            _loopbackStartLabel.Visible = _loopbackStart.Visible = IsSrm && _loopback.Checked;
+
+            if (IsSrm != _previousSrm || transport != _previousTransport)
+            {
+                _port.Value = (srmS7 || conveyorS7) ? 102 : 502;
+            }
+
+            _previousSrm = IsSrm;
+            _previousTransport = transport;
+            _hint.Text = IsSrm
+                ? "导入 wcs_equipmentinfo；支持 Socket、S7 或 Modbus 传输，支持内置与自定义协议。"
+                : "导入 wcs_opcitem；设备 IP 覆盖留空时使用 userid，支持 Modbus 或 S7 传输。";
         }
-        _protocolTypeLabel.Visible = _protocolType.Visible = !IsSrm;
-        _unitLabel.Visible = _valueUnit.Visible = !IsSrm;
-        _portLabel.Visible = _port.Visible = !IsSrm || s7;
-        _ipOverride.Enabled = !IsSrm || !_loopback.Checked;
-        _ipLabel.Visible = _ipOverride.Visible = !IsSrm || !_loopback.Checked;
-        _loopbackStartLabel.Visible = _loopbackStart.Visible = IsSrm && _loopback.Checked;
-        string transport = _transport.SelectedItem?.ToString() ?? "Socket";
-        if (IsSrm != _previousSrm || transport != _previousTransport)
+        finally
         {
-            _port.Value = IsSrm ? 102 : 502;
+            _updatingControls = false;
         }
-        _previousSrm = IsSrm;
-        _previousTransport = transport;
-        _hint.Text = IsSrm
-            ? "导入 wcs_equipmentinfo；S7 原数据沿用指令/状态 DB 和长度，报警 DB 使用填写值。"
-            : "导入 wcs_opcitem；设备 IP 覆盖留空时使用 userid。";
+
         LayoutForm();
     }
 
@@ -219,11 +308,11 @@ internal sealed class ConfigImportView : UserControl
             int y = Pad;
             int kindX = Pad;
             MoveLabel(_kindLabel, ref kindX, y);
-            _kind.SetBounds(kindX, y, 120, 24);
-            kindX += 140;
+            _kind.SetBounds(kindX, y, 110, 24);
+            kindX += 126;
             MoveLabel(_transportLabel, ref kindX, y);
             _transport.SetBounds(kindX, y, 100, 24);
-            _loopback.Location = new Point(kindX + 120, y + 3);
+            _loopback.Location = new Point(kindX + 116, y + 3);
             y += RowHeight;
 
             PlacePathRow(_csvLabel, _csvPath, _browseCsv, y, inputX, textWidth, browseX);
@@ -236,16 +325,17 @@ internal sealed class ConfigImportView : UserControl
             int x = Pad;
             bool useLoopback = IsSrm && _loopback.Checked;
             MoveLabel(useLoopback ? _loopbackStartLabel : _ipLabel, ref x, y);
-            (useLoopback ? _loopbackStart : _ipOverride).SetBounds(x, y, 150, 24);
-            x += 150 + 18;
-            MoveLabel(_portLabel, ref x, y);
-            _port.SetBounds(x, y, 70, 24);
-            x += 70 + 18;
-            if (!IsSrm)
+            (useLoopback ? _loopbackStart : _ipOverride).SetBounds(x, y, 145, 24);
+            x += 145 + 14;
+            if (_port.Visible)
             {
-                MoveLabel(_protocolTypeLabel, ref x, y);
-                _protocolType.SetBounds(x, y, 90, 24);
+                MoveLabel(_portLabel, ref x, y);
+                _port.SetBounds(x, y, 68, 24);
+                x += 68 + 14;
             }
+
+            MoveLabel(_protocolTypeLabel, ref x, y);
+            _protocolType.SetBounds(x, y, 145, 24);
             y += RowHeight;
 
             // 动作延时 / 抖动 / value 单位
@@ -264,11 +354,12 @@ internal sealed class ConfigImportView : UserControl
             else
             {
                 MoveLabel(_unitLabel, ref x, y);
-                _valueUnit.SetBounds(x, y, 210, 24);
+                _valueUnit.SetBounds(x, y, 180, 24);
             }
             y += RowHeight + 4;
 
-            if (IsSrm && _transport.SelectedItem?.ToString() == "S7")
+            string transport = _transport.SelectedItem?.ToString() ?? string.Empty;
+            if (IsSrm && transport == "S7")
             {
                 x = Pad;
                 MoveLabel(_commandDbLabel, ref x, y);
@@ -287,8 +378,33 @@ internal sealed class ConfigImportView : UserControl
                 _alarmLength.SetBounds(x, y, 70, 24);
                 y += RowHeight;
             }
+            else if (!IsSrm && transport == "S7")
+            {
+                x = Pad;
+                MoveLabel(_readDbLabel, ref x, y);
+                _readDb.SetBounds(x, y, 66, 24); x += 80;
+                MoveLabel(_readDbOffsetLabel, ref x, y);
+                _readDbOffset.SetBounds(x, y, 66, 24); x += 80;
+                MoveLabel(_writeDbLabel, ref x, y);
+                _writeDb.SetBounds(x, y, 66, 24); x += 80;
+                MoveLabel(_writeDbOffsetLabel, ref x, y);
+                _writeDbOffset.SetBounds(x, y, 66, 24);
+                y += RowHeight;
+            }
+            else if (IsSrm && transport == "Modbus")
+            {
+                x = Pad;
+                MoveLabel(_modbusCmdOffsetLabel, ref x, y);
+                _modbusCmdOffset.SetBounds(x, y, 72, 24); x += 88;
+                MoveLabel(_modbusStatusOffsetLabel, ref x, y);
+                _modbusStatusOffset.SetBounds(x, y, 72, 24); x += 88;
+                MoveLabel(_modbusAlarmOffsetLabel, ref x, y);
+                _modbusAlarmOffset.SetBounds(x, y, 72, 24);
+                y += RowHeight;
+            }
 
             _generate.SetBounds(Pad + LabelWidth, y, 110, 26);
+            _embedProtocol.Location = new Point(Pad + LabelWidth + 124, y + 3);
             y += 34;
 
             _hint.Location = new Point(Pad + LabelWidth, y);
@@ -396,18 +512,23 @@ internal sealed class ConfigImportView : UserControl
             return;
         }
 
+        string transport = _transport.SelectedItem?.ToString() ?? (IsSrm ? "Socket" : "Modbus");
+        string selectedProtocol = _protocolType.SelectedItem?.ToString() ?? (IsSrm ? "SRM" : "NTI");
         var options = new ImportOptions
         {
             InputPath = csvPath,
             OutputPath = outputPath,
             IpOverride = string.IsNullOrWhiteSpace(_ipOverride.Text) ? null : _ipOverride.Text.Trim(),
             Port = (int)_port.Value,
-            ProtocolType = _protocolType.SelectedItem?.ToString() ?? "NTI",
+            ProtocolType = IsSrm ? "NTI" : selectedProtocol,
+            SrmProtocolType = IsSrm ? selectedProtocol : "SRM",
+            ConveyorTransport = IsSrm ? "Modbus" : transport,
+            SrmTransport = IsSrm ? transport : "Socket",
+            EmbedCustomProtocol = _embedProtocol.Checked,
             ActionDelayMs = (int)_delay.Value,
             JitterMs = (int)_jitter.Value,
             ValueIsRegister = _valueUnit.SelectedIndex == 0,
             DeviceKind = IsSrm ? ImportDeviceKind.Srm : ImportDeviceKind.Conveyor,
-            SrmTransport = _transport.SelectedItem?.ToString() ?? "Socket",
             UseLoopbackIps = IsSrm && _loopback.Checked,
             LoopbackStartIp = _loopbackStart.Text.Trim(),
             TravelDelayMs = (int)_travel.Value,
@@ -418,6 +539,20 @@ internal sealed class ConfigImportView : UserControl
                 Status = new() { DbNumber = (int)_statusDb.Value },
                 Alarm = new() { DbNumber = (int)_alarmDb.Value },
                 StatusLength = (int)_statusLength.Value, AlarmLength = (int)_alarmLength.Value,
+            },
+            S7Conveyor = new()
+            {
+                Port = (int)_port.Value,
+                ReadDbNumber = (int)_readDb.Value,
+                ReadDbByteOffset = (int)_readDbOffset.Value,
+                WriteDbNumber = _writeDb.Value == 0 ? null : (int)_writeDb.Value,
+                WriteDbByteOffset = (int)_writeDbOffset.Value,
+            },
+            ModbusSrm = new()
+            {
+                CommandByteOffset = (int)_modbusCmdOffset.Value,
+                StatusByteOffset = (int)_modbusStatusOffset.Value,
+                AlarmByteOffset = (int)_modbusAlarmOffset.Value,
             },
         };
         if (options.UseLoopbackIps)
@@ -434,7 +569,9 @@ internal sealed class ConfigImportView : UserControl
             Log($"已读取 {table.Rows.Count} 行。");
 
             SimulatorConfig config = ConfigBuilder.Build(table, options, out List<string> notes);
-            ConfigLoadResult validation = ConfigLoader.Validate(config);
+            ConfigLoadResult validation = ConfigLoader.Validate(
+                config,
+                Path.GetDirectoryName(Path.GetFullPath(outputPath)));
             if (!validation.IsValid)
             {
                 throw new InvalidDataException(string.Join("；", validation.Errors));

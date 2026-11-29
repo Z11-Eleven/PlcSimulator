@@ -7,10 +7,7 @@ namespace PlcSimulator.App.Conveyor;
 
 /// <summary>
 /// 点位监视表：逐字段显示每个站台的当前值，可直接改值（相当于代替 WCS 下发）。
-/// <para>
-/// 行数随点位数增长（全量导入时可达上万行），因此使用虚拟模式：
-/// 只对可见行取值，并且只刷新被写入过的行（依赖数据区的脏区追踪），而不是遍历全表。
-/// </para>
+/// 支持连续切片、离散字节（ByteIndices）、位字段（Bit）以及只读组合视图（IsViewOnly）。
 /// </summary>
 public sealed class PointMonitorView : UserControl
 {
@@ -36,6 +33,8 @@ public sealed class PointMonitorView : UserControl
         ["ack"] = "回执",
         ["autoManual"] = "手自动",
         ["fault"] = "故障",
+        ["loaded"] = "载货",
+        ["auto"] = "自动",
     };
 
     private readonly BufferedDataGridView _grid = new();
@@ -65,12 +64,12 @@ public sealed class PointMonitorView : UserControl
         {
             foreach (StationRuntime station in device.Stations)
             {
-                foreach (FieldDescriptor field in station.EnumerateFields())
+                foreach (ProtocolFieldConfig field in station.EnumerateProtocolFields())
                 {
-                    _allRows.Add(new PointRow(device, station, field, IsReadField(device, field)));
+                    bool isReadField = device.ProtocolDefinition.TryGetField("read", field.Name, out _);
+                    _allRows.Add(new PointRow(device, station, field, isReadField));
                 }
             }
-
         }
 
         ApplyFilter();
@@ -107,8 +106,12 @@ public sealed class PointMonitorView : UserControl
 
         foreach (DeviceRange range in _deviceRanges)
         {
-            List<(int Start, int End)> dirty = range.Device.Space.TakeDirtyRanges();
-            if (dirty.Count == 0)
+            List<(int Start, int End)> readDirty = range.Device.Space.TakeDirtyRanges();
+            List<(int Start, int End)> writeDirty = ReferenceEquals(range.Device.WriteSpace, range.Device.Space)
+                ? readDirty
+                : range.Device.WriteSpace.TakeDirtyRanges();
+
+            if (readDirty.Count == 0 && writeDirty.Count == 0)
             {
                 continue;
             }
@@ -119,10 +122,25 @@ public sealed class PointMonitorView : UserControl
             for (int index = range.RowStart; index < end; index++)
             {
                 PointRow row = _rows[index];
-                int fieldStart = row.Station.ByteOffset + row.Field.ByteOffset;
-                int fieldEnd = fieldStart + Math.Max(1, row.Field.SizeInBytes);
+                bool dirty = false;
 
-                if (Overlaps(dirty, fieldStart, fieldEnd))
+                if (row.IsReadField)
+                {
+                    dirty = OverlapsField(readDirty, row.Station.ByteOffset, row.Field);
+                }
+                else
+                {
+                    dirty = OverlapsField(writeDirty, row.Station.WriteByteOffset, row.Field);
+                }
+
+                if (!dirty
+                    && row.IsReadField
+                    && row.Device.ProtocolDefinition.TryGetFieldWithFallback("write", row.Field.Name, out ProtocolFieldConfig writeField, out _))
+                {
+                    dirty = OverlapsField(writeDirty, row.Station.WriteByteOffset, writeField);
+                }
+
+                if (dirty)
                 {
                     _lastChanged[row] = now;
                     _grid.InvalidateRow(index);
@@ -137,24 +155,72 @@ public sealed class PointMonitorView : UserControl
         _grid.Invalidate();
     }
 
-    private static bool Overlaps(List<(int Start, int End)> ranges, int start, int end)
+    private static bool OverlapsField(List<(int Start, int End)> ranges, int stationBaseOffset, ProtocolFieldConfig field)
     {
-        foreach ((int rangeStart, int rangeEnd) in ranges)
+        if (ranges.Count == 0)
         {
-            if (rangeStart < end && rangeEnd > start)
+            return false;
+        }
+
+        foreach (int relByte in field.ResolvePhysicalByteOffsets())
+        {
+            int abs = stationBaseOffset + relByte;
+            foreach ((int rangeStart, int rangeEnd) in ranges)
             {
-                return true;
+                if (rangeStart <= abs && rangeEnd > abs)
+                {
+                    return true;
+                }
             }
         }
 
         return false;
     }
 
-    private static bool IsReadField(DeviceRuntime device, FieldDescriptor field)
-        => device.ProtocolTemplate.TryGetReadField(field.Name, out _);
+    private static string DisplayName(ProtocolFieldConfig field)
+    {
+        if (!string.IsNullOrWhiteSpace(field.DisplayName)
+            && !string.Equals(field.DisplayName, field.Name, StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{field.DisplayName}（{field.Name}）";
+        }
 
-    private static string DisplayName(FieldDescriptor field)
-        => FieldDisplayNames.TryGetValue(field.Name, out string? name) ? $"{name}（{field.Name}）" : field.Name;
+        return FieldDisplayNames.TryGetValue(field.Name, out string? name)
+            ? $"{name}（{field.Name}）"
+            : field.Name;
+    }
+
+    private static string FormatOffset(PointRow row)
+    {
+        int baseOffset = row.IsReadField ? row.Station.ByteOffset : row.Station.WriteByteOffset;
+        ProtocolFieldConfig field = row.Field;
+
+        string bytePart = field.ByteIndices is { Count: > 0 } indices
+            ? $"{baseOffset}+[{string.Join(",", indices)}]"
+            : (baseOffset + field.ByteOffset).ToString();
+
+        if (field.DataType == FieldKind.Bit && field.BitIndex is int bit)
+        {
+            return $"{bytePart} (bit {bit})";
+        }
+
+        return bytePart;
+    }
+
+    private static string FormatRegister(PointRow row)
+    {
+        int baseOffset = row.IsReadField ? row.Station.ByteOffset : row.Station.WriteByteOffset;
+        int firstRel = row.Field.ByteIndices is { Count: > 0 } indices ? indices[0] : row.Field.ByteOffset;
+        return ((baseOffset + firstRel) / 2).ToString();
+    }
+
+    private static string FormatKind(ProtocolFieldConfig field)
+    {
+        string type = field.DataType == FieldKind.Bit
+            ? $"Bit({field.BitContainer})"
+            : (field.DataType is FieldKind.Ascii or FieldKind.Hex ? $"{field.DataType}[{field.EffectiveSizeInBytes}]" : field.DataType.ToString());
+        return field.IsViewOnly ? $"{type} (只读视图)" : type;
+    }
 
     private void BuildGrid()
     {
@@ -170,9 +236,9 @@ public sealed class PointMonitorView : UserControl
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 100 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "站台", FillWeight = 60 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字段", FillWeight = 150 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字节偏移", FillWeight = 70 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字节偏移", FillWeight = 95 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "寄存器", FillWeight = 60 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", FillWeight = 60 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", FillWeight = 95 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前值（WCS 读到）", FillWeight = 150 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
@@ -209,9 +275,9 @@ public sealed class PointMonitorView : UserControl
                 ? $"{row.Station.StationNo}（共用 {row.Station.PrimaryStationNo}）"
                 : row.Station.StationNo,
             ColumnField => DisplayName(row.Field),
-            ColumnOffset => row.Station.ByteOffset + row.Field.ByteOffset,
-            ColumnRegister => (row.Station.ByteOffset + row.Field.ByteOffset) / 2,
-            ColumnKind => row.Field.Kind.ToString(),
+            ColumnOffset => FormatOffset(row),
+            ColumnRegister => FormatRegister(row),
+            ColumnKind => FormatKind(row.Field),
             ColumnValue => FormatValue(row),
             ColumnIncoming => FormatIncomingValue(row),
             ColumnChanged => _lastChanged.TryGetValue(row, out DateTime changed)
@@ -251,29 +317,11 @@ public sealed class PointMonitorView : UserControl
 
     private static string FormatValue(PointRow row)
     {
-        FieldDescriptor field = row.Field;
-
         try
         {
-            if (row.IsReadField)
-            {
-                return field.Kind switch
-                {
-                    FieldKind.Ascii => row.Station.ReadOutgoingAscii(field.Name),
-                    FieldKind.U8 => row.Station.ReadOutgoingU8(field.Name).ToString(),
-                    FieldKind.U16 => row.Station.ReadOutgoingU16(field.Name).ToString(),
-                    FieldKind.I16 => ((short)row.Station.ReadOutgoingU16(field.Name)).ToString(),
-                    _ => "-",
-                };
-            }
-
-            return field.Kind switch
-            {
-                FieldKind.Ascii => row.Station.ReadIncomingAscii(field.Name),
-                FieldKind.U8 => row.Station.ReadIncomingU8(field.Name).ToString(),
-                FieldKind.U16 => row.Station.ReadIncomingU16(field.Name).ToString(),
-                _ => "-",
-            };
+            return row.IsReadField
+                ? row.Station.ReadFieldText("read", row.Field)
+                : row.Station.ReadFieldText("write", row.Field);
         }
         catch (InvalidOperationException)
         {
@@ -283,25 +331,23 @@ public sealed class PointMonitorView : UserControl
 
     /// <summary>
     /// 状态机实际读到的值（写入侧口径）。与「当前值」（WCS 读到的值）不一致时会被高亮，
-    /// 提示两个口径对不上——字节序错位时就表现为这种差异。
+    /// 提示两个口径对不上——字节序错位或分块读写不同步时就表现为这种差异。
     /// </summary>
     private static string FormatIncomingValue(PointRow row)
     {
-        if (!row.Device.ProtocolTemplate.TryGetWriteField(row.Field.Name, out FieldDescriptor field))
+        if (!row.IsReadField)
+        {
+            return string.Empty;
+        }
+
+        if (!row.Device.ProtocolDefinition.TryGetFieldWithFallback("write", row.Field.Name, out ProtocolFieldConfig field, out _))
         {
             return string.Empty;
         }
 
         try
         {
-            return field.Kind switch
-            {
-                FieldKind.Ascii => row.Station.ReadIncomingAscii(field.Name),
-                FieldKind.U8 => row.Station.ReadIncomingU8(field.Name).ToString(),
-                FieldKind.U16 => row.Station.ReadIncomingU16(field.Name).ToString(),
-                FieldKind.I16 => ((short)row.Station.ReadIncomingU16(field.Name)).ToString(),
-                _ => string.Empty,
-            };
+            return row.Station.ReadFieldText("write", field);
         }
         catch (InvalidOperationException)
         {
@@ -311,33 +357,19 @@ public sealed class PointMonitorView : UserControl
 
     private static void ApplyValue(PointRow row, string text)
     {
-        FieldDescriptor field = row.Field;
+        if (row.Field.IsViewOnly)
+        {
+            throw new InvalidOperationException("该字段为只读组合视图，请直接修改对应的独立字节或位字段。");
+        }
 
         if (!row.IsReadField)
         {
             throw new InvalidOperationException("该字段属于 WCS 写入侧，请通过站台状态面板手动注入。");
         }
 
-        switch (field.Kind)
+        if (!row.Station.TryWriteFieldText("read", row.Field, text, out string error))
         {
-            case FieldKind.Ascii:
-                row.Station.WriteOutgoingAscii(field.Name, text);
-                break;
-
-            case FieldKind.U8:
-                row.Station.WriteOutgoingU8(field.Name, byte.Parse(text));
-                break;
-
-            case FieldKind.U16:
-                row.Station.WriteOutgoingU16(field.Name, ushort.Parse(text));
-                break;
-
-            case FieldKind.I16:
-                row.Station.WriteOutgoingU16(field.Name, unchecked((ushort)short.Parse(text)));
-                break;
-
-            default:
-                throw new InvalidOperationException($"暂不支持写入 {field.Kind} 类型。");
+            throw new InvalidOperationException(error);
         }
     }
 
@@ -352,14 +384,17 @@ public sealed class PointMonitorView : UserControl
         if (e.ColumnIndex is ColumnValue or ColumnIncoming)
         {
             PointRow row = _rows[e.RowIndex];
-            string readSide = FormatValue(row);
-            string writeSide = FormatIncomingValue(row);
-
-            if (writeSide.Length > 0 && !string.Equals(readSide, writeSide, StringComparison.Ordinal))
+            if (row.IsReadField)
             {
-                e.CellStyle.BackColor = Color.FromArgb(255, 224, 178);
-                e.CellStyle.ForeColor = Color.FromArgb(150, 40, 0);
-                return;
+                string readSide = FormatValue(row);
+                string writeSide = FormatIncomingValue(row);
+
+                if (writeSide.Length > 0 && !string.Equals(readSide, writeSide, StringComparison.Ordinal))
+                {
+                    e.CellStyle.BackColor = Color.FromArgb(255, 224, 178);
+                    e.CellStyle.ForeColor = Color.FromArgb(150, 40, 0);
+                    return;
+                }
             }
         }
 
@@ -377,6 +412,6 @@ public sealed class PointMonitorView : UserControl
     private sealed record PointRow(
         DeviceRuntime Device,
         StationRuntime Station,
-        FieldDescriptor Field,
+        ProtocolFieldConfig Field,
         bool IsReadField);
 }

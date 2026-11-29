@@ -1,3 +1,6 @@
+using System.Globalization;
+using PlcSimulator.Core.ByteOrder;
+
 namespace PlcSimulator.Core.Protocols;
 
 /// <summary>
@@ -129,5 +132,294 @@ public static class SrmFrames
     {
         buffer[offset] = (byte)(value >> 8);
         buffer[offset + 1] = (byte)(value & 0xFF);
+    }
+
+    // ---- 数据驱动（自定义协议）编解码 ----
+
+    public static bool TryParseCommand(
+        ProtocolDefinition protocol,
+        ReadOnlySpan<byte> frame,
+        out SrmRuntimeCommand command,
+        ByteOrderPolicy? devicePolicy = null)
+    {
+        ArgumentNullException.ThrowIfNull(protocol);
+        command = default;
+
+        int payloadOffset = protocol.GetArea("command")?.PayloadOffset ?? 0;
+        if (frame.Length < payloadOffset)
+        {
+            return false;
+        }
+
+        return TryParseCommandPayload(protocol, frame[payloadOffset..], out command, devicePolicy);
+    }
+
+    public static bool TryParseCommandPayload(
+        ProtocolDefinition protocol,
+        ReadOnlySpan<byte> payload,
+        out SrmRuntimeCommand command,
+        ByteOrderPolicy? devicePolicy = null)
+    {
+        ArgumentNullException.ThrowIfNull(protocol);
+        command = default;
+
+        int required = protocol.GetAreaRequiredBytes("command");
+        if (payload.Length < required)
+        {
+            return false;
+        }
+
+        SrmSemanticsConfig srm = protocol.SrmSemantics ?? new SrmSemanticsConfig();
+
+        command = new SrmRuntimeCommand(
+            Fork1TaskNum: ReadCode(protocol, "command", srm.CommandFork1TaskField, payload, devicePolicy),
+            Fork2TaskNum: ReadCode(protocol, "command", srm.CommandFork2TaskField, payload, devicePolicy),
+            CommandType: ReadInt(protocol, "command", srm.CommandTypeField, payload, devicePolicy),
+            ForkNo: ReadInt(protocol, "command", srm.CommandForkNoField, payload, devicePolicy),
+            Fork1GoodsType: ReadInt(protocol, "command", srm.CommandFork1GoodsTypeField, payload, devicePolicy),
+            Fork2GoodsType: ReadInt(protocol, "command", srm.CommandFork2GoodsTypeField, payload, devicePolicy),
+            ActionPoint: ReadInt(protocol, "command", srm.CommandActionPointField, payload, devicePolicy),
+            Aisle: ReadInt(protocol, "command", srm.CommandAisleField, payload, devicePolicy),
+            Row: ReadInt(protocol, "command", srm.CommandRowField, payload, devicePolicy),
+            Column: ReadInt(protocol, "command", srm.CommandColumnField, payload, devicePolicy),
+            Cell: ReadInt(protocol, "command", srm.CommandCellField, payload, devicePolicy),
+            Level: ReadInt(protocol, "command", srm.CommandLevelField, payload, devicePolicy),
+            Depth: ReadInt(protocol, "command", srm.CommandDepthField, payload, devicePolicy),
+            FireFlag: ReadFlagOrInt(protocol, "command", srm.CommandFireFlagField, payload, devicePolicy),
+            Face1: ReadInt(protocol, "command", srm.CommandFace1Field, payload, devicePolicy),
+            Face2: ReadInt(protocol, "command", srm.CommandFace2Field, payload, devicePolicy));
+
+        return true;
+    }
+
+    public static void BuildCommandFrame(
+        ProtocolDefinition protocol,
+        in SrmRuntimeCommand command,
+        Span<byte> destination,
+        ByteOrderPolicy? devicePolicy = null)
+    {
+        ArgumentNullException.ThrowIfNull(protocol);
+
+        int payloadOffset = protocol.GetArea("command")?.PayloadOffset ?? 0;
+        int required = Math.Max(1, protocol.GetAreaRequiredBytes("command"));
+        int minFrameLength = payloadOffset + required;
+
+        if (destination.Length < minFrameLength)
+        {
+            throw new ArgumentException(
+                $"指令帧至少需要 {minFrameLength} 字节，实际 {destination.Length} 字节。",
+                nameof(destination));
+        }
+
+        destination[..minFrameLength].Clear();
+        BuildCommandPayload(protocol, command, destination[payloadOffset..], devicePolicy);
+    }
+
+    public static void BuildCommandPayload(
+        ProtocolDefinition protocol,
+        in SrmRuntimeCommand command,
+        Span<byte> destination,
+        ByteOrderPolicy? devicePolicy = null)
+    {
+        ArgumentNullException.ThrowIfNull(protocol);
+
+        int required = protocol.GetAreaRequiredBytes("command");
+        if (destination.Length < required)
+        {
+            throw new ArgumentException(
+                $"指令负载至少需要 {required} 字节，实际 {destination.Length} 字节。",
+                nameof(destination));
+        }
+
+        SrmSemanticsConfig srm = protocol.SrmSemantics ?? new SrmSemanticsConfig();
+
+        WriteCode(protocol, "command", srm.CommandFork1TaskField, destination, command.Fork1TaskNum, devicePolicy);
+        WriteCode(protocol, "command", srm.CommandFork2TaskField, destination, command.Fork2TaskNum, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandTypeField, destination, command.CommandType, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandForkNoField, destination, command.ForkNo, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandFork1GoodsTypeField, destination, command.Fork1GoodsType, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandFork2GoodsTypeField, destination, command.Fork2GoodsType, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandActionPointField, destination, command.ActionPoint, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandAisleField, destination, command.Aisle, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandRowField, destination, command.Row, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandColumnField, destination, command.Column, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandCellField, destination, command.Cell, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandLevelField, destination, command.Level, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandDepthField, destination, command.Depth, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandFireFlagField, destination, command.FireFlag, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandFace1Field, destination, command.Face1, devicePolicy);
+        WriteInt(protocol, "command", srm.CommandFace2Field, destination, command.Face2, devicePolicy);
+    }
+
+    public static void WriteStatus(
+        ProtocolDefinition protocol,
+        Span<byte> destination,
+        in SrmRuntimeStatus values,
+        ByteOrderPolicy? devicePolicy = null)
+    {
+        ArgumentNullException.ThrowIfNull(protocol);
+
+        int required = protocol.GetAreaRequiredBytes("status");
+        if (destination.Length < required)
+        {
+            throw new ArgumentException(
+                $"状态区至少需要 {required} 字节，实际 {destination.Length} 字节。",
+                nameof(destination));
+        }
+
+        SrmSemanticsConfig srm = protocol.SrmSemantics ?? new SrmSemanticsConfig();
+
+        WriteCode(protocol, "status", srm.StatusFork1TaskField, destination, values.Fork1TaskNum, devicePolicy);
+        WriteCode(protocol, "status", srm.StatusFork2TaskField, destination, values.Fork2TaskNum, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusReportField, destination, values.FunctionReport, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusModeField, destination, values.FunctionMode, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusForkStatusField, destination, values.ForkStatus, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusActiveForkField, destination, values.ActiveFork, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusActionPointField, destination, values.ActionPoint, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusAisleField, destination, values.Aisle, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusRowField, destination, values.Row, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusColumnField, destination, values.Column, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusCellField, destination, values.Cell, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusLevelField, destination, values.Level, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusDepthField, destination, values.Depth, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusPhotoField, destination, values.PhotoSensor, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusFace1Field, destination, values.Face1, devicePolicy);
+        WriteInt(protocol, "status", srm.StatusFace2Field, destination, values.Face2, devicePolicy);
+
+        WriteFlagOrInt(protocol, "status", srm.StatusFireField, destination, values.FireAlarm != 0, values.FireAlarm, devicePolicy);
+        WriteOptionalFlag(protocol, "status", srm.StatusModeAutoField, destination, values.Auto, devicePolicy);
+        WriteOptionalFlag(protocol, "status", srm.StatusModeManualField, destination, values.Manual, devicePolicy);
+        WriteOptionalFlag(protocol, "status", srm.StatusModeReadyField, destination, values.Ready, devicePolicy);
+        WriteOptionalFlag(protocol, "status", srm.StatusModeFaultField, destination, values.Fault, devicePolicy);
+        WriteOptionalFlag(protocol, "status", srm.StatusFork1LoadedField, destination, values.Fork1Loaded, devicePolicy);
+        WriteOptionalFlag(protocol, "status", srm.StatusFork2LoadedField, destination, values.Fork2Loaded, devicePolicy);
+    }
+
+    private static int ReadInt(
+        ProtocolDefinition protocol,
+        string area,
+        string? fieldName,
+        ReadOnlySpan<byte> payload,
+        ByteOrderPolicy? devicePolicy)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !protocol.TryGetField(area, fieldName, out ProtocolFieldConfig field))
+        {
+            return 0;
+        }
+
+        return FieldCodec.TryReadInt64(payload, field, devicePolicy, out long value) ? (int)value : 0;
+    }
+
+    private static int ReadFlagOrInt(
+        ProtocolDefinition protocol,
+        string area,
+        string? fieldName,
+        ReadOnlySpan<byte> payload,
+        ByteOrderPolicy? devicePolicy)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !protocol.TryGetField(area, fieldName, out ProtocolFieldConfig field))
+        {
+            return 0;
+        }
+
+        if (field.DataType == FieldKind.Bit || field.TrueValue.HasValue || field.FalseValue.HasValue)
+        {
+            return FieldCodec.TryReadFlag(payload, field, devicePolicy, out bool flag) && flag ? 1 : 0;
+        }
+
+        return FieldCodec.TryReadInt64(payload, field, devicePolicy, out long value) ? (int)value : 0;
+    }
+
+    private static string ReadCode(
+        ProtocolDefinition protocol,
+        string area,
+        string? fieldName,
+        ReadOnlySpan<byte> payload,
+        ByteOrderPolicy? devicePolicy)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !protocol.TryGetField(area, fieldName, out ProtocolFieldConfig field))
+        {
+            return string.Empty;
+        }
+
+        return FieldCodec.ReadCodeString(payload, field, devicePolicy);
+    }
+
+    private static void WriteInt(
+        ProtocolDefinition protocol,
+        string area,
+        string? fieldName,
+        Span<byte> buffer,
+        int value,
+        ByteOrderPolicy? devicePolicy)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !protocol.TryGetField(area, fieldName, out ProtocolFieldConfig field))
+        {
+            return;
+        }
+
+        FieldCodec.TryWriteInt64(buffer, field, devicePolicy, value);
+    }
+
+    private static void WriteCode(
+        ProtocolDefinition protocol,
+        string area,
+        string? fieldName,
+        Span<byte> buffer,
+        string value,
+        ByteOrderPolicy? devicePolicy)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !protocol.TryGetField(area, fieldName, out ProtocolFieldConfig field))
+        {
+            return;
+        }
+
+        FieldCodec.TryWriteCodeString(buffer, field, devicePolicy, value);
+    }
+
+    private static void WriteOptionalFlag(
+        ProtocolDefinition protocol,
+        string area,
+        string? fieldName,
+        Span<byte> buffer,
+        bool value,
+        ByteOrderPolicy? devicePolicy)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !protocol.TryGetField(area, fieldName, out ProtocolFieldConfig field))
+        {
+            return;
+        }
+
+        FieldCodec.TryWriteFlag(buffer, field, devicePolicy, value);
+    }
+
+    private static void WriteFlagOrInt(
+        ProtocolDefinition protocol,
+        string area,
+        string? fieldName,
+        Span<byte> buffer,
+        bool flag,
+        int rawValue,
+        ByteOrderPolicy? devicePolicy)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !protocol.TryGetField(area, fieldName, out ProtocolFieldConfig field))
+        {
+            return;
+        }
+
+        if (field.DataType == FieldKind.Bit || field.TrueValue.HasValue || field.FalseValue.HasValue)
+        {
+            FieldCodec.TryWriteFlag(buffer, field, devicePolicy, flag);
+            return;
+        }
+
+        FieldCodec.TryWriteInt64(buffer, field, devicePolicy, rawValue);
     }
 }

@@ -65,10 +65,11 @@ public sealed class SrmStateView : UserControl
         {
             SrmMachine machine = _machines[i];
             SrmSnapshot snapshot = machine.Snapshot();
+            SrmSemanticsConfig sem = machine.Runtime.ProtocolDefinition.SrmSemantics ?? new SrmSemanticsConfig();
             DataGridViewRow row = _grid.Rows[i];
 
-            SetCell(row, ColumnReport, ReportText(snapshot.FunctionReport));
-            SetCell(row, ColumnMode, ModeText(snapshot.FunctionMode));
+            SetCell(row, ColumnReport, ReportText(snapshot.FunctionReport, sem));
+            SetCell(row, ColumnMode, ModeText(snapshot.FunctionMode, sem));
             SetCell(row, ColumnPosition, snapshot.Position.ToChineseText());
             SetCell(row, ColumnFork1, ForkText(snapshot.Forks, 1));
             SetCell(row, ColumnFork2, ForkText(snapshot.Forks, 2));
@@ -76,7 +77,7 @@ public sealed class SrmStateView : UserControl
             SetCell(row, ColumnManual, ManualButtonText(machine.Manual));
             SetCell(row, ColumnFire, FireButtonText(machine.FireAlarm));
 
-            row.Cells[ColumnReport].Style.BackColor = ReportColor(snapshot.FunctionReport);
+            row.Cells[ColumnReport].Style.BackColor = ReportColor(snapshot.FunctionReport, sem);
             row.Cells[ColumnReport].Style.ForeColor = Color.White;
 
             // 打手动的整行铺底色，与站台面板的观感一致。
@@ -92,33 +93,37 @@ public sealed class SrmStateView : UserControl
 
     private static string FireButtonText(bool fire) => fire ? "清火警" : "置火警";
 
-    private static string ReportText(byte report) => report switch
+    private static string ReportText(int report, SrmSemanticsConfig sem)
     {
-        SrmFunctionReport.Idle => $"{report} 空闲",
-        SrmFunctionReport.GetPosRunning => $"{report} 取货定位中",
-        SrmFunctionReport.GetDone => $"{report} 取货完成",
-        SrmFunctionReport.PutPosRunning => $"{report} 放货定位中",
-        SrmFunctionReport.PutDone => $"{report} 放货完成",
-        SrmFunctionReport.StockRunning => $"{report} 盘点中",
-        SrmFunctionReport.StockDone => $"{report} 盘点完成",
-        SrmFunctionReport.PosGetRunning => $"{report} 移动中",
-        SrmFunctionReport.PosGetDone => $"{report} 移动完成",
-        _ => report.ToString(),
-    };
+        if (report == sem.Idle) return $"{report} 空闲";
+        if (report == sem.GetPosRunning) return $"{report} 取货定位中";
+        if (report == sem.GetDone) return $"{report} 取货完成";
+        if (report == sem.PutPosRunning) return $"{report} 放货定位中";
+        if (report == sem.PutDone) return $"{report} 放货完成";
+        if (report == sem.StockRunning) return $"{report} 盘点中";
+        if (report == sem.StockDone) return $"{report} 盘点完成";
+        if (report == sem.PosGetRunning) return $"{report} 移动中";
+        if (report == sem.PosGetDone) return $"{report} 移动完成";
+        return report.ToString();
+    }
 
-    private static string ModeText(byte mode)
+    private static string ModeText(int mode, SrmSemanticsConfig sem)
     {
-        if ((mode & SrmFunctionMode.Fault) != 0)
+        if (sem.ModeFault != 0 && (mode & sem.ModeFault) == sem.ModeFault)
         {
             return "故障";
         }
 
-        if ((mode & SrmFunctionMode.Manual) != 0)
+        bool isManual = sem.ModeManual != 0
+            ? (mode & sem.ModeManual) == sem.ModeManual
+            : sem.ModeAutoBit != 0 && (mode & sem.ModeAutoBit) == 0;
+        if (isManual)
         {
             return "手动";
         }
 
-        return (mode & SrmFunctionMode.Ready) != 0 ? "自动·就绪" : "自动";
+        bool isReady = sem.ModeReadyBit != 0 && (mode & sem.ModeReadyBit) == sem.ModeReadyBit;
+        return isReady ? "自动·就绪" : "自动";
     }
 
     private static string ForkText(IReadOnlyList<SrmForkSnapshot> forks, byte forkNo)
@@ -127,7 +132,7 @@ public sealed class SrmStateView : UserControl
         {
             if (fork.ForkNo == forkNo)
             {
-                string task = fork.TaskNum == 0 ? "-" : fork.TaskNum.ToString();
+                string task = string.IsNullOrEmpty(fork.TaskDisplay) ? "-" : fork.TaskDisplay;
                 return $"{fork.StateText} / {task}";
             }
         }
@@ -135,13 +140,20 @@ public sealed class SrmStateView : UserControl
         return "—";   // 单货叉配置下没有第 2 个货叉
     }
 
-    private static Color ReportColor(byte report) => report switch
+    private static Color ReportColor(int report, SrmSemanticsConfig sem)
     {
-        SrmFunctionReport.Idle => Color.FromArgb(76, 175, 80),
-        SrmFunctionReport.GetDone or SrmFunctionReport.PutDone
-            or SrmFunctionReport.StockDone or SrmFunctionReport.PosGetDone => Color.FromArgb(0, 188, 212),
-        _ => Color.FromArgb(255, 152, 0),
-    };
+        if (report == sem.Idle)
+        {
+            return Color.FromArgb(76, 175, 80);
+        }
+
+        if (report == sem.GetDone || report == sem.PutDone || report == sem.StockDone || report == sem.PosGetDone)
+        {
+            return Color.FromArgb(0, 188, 212);
+        }
+
+        return Color.FromArgb(255, 152, 0);
+    }
 
     private static void SetCell(DataGridViewRow row, int columnIndex, string value)
     {

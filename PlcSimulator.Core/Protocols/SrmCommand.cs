@@ -81,3 +81,122 @@ public readonly record struct SrmStatusValues(
     byte Face1,
     byte Face2,
     byte FireAlarm);
+
+/// <summary>协议无关的宽口径堆垛机指令（支持任意整数位宽与 ASCII 任务号）。</summary>
+public readonly record struct SrmRuntimeCommand(
+    string Fork1TaskNum,
+    string Fork2TaskNum,
+    int CommandType,
+    int ForkNo,
+    int Fork1GoodsType,
+    int Fork2GoodsType,
+    int ActionPoint,
+    int Aisle,
+    int Row,
+    int Column,
+    int Cell,
+    int Level,
+    int Depth,
+    int FireFlag,
+    int Face1,
+    int Face2)
+{
+    public bool IsClear(SrmSemanticsConfig semantics) => CommandType == semantics.NoFunc;
+
+    public bool IsAvoidance(SrmSemanticsConfig semantics)
+        => CommandType == semantics.PosGet
+            && (string.Equals(Fork1TaskNum, semantics.AvoidanceTaskNum, StringComparison.Ordinal)
+                || string.Equals(Fork2TaskNum, semantics.AvoidanceTaskNum, StringComparison.Ordinal));
+
+    public int ResolveForkNo()
+    {
+        if (ForkNo is 1 or 2 or 3)
+        {
+            return ForkNo;
+        }
+
+        bool fork1HasTask = HasTask(Fork1TaskNum);
+        bool fork2HasTask = HasTask(Fork2TaskNum);
+
+        return (fork1HasTask, fork2HasTask) switch
+        {
+            (true, false) => 1,
+            (false, true) => 2,
+            (true, true) => 3,
+            _ => 0,
+        };
+    }
+
+    public static bool HasTask(string? taskCode)
+        => !string.IsNullOrWhiteSpace(taskCode) && taskCode != "0";
+
+    public static SrmRuntimeCommand FromLegacy(in SrmCommand command) => new(
+        Fork1TaskNum: command.Fork1TaskNum == 0 ? string.Empty : command.Fork1TaskNum.ToString(),
+        Fork2TaskNum: command.Fork2TaskNum == 0 ? string.Empty : command.Fork2TaskNum.ToString(),
+        CommandType: command.CommandType,
+        ForkNo: command.ForkNo,
+        Fork1GoodsType: command.Fork1GoodsType,
+        Fork2GoodsType: command.Fork2GoodsType,
+        ActionPoint: command.ActionPoint,
+        Aisle: command.Aisle,
+        Row: command.Row,
+        Column: command.Column,
+        Cell: command.Cell,
+        Level: command.Level,
+        Depth: command.Depth,
+        FireFlag: command.FireFlag,
+        Face1: command.Face1,
+        Face2: command.Face2);
+}
+
+/// <summary>协议无关的宽口径堆垛机状态值集合。</summary>
+public readonly record struct SrmRuntimeStatus(
+    string Fork1TaskNum,
+    string Fork2TaskNum,
+    int FunctionReport,
+    int FunctionMode,
+    int ForkStatus,
+    int ActiveFork,
+    int ActionPoint,
+    int Aisle,
+    int Row,
+    int Column,
+    int Cell,
+    int Level,
+    int Depth,
+    int PhotoSensor,
+    int Face1,
+    int Face2,
+    int FireAlarm,
+    bool Auto = true,
+    bool Manual = false,
+    bool Ready = true,
+    bool Fault = false,
+    bool Fork1Loaded = false,
+    bool Fork2Loaded = false)
+{
+    public static SrmRuntimeStatus FromLegacy(in SrmStatusValues values) => new(
+        Fork1TaskNum: values.Fork1TaskNum == 0 ? string.Empty : values.Fork1TaskNum.ToString(),
+        Fork2TaskNum: values.Fork2TaskNum == 0 ? string.Empty : values.Fork2TaskNum.ToString(),
+        FunctionReport: values.FunctionReport,
+        FunctionMode: values.FunctionMode,
+        ForkStatus: values.ForkStatus,
+        ActiveFork: values.ActiveFork,
+        ActionPoint: values.ActionPoint,
+        Aisle: values.Aisle,
+        Row: values.Row,
+        Column: values.Column,
+        Cell: values.Cell,
+        Level: values.Level,
+        Depth: values.Depth,
+        PhotoSensor: values.PhotoSensor,
+        Face1: values.Face1,
+        Face2: values.Face2,
+        FireAlarm: values.FireAlarm,
+        Auto: (values.FunctionMode & SrmFunctionMode.Auto) != 0,
+        Manual: (values.FunctionMode & SrmFunctionMode.Manual) != 0,
+        Ready: (values.FunctionMode & SrmFunctionMode.Ready) != 0,
+        Fault: (values.FunctionMode & SrmFunctionMode.Fault) != 0,
+        Fork1Loaded: (values.ForkStatus & SrmForkStatusBits.Fork1) != 0,
+        Fork2Loaded: (values.ForkStatus & SrmForkStatusBits.Fork2) != 0);
+}

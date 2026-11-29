@@ -10,15 +10,17 @@ namespace PlcSimulator.App.Srm;
 public sealed class SrmSimulatorForm : SimulatorWindowBase
 {
     private readonly SrmStateView _stateView = new();
+    private readonly SrmPointMonitorView _pointView = new();
 
     public SrmSimulatorForm(SimulatorSession session)
         : base(session)
     {
         AddTab("堆垛机面板", _stateView);
+        AddTab("点位监视", _pointView);
 
         if (session.Composition == DeviceComposition.Empty)
         {
-            ShowBanner("这份配置里没有启用的堆垛机：检查 devices[].enabled 与 protocol 是否为 \"Socket\" 或 \"S7\"。");
+            ShowBanner("这份配置里没有启用的堆垛机：检查 devices[].enabled 与 protocol 是否为 \"Socket\"、\"S7\" 或 \"Modbus\"。");
         }
     }
 
@@ -27,8 +29,13 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
     protected override void BindSession()
     {
         _stateView.Bind(Session.Host);
+        _pointView.Bind(Session.Host);
         SelectTab("堆垛机面板");
     }
 
-    protected override void RefreshSession() => _stateView.UpdateMachines();
+    protected override void RefreshSession()
+    {
+        _stateView.UpdateMachines();
+        _pointView.RefreshDirty();
+    }
 }

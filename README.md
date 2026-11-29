@@ -42,8 +42,8 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- serve --config PlcSimulato
 
 ### 输送机
 
-选择“输送机”，设置监听 IP、端口、字段协议、动作延时和输入地址单位。
-支持 NTI、CATL 字段协议，通信使用 Modbus TCP，默认端口 502。
+选择“输送机”，设置监听 IP、端口、通讯方式、字段协议、动作延时和输入地址单位。
+支持 Built-in 的 `NTI`、`CATL` 以及任意自定义字段协议，通讯方式支持 Modbus TCP（默认端口 502）与 S7（默认端口 102，可配置读 DB / 写 DB 或共用同一片 DB）。
 
 | 输入列 | 用途 |
 |---|---|
@@ -65,7 +65,7 @@ dotnet run --project PlcSimulator/PlcSimulator.Import -- conveyor.csv -o PlcSimu
 
 ### 堆垛机
 
-选择“堆垛机”，通讯方式可选 Socket 或 S7。设备按编号合并，保留货叉数量、站台动作点和取放站台信息。
+选择“堆垛机”，通讯方式可选 `Socket`、`S7` 或 `Modbus`，对接协议可选内置 `SRM` 或自定义堆垛机协议。设备按编号合并，保留货叉数量、站台动作点和取放站台信息。
 
 | 输入列 | 用途 |
 |---|---|
@@ -103,9 +103,9 @@ dotnet run --project PlcSimulator/PlcSimulator.Import -- stacker.csv --device-ki
 dotnet run --project PlcSimulator/PlcSimulator.Import -- stacker.csv --device-kind srm --transport S7 --loopback-ips --loopback-start-ip 127.0.0.20 --command-db 60 --status-db 61 --alarm-db 70 -o PlcSimulator/config/stacker.s7.json
 ```
 
-公共选项：`--ip`、`--port`、`--delay`、`--jitter`。
-输送机选项：`--protocol-type`、`--value-is-byte`、`--value-is-register`。
-堆垛机选项：`--travel-delay`、`--status-length`、`--alarm-length`、`--command-payload-offset 0|2`。
+公共选项：`--ip`、`--port`、`--delay`、`--jitter`、`--protocol-dir`、`--no-embed-protocol`。
+输送机选项：`--conveyor-transport Modbus|S7`、`--protocol-type`、`--read-db`、`--write-db`、`--value-is-byte`、`--value-is-register`。
+堆垛机选项：`--transport Socket|S7|Modbus`、`--srm-protocol`、`--travel-delay`、`--status-length`、`--alarm-length`、`--command-payload-offset 0|2`。
 完整选项使用 `dotnet run --project PlcSimulator/PlcSimulator.Import -- --help` 查看。
 
 ## 输送机模拟
@@ -399,6 +399,26 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimu
 
 命中规则时可在报文日志中查看记录。未启用故障注入时正常处理通信。
 
+## 自定义协议与传输解耦
+
+模拟器将 **传输通道（Transport）× 协议模板（ProtocolDefinition）× 设备状态机（Conveyor/SRM）** 解耦，支持：
+
+1. **协议模板来源与优先级**：
+   - 配置文件内联：`simulator.json` 顶层 `protocols` 字典（最便携、优先级最高）；
+   - 外部协议库：`config/protocols/*.json` 或配置中的 `protocolDirectory`；
+   - 内置预设：`NTI`、`CATL`、`SRM`。
+2. **任意字节与位映射**：
+   - `byteOffset` + `dataType`（`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`Float32`/`Ascii`/`Hex`/`Bit`）连续切片，或用 `byteIndices`（例如 `[5, 4, 3, 2]`）指定离散物理字节；
+   - 字段级 `byteOrder`：`Inherit`、`BigEndian`、`LittleEndian`、`SwapPairs`、`WordSwap`（显式指定时不与设备级 `ByteOrderPolicy` 叠加）；
+   - 位字段：`bitContainer`（`Byte` `0..7`、`U16` `0..15`、`U32` `0..31`）+ `bitIndex`，支持 `trueValue`/`falseValue` 极性与 `isViewOnly` 组合只读视图；
+   - 状态机语义码表：`conveyorSemantics` 与 `srmSemantics`（支持 `FullPayload` 与 `OnFieldWrite` 指令触发模式、U32/ASCII 任务号及可选字段省略）。
+3. **传输与协议自由组合**：
+   - 输送机支持 `Modbus` 或 `S7`（`s7Conveyor`，可选共享或读写分离 DB）；
+   - 堆垛机支持 `Socket`、`S7` 或 `Modbus`（`modbusSrm`，配置 `commandByteOffset`/`statusByteOffset`/`alarmByteOffset`）。
+4. **WinForms 协议管理与点位监视**：
+   - 主窗口工具栏点击“协议管理…”可浏览/复制内置预设、增删改字段映射、编辑语义码值，并在 16 字节网格视图中实时检测字节/位冲突；
+   - 输送机与堆垛机窗口均提供“点位监视”页支持在线读写，堆垛机面板支持按协议语义展示并用“发送当前指令区”下发指令。
+
 ## 项目结构与测试
 
 | 项目 | 用途 |
@@ -410,12 +430,12 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimu
 | `PlcSimulator.Import` | CSV/Excel 读取与配置生成 |
 | `PlcSimulator.Cli` | 命令行运行与诊断 |
 | `PlcSimulator.App` | 主窗口与配置生成 |
-| `PlcSimulator.App.Shared/Conveyor/Srm` | 公共界面与设备窗口 |
-| `tests` | 配置、编码、状态机、导入和真实 TCP 集成测试 |
+| `PlcSimulator.App.Shared/Conveyor/Srm` | 公共界面（含协议管理）、输送机与堆垛机窗口 |
+| `tests` | 配置、编码、校验、状态机、导入和真实 TCP 集成测试 |
 
 ## 当前限制
 
 模拟器验证通信与设备状态流转，不模拟机械运动、实际生产或外部业务系统。
-输送机与堆垛机之间暂未实现自动交接，堆垛机的 Modbus/CATL 形态暂不支持。
-报警区目前以默认零位图提供读取。堆垛机输入生成仅支持已列出的 NTI 协议数据。
+输送机与堆垛机之间暂未实现自动交接；堆垛机可在配置或协议管理器中选择或定制 Modbus/自定义协议，CSV/XLSX 导入的原始 `protocoltype` 过滤仍以已列出的 NTI 数据为主。
+报警区目前以默认零位图或自定义协议字段提供读取。
 生成后应核对监听地址、动作点与数据长度，并使用 `check` 校验。

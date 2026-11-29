@@ -1,4 +1,5 @@
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Core.Protocols;
 
 namespace PlcSimulator.Import;
 
@@ -12,6 +13,8 @@ public sealed class ImportOptions
 {
     public ImportDeviceKind DeviceKind { get; set; }
 
+    public string ConveyorTransport { get; set; } = "Modbus";
+
     public string SrmTransport { get; set; } = "Socket";
 
     public bool UseLoopbackIps { get; set; }
@@ -21,6 +24,17 @@ public sealed class ImportOptions
     public int TravelDelayMs { get; set; } = 1000;
 
     public S7OptionsConfig S7 { get; set; } = new();
+
+    public S7ConveyorOptionsConfig S7Conveyor { get; set; } = new();
+
+    public ModbusSrmOptionsConfig ModbusSrm { get; set; } = new();
+
+    public string SrmProtocolType { get; set; } = "SRM";
+
+    public bool EmbedCustomProtocol { get; set; } = true;
+
+    public string? ProtocolDirectory { get; set; }
+
     public string InputPath { get; set; } = string.Empty;
 
     public string OutputPath { get; set; } = string.Empty;
@@ -158,6 +172,24 @@ public static class ConfigBuilder
         }
 
         int unit = options.ValueIsRegister ? 2 : 1;
+        bool isS7 = string.Equals(options.ConveyorTransport, "S7", StringComparison.OrdinalIgnoreCase);
+        if (!isS7 && !string.Equals(options.ConveyorTransport, "Modbus", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException("输送机通讯方式只能选择 Modbus 或 S7。");
+        }
+
+        ProtocolDefinition protocol = ProtocolCatalog.Resolve(
+            options.ProtocolType,
+            config: string.IsNullOrWhiteSpace(options.ProtocolDirectory)
+                ? null
+                : new SimulatorConfig { ProtocolDirectory = options.ProtocolDirectory },
+            configBaseDir: options.ProtocolDirectory);
+        if (protocol.DeviceKind == ProtocolDeviceKind.Srm)
+        {
+            throw new InvalidDataException($"协议 \"{protocol.Name}\" 属于堆垛机，不能用于生成输送机配置。");
+        }
+
+        bool isBuiltInNti = string.Equals(protocol.Name, NtiProtocol.ProtocolName, StringComparison.OrdinalIgnoreCase) && protocol.IsBuiltIn;
 
         List<DeviceConfig> devices = [];
 
@@ -173,6 +205,17 @@ public static class ConfigBuilder
             {
                 int byteOffset = row.Value * unit;
                 int lengthBytes = row.SignalType * unit;
+
+                var sim = new SimulationConfig
+                {
+                    ActionDelayMs = options.ActionDelayMs,
+                    JitterMs = options.JitterMs,
+                };
+                if (protocol.ConveyorSemantics is { } sem)
+                {
+                    sim.Heartbeat.SetValue = sem.DefaultSetValue;
+                    sim.Heartbeat.ClearOnValue = sem.DefaultClearValue;
+                }
 
                 stations.Add(new StationConfig
                 {
@@ -190,11 +233,7 @@ public static class ConfigBuilder
                     ZoneCode = row.ZoneCode,
                     Remark = row.Remark,
                     Field5 = row.Field5,
-                    Simulation = new SimulationConfig
-                    {
-                        ActionDelayMs = options.ActionDelayMs,
-                        JitterMs = options.JitterMs,
-                    },
+                    Simulation = sim,
                 });
 
                 maxEnd = Math.Max(maxEnd, byteOffset + lengthBytes);
@@ -203,22 +242,21 @@ public static class ConfigBuilder
             string ip = group.Key.Ip;
             string belong = group.Key.Belong;
 
-            devices.Add(new DeviceConfig
+            var device = new DeviceConfig
             {
                 Id = $"CV-{belong}-{ip.Replace('.', '_')}",
                 Name = $"{belong}线输送机（由 wcs_opcitem 生成）",
                 Ip = ip,
-                Port = options.Port,
+                Port = isS7 ? options.S7Conveyor.Port : options.Port,
                 SlaveId = 1,
-                Protocol = "Modbus",
+                Protocol = isS7 ? "S7" : "Modbus",
                 ProtocolTypeRaw = members[0].ProtocolType,
                 DeviceType = "Conveyor",
-                ProtocolType = options.ProtocolType,
-                ReadByteOrderPolicy = "NTI-ConveyorRead",
-                SingleFieldWriteByteOrderPolicy = "SingleFieldWrite",
+                ProtocolType = protocol.Name,
+                ReadByteOrderPolicy = isBuiltInNti ? "NTI-ConveyorRead" : null,
+                SingleFieldWriteByteOrderPolicy = isBuiltInNti ? "SingleFieldWrite" : null,
                 PollHintMs = 1000,
                 Belong = belong,
-                // 块要盖住 WCS 可能读写的范围；多留一段余量以容纳过量读。
                 Blocks = [new RegisterBlockConfig
                 {
                     Group = group.Key.Group,
@@ -226,13 +264,26 @@ public static class ConfigBuilder
                     LengthBytes = maxEnd + 1024,
                 }],
                 Stations = stations,
-            });
+            };
+
+            if (isS7)
+            {
+                device.S7Conveyor = new S7ConveyorOptionsConfig
+                {
+                    Port = options.S7Conveyor.Port,
+                    MaxPduLength = options.S7Conveyor.MaxPduLength,
+                    ReadDbNumber = options.S7Conveyor.ReadDbNumber,
+                    ReadDbByteOffset = options.S7Conveyor.ReadDbByteOffset,
+                    WriteDbNumber = options.S7Conveyor.WriteDbNumber,
+                    WriteDbByteOffset = options.S7Conveyor.WriteDbByteOffset,
+                };
+            }
+
+            devices.Add(device);
         }
 
-        notes.Add($"生成 {devices.Count} 台设备、{rows.Count} 个站台。");
+        notes.Add($"生成 {devices.Count} 台设备、{rows.Count} 个站台（协议 {protocol.Name} · {(isS7 ? "S7" : "Modbus")}）。");
 
-        // 站台号重复时 WCS 只认第一个（ConveryPLC 用 StationsInfo.Find 按站台号查找），
-        // 重复项的寄存器段会被永远丢弃 —— 通常意味着数据库录入有误，值得明确报出来。
         foreach (IGrouping<string, Row> duplicated in
             rows.GroupBy(static r => r.StationNo).Where(static g => g.Count() > 1))
         {
@@ -245,30 +296,43 @@ public static class ConfigBuilder
                 + "WCS 按站台号查找只认第一个，重复项的寄存器段不会被解析，请核对数据。");
         }
 
-        return new SimulatorConfig
+        var byteOrder = new ByteOrderConfig();
+        if (isBuiltInNti)
+        {
+            byteOrder.Policies["NTI-ConveyorRead"] = new ByteOrderPolicyConfig
+            {
+                ExtraPairUnswapRanges = [[12, 28]],
+            };
+            byteOrder.Policies["SingleFieldWrite"] = new ByteOrderPolicyConfig();
+        }
+
+        var config = new SimulatorConfig
         {
             Server = new ServerConfig
             {
-                Listen = [.. devices
-                    .Select(static d => d.Ip)
-                    .Distinct(StringComparer.Ordinal)
-                    .Select(ip => new ListenEndpointConfig { Ip = ip, Port = options.Port })],
+                Listen = isS7
+                    ? []
+                    : [.. devices
+                        .Select(static d => d.Ip)
+                        .Distinct(StringComparer.Ordinal)
+                        .Select(ip => new ListenEndpointConfig { Ip = ip, Port = options.Port })],
                 AcceptAnySlaveId = true,
             },
-            ByteOrder = new ByteOrderConfig
-            {
-                Policies =
-                {
-                    ["NTI-ConveyorRead"] = new ByteOrderPolicyConfig
-                    {
-                        ExtraPairUnswapRanges = [[12, 28]],
-                    },
-                    ["SingleFieldWrite"] = new ByteOrderPolicyConfig(),
-                },
-            },
+            ByteOrder = byteOrder,
             FaultInjection = new FaultInjectionConfig { Enabled = false },
             Devices = devices,
         };
+
+        if (!protocol.IsBuiltIn && options.EmbedCustomProtocol)
+        {
+            config.Protocols[protocol.Name] = protocol.Clone();
+        }
+        else if (!protocol.IsBuiltIn && !string.IsNullOrWhiteSpace(options.ProtocolDirectory))
+        {
+            config.ProtocolDirectory = options.ProtocolDirectory;
+        }
+
+        return config;
     }
 
     private static string FirstPart(string value)

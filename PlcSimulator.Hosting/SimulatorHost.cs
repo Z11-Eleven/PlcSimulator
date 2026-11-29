@@ -9,35 +9,33 @@ using PlcSimulator.Devices;
 using PlcSimulator.Devices.Srm;
 using PlcSimulator.Devices.Stations;
 using PlcSimulator.Protocol.Modbus;
-using PlcSimulator.Protocol.Socket;
 using PlcSimulator.Protocol.S7;
+using PlcSimulator.Protocol.Socket;
 
 namespace PlcSimulator.Hosting;
 
 /// <summary>
-/// 把配置、寄存器数据区与协议服务端组装起来并管理生命周期。
+/// 把配置、寄存器数据区、自定义协议与协议服务端组装起来并管理生命周期。
 /// 命令行宿主与 WinForms 调试台共用它。
 /// </summary>
 public sealed class SimulatorHost : IAsyncDisposable
 {
     private readonly SimulatorConfig _config;
     private readonly IFrameLog _frameLog;
+    private readonly string? _configBaseDir;
     private readonly List<DeviceRuntime> _devices = [];
     private readonly List<SrmDeviceRuntime> _srmDevices = [];
     private readonly List<IProtocolServer> _servers = [];
     private readonly Dictionary<string, ByteOrderPolicy> _policies = new(StringComparer.OrdinalIgnoreCase);
     private Action<string>? _log;
 
-    private SimulatorHost(SimulatorConfig config, IFrameLog frameLog)
+    private SimulatorHost(SimulatorConfig config, IFrameLog frameLog, string? configBaseDir)
     {
         _config = config;
         _frameLog = frameLog;
+        _configBaseDir = configBaseDir;
     }
 
-    /// <summary>
-    /// 日志出口，由调用方决定输出到控制台、文件还是 GUI 面板。
-    /// 设置时同步接到引擎上——引擎自己的推进异常也要从同一个出口出去，否则那类异常没人看得见。
-    /// </summary>
     public Action<string>? Log
     {
         get => _log;
@@ -50,24 +48,21 @@ public sealed class SimulatorHost : IAsyncDisposable
 
     public IReadOnlyList<DeviceRuntime> Devices => _devices;
 
-    /// <summary>堆垛机设备。与 Modbus 的站台设备分开存放——两者的数据模型不同。</summary>
     public IReadOnlyList<SrmDeviceRuntime> SrmDevices => _srmDevices;
 
-    /// <summary>驱动所有站台状态机的引擎。配置加载后重建，以便把故障注入器带进去。</summary>
     public SimulationEngine Engine { get; private set; } = new();
 
-    /// <summary>当前生效的故障注入器。默认是零分配的直通实现。</summary>
     public IFaultInjector FaultInjector { get; private set; } = PassThroughFaultInjector.Instance;
 
     public IReadOnlyList<IPEndPoint> Endpoints => [.. _servers.SelectMany(static s => s.Endpoints)];
 
     public bool IsRunning => _servers.Count > 0;
 
-    public static SimulatorHost Create(SimulatorConfig config, IFrameLog? frameLog = null)
+    public static SimulatorHost Create(SimulatorConfig config, IFrameLog? frameLog = null, string? configBaseDir = null)
     {
         ArgumentNullException.ThrowIfNull(config);
 
-        var host = new SimulatorHost(config, frameLog ?? NullFrameLog.Instance);
+        var host = new SimulatorHost(config, frameLog ?? NullFrameLog.Instance, configBaseDir);
         host.Build();
         return host;
     }
@@ -93,9 +88,8 @@ public sealed class SimulatorHost : IAsyncDisposable
 
         if (_servers.Count == 0)
         {
-            // 两类服务端都起不来才是真错误：只跑堆垛机的配置里 server.listen 本就是空的。
             throw new InvalidOperationException(
-                "没有任何启用的监听端点：请检查 server.listen、Socket 的 socketPorts 或 S7 的 s7 配置。");
+                "没有任何启用的监听端点：请检查 server.listen、Socket 的 socketPorts、S7 的 s7/s7Conveyor 配置。");
         }
 
         foreach (IProtocolServer server in _servers)
@@ -108,8 +102,18 @@ public sealed class SimulatorHost : IAsyncDisposable
 
         foreach (DeviceRuntime device in _devices)
         {
+            if (device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && device.Config.S7Conveyor is { } s7)
+            {
+                string writeDb = s7.IsSharedDb ? $"DB{s7.ReadDbNumber}.{s7.ReadDbByteOffset}（共享）" : $"DB{s7.EffectiveWriteDbNumber}.{s7.WriteDbByteOffset}";
+                Log?.Invoke(
+                    $"设备 {device.Config.Id}（{device.Config.Name}）对接协议 {device.ProtocolDefinition.Name}（S7），"
+                    + $"站台 {device.Stations.Count} 个（物理站台 {device.PhysicalStations.Count} 个），"
+                    + $"IP {device.Config.Ip}:{s7.Port} 读 DB{s7.ReadDbNumber}.{s7.ReadDbByteOffset} / 写 {writeDb}");
+                continue;
+            }
+
             Log?.Invoke(
-                $"设备 {device.Config.Id}（{device.Config.Name}）对接协议 {device.ProtocolTemplate.Name}，"
+                $"设备 {device.Config.Id}（{device.Config.Name}）对接协议 {device.ProtocolDefinition.Name}，"
                 + $"站台 {device.Stations.Count} 个（物理站台 {device.PhysicalStations.Count} 个），"
                 + $"寄存器块 {device.Config.Blocks.Count} 个，"
                 + $"IP {device.Config.Ip}:{device.Config.Port} 站号 {device.Config.SlaveId}");
@@ -117,15 +121,23 @@ public sealed class SimulatorHost : IAsyncDisposable
 
         foreach (SrmDeviceRuntime device in _srmDevices)
         {
-            if (device.Config.S7 is S7OptionsConfig s7 && device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase))
+            if (device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && device.Config.S7 is { } s7)
             {
-                Log?.Invoke($"设备 {device.DeviceId}（{device.Name}）S7 {device.Config.Ip}:{s7.Port}，"
+                Log?.Invoke($"设备 {device.DeviceId}（{device.Name}）对接协议 {device.ProtocolDefinition.Name}（S7 {device.Config.Ip}:{s7.Port}），"
                     + $"指令 DB{s7.Command.DbNumber}.{s7.Command.ByteOffset}，"
                     + $"状态 DB{s7.Status.DbNumber}.{s7.Status.ByteOffset}，报警 DB{s7.Alarm.DbNumber}.{s7.Alarm.ByteOffset}");
                 continue;
             }
+
+            if (device.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase) && device.Config.ModbusSrm is { } modbus)
+            {
+                Log?.Invoke($"设备 {device.DeviceId}（{device.Name}）对接协议 {device.ProtocolDefinition.Name}（Modbus {device.Config.Ip}:{device.Config.Port} 站号 {device.Config.SlaveId}），"
+                    + $"指令字节 {modbus.CommandByteOffset}，状态字节 {modbus.StatusByteOffset}，报警字节 {modbus.AlarmByteOffset}");
+                continue;
+            }
+
             Log?.Invoke(
-                $"设备 {device.DeviceId}（{device.Name}）对接协议 {device.Config.ProtocolType}，"
+                $"设备 {device.DeviceId}（{device.Name}）对接协议 {device.ProtocolDefinition.Name}，"
                 + $"货叉 {device.Options.ForkCount} 个，"
                 + $"IP {device.Config.Ip} 端口 指令{device.Ports.Command}"
                 + $"/状态{device.Ports.Status}/报警{device.Ports.Alarm}");
@@ -183,6 +195,7 @@ public sealed class SimulatorHost : IAsyncDisposable
             await server.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+
         _servers.Add(server);
     }
 
@@ -212,6 +225,7 @@ public sealed class SimulatorHost : IAsyncDisposable
             await server.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+
         _servers.Add(server);
     }
 
@@ -219,28 +233,52 @@ public sealed class SimulatorHost : IAsyncDisposable
 
     private async Task StartS7Async(CancellationToken cancellationToken)
     {
-        var endpoints = _srmDevices
-            .Where(d => d.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase))
-            .Select(d => new S7DeviceEndpoint(IPAddress.Parse(d.Config.Ip), d.Config.S7!.Port, d, d.Config.S7.MaxPduLength))
-            .ToArray();
-        if (endpoints.Length == 0)
+        List<S7DeviceEndpoint> endpoints = [];
+
+        foreach (SrmDeviceRuntime device in _srmDevices)
+        {
+            if (device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && device.Config.S7 is { } s7)
+            {
+                endpoints.Add(new S7DeviceEndpoint(
+                    IPAddress.Parse(device.Config.Ip),
+                    s7.Port,
+                    device,
+                    s7.MaxPduLength));
+            }
+        }
+
+        foreach (DeviceRuntime device in _devices)
+        {
+            if (device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && device.Config.S7Conveyor is { } s7)
+            {
+                DeviceRuntime captured = device;
+                var session = new ConveyorS7Session(
+                    device,
+                    (byteOffset, payload) => OnConveyorBytesWritten(captured, byteOffset, payload));
+
+                endpoints.Add(new S7DeviceEndpoint(
+                    IPAddress.Parse(device.Config.Ip),
+                    s7.Port,
+                    session,
+                    s7.MaxPduLength));
+            }
+        }
+
+        if (endpoints.Count == 0)
         {
             return;
         }
-        var server = new S7TcpServer(endpoints, _config.Server.MaxConnectionsPerIp,
-            _config.Server.RecordRawFrames, _frameLog);
+
+        var server = new S7TcpServer(
+            endpoints,
+            _config.Server.MaxConnectionsPerIp,
+            _config.Server.RecordRawFrames,
+            _frameLog);
+
         await server.StartAsync(cancellationToken).ConfigureAwait(false);
         _servers.Add(server);
     }
 
-    /// <summary>
-    /// 把所有站台复位成配置初值。
-    /// <para>
-    /// 走引擎线程逐台复位：直接写寄存器会与同一时刻的 tick 撞车，
-    /// 而且只搬寄存器、不搬状态机（在途货物、已完成任务号都还留着），
-    /// 与单站「复位」的语义对不上。
-    /// </para>
-    /// </summary>
     public void ResetAll()
     {
         foreach (ConveyorStationMachine machine in Engine.Machines)
@@ -259,8 +297,6 @@ public sealed class SimulatorHost : IAsyncDisposable
         BuildFaultInjector();
         Engine = new SimulationEngine(faultInjector: FaultInjector);
 
-        // 状态机流转也输出到日志，便于不带 GUI 时观察流程走到哪一步。
-        // 订阅放在 Build 里（而不是 StartAsync），避免反复启停时重复叠加。
         Engine.StationChanged += (_, snapshot) => Log?.Invoke(
             $"[{snapshot.StationNo}] {snapshot.StateText} - {snapshot.LastEvent}");
 
@@ -274,10 +310,24 @@ public sealed class SimulatorHost : IAsyncDisposable
                 continue;
             }
 
-            if (string.Equals(deviceConfig.Protocol, "Socket", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(deviceConfig.Protocol, "S7", StringComparison.OrdinalIgnoreCase))
+            ProtocolDefinition protocol = ProtocolCatalog.Resolve(deviceConfig.ProtocolType, _config, _configBaseDir);
+            ProtocolDeviceKind kind = deviceConfig.ResolveDeviceKind(protocol);
+
+            if (kind == ProtocolDeviceKind.Srm)
             {
-                SrmDeviceRuntime srmRuntime = SrmDeviceRuntime.Create(deviceConfig);
+                if (!deviceConfig.Protocol.Equals("Socket", StringComparison.OrdinalIgnoreCase)
+                    && !deviceConfig.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase)
+                    && !deviceConfig.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase))
+                {
+                    Log?.Invoke($"堆垛机设备 {deviceConfig.Id} 的协议 {deviceConfig.Protocol} 不支持，跳过。");
+                    continue;
+                }
+
+                SrmDeviceRuntime srmRuntime = SrmDeviceRuntime.Create(
+                    deviceConfig,
+                    protocol,
+                    Resolve(deviceConfig.ReadByteOrderPolicy),
+                    Resolve(deviceConfig.SingleFieldWriteByteOrderPolicy));
                 var machine = new SrmMachine(srmRuntime);
 
                 machine.StateChanged += (_, snapshot) => Log?.Invoke(
@@ -288,13 +338,12 @@ public sealed class SimulatorHost : IAsyncDisposable
                 continue;
             }
 
-            if (!string.Equals(deviceConfig.Protocol, "Modbus", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(deviceConfig.Protocol, "Modbus", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(deviceConfig.Protocol, "S7", StringComparison.OrdinalIgnoreCase))
             {
-                Log?.Invoke($"设备 {deviceConfig.Id} 的协议 {deviceConfig.Protocol} 本期未实现，跳过。");
+                Log?.Invoke($"输送机设备 {deviceConfig.Id} 的协议 {deviceConfig.Protocol} 本期未实现，跳过。");
                 continue;
             }
-
-            IProtocolTemplate protocol = ProtocolRegistry.Get(deviceConfig.ProtocolType);
 
             var runtime = new DeviceRuntime(
                 deviceConfig,
@@ -312,7 +361,6 @@ public sealed class SimulatorHost : IAsyncDisposable
     {
         FaultInjectionConfig faultConfig = _config.FaultInjection;
 
-        // 默认走零分配的直通实现；只有开启且确实有启用规则时才替换。
         if (!faultConfig.Enabled || !faultConfig.Rules.Any(static r => r.Enabled))
         {
             FaultInjector = PassThroughFaultInjector.Instance;
@@ -354,10 +402,6 @@ public sealed class SimulatorHost : IAsyncDisposable
         throw new InvalidDataException($"引用了未定义的字节序策略 \"{policyName}\"。");
     }
 
-    /// <summary>
-    /// 把寄存器地址翻译成「站台.字段」，并标出该字段是否落在「约定需要高低位转换」的区间内。
-    /// 排查「写进去的值不对」时，这一条能直接指出字节序约定与实际写入是否一致。
-    /// </summary>
     private static AddressHint? DescribeAddress(DeviceRuntime device, ushort registerAddress)
     {
         int byteStart = registerAddress * 2;
@@ -365,28 +409,81 @@ public sealed class SimulatorHost : IAsyncDisposable
         foreach (StationRuntime station in device.Stations)
         {
             int stationEnd = station.ByteOffset + station.Config.LengthBytes;
-            if (byteStart < station.ByteOffset || byteStart >= stationEnd)
+            if (byteStart >= station.ByteOffset && byteStart < stationEnd)
             {
-                continue;
-            }
-
-            int relative = byteStart - station.ByteOffset;
-
-            foreach (FieldDescriptor field in station.EnumerateFields())
-            {
-                if (relative >= field.ByteOffset && relative < field.EndByteOffset)
+                int relative = byteStart - station.ByteOffset;
+                if (TryDescribeFieldInRegister(device, "read", station.StationNo, relative, station.Config.LengthBytes, out AddressHint? hint))
                 {
-                    // 只在写入侧约定本身含字节交换时才提示释义——默认（恒等）不产生提示。
-                    return new AddressHint(
-                        $"{station.StationNo}.{field.Name}",
-                        device.IncomingPolicy.CoversField(field));
+                    return hint;
                 }
+
+                return new AddressHint($"{station.StationNo}@+{relative}", false);
             }
 
-            return new AddressHint($"{station.StationNo}@+{relative}", false);
+            if (station.Config.WriteByteOffset is int writeOffset
+                && byteStart >= writeOffset && byteStart < writeOffset + station.Config.LengthBytes)
+            {
+                int relative = byteStart - writeOffset;
+                if (TryDescribeFieldInRegister(device, "write", station.StationNo, relative, station.Config.LengthBytes, out AddressHint? hint))
+                {
+                    return hint;
+                }
+
+                return new AddressHint($"{station.StationNo}@+{relative}", false);
+            }
         }
 
         return null;
+    }
+
+    private static bool TryDescribeFieldInRegister(
+        DeviceRuntime device,
+        string area,
+        string stationNo,
+        int relative,
+        int stationLength,
+        out AddressHint? hint)
+    {
+        IReadOnlyList<ProtocolFieldConfig> fields = device.ProtocolDefinition.GetFields(area);
+        ProtocolFieldConfig? fallbackOddByte = null;
+
+        foreach (ProtocolFieldConfig field in fields)
+        {
+            IReadOnlyList<int> offsets = field.ResolvePhysicalByteOffsets();
+            if (offsets.Contains(relative))
+            {
+                hint = BuildHint(device, stationNo, field);
+                return true;
+            }
+
+            if (fallbackOddByte is null && relative + 1 < stationLength && offsets.Contains(relative + 1))
+            {
+                fallbackOddByte = field;
+            }
+        }
+
+        if (fallbackOddByte is not null)
+        {
+            hint = BuildHint(device, stationNo, fallbackOddByte);
+            return true;
+        }
+
+        hint = null;
+        return false;
+    }
+
+    private static AddressHint BuildHint(DeviceRuntime device, string stationNo, ProtocolFieldConfig field)
+    {
+        bool expectsSwap = field.ByteOrder != FieldByteOrder.Inherit
+            ? field.ByteOrder is FieldByteOrder.LittleEndian or FieldByteOrder.SwapPairs or FieldByteOrder.WordSwap
+            : device.IncomingPolicy.CoversField(field.ToFieldDescriptor());
+        return new AddressHint($"{stationNo}.{field.Name}", expectsSwap);
+    }
+
+    private static AddressHint? DescribeSrmAddress(SrmDeviceRuntime device, ushort registerAddress)
+    {
+        string? target = device.DescribeModbusAddress(registerAddress);
+        return target is null ? null : new AddressHint(target, false);
     }
 
     private List<SocketDeviceEndpoint> BuildSocketEndpoints()
@@ -399,6 +496,7 @@ public sealed class SimulatorHost : IAsyncDisposable
             {
                 continue;
             }
+
             if (!IPAddress.TryParse(device.Config.Ip, out IPAddress? address) || address is null)
             {
                 throw new InvalidDataException($"设备 {device.DeviceId} 的 ip \"{device.Config.Ip}\" 不是合法 IP。");
@@ -416,28 +514,52 @@ public sealed class SimulatorHost : IAsyncDisposable
     }
 
     /// <summary>WCS 显式写零任务号表示清空站台，不能靠当前寄存器为零判断：离站也会自行清零。</summary>
-    private void OnRegistersWritten(DeviceRuntime device, ushort address, byte[] payload)
+    private void OnConveyorBytesWritten(DeviceRuntime device, int byteStart, byte[] payload)
     {
-        if (!device.ProtocolTemplate.TryGetWriteField("tasknum", out FieldDescriptor taskField))
+        string? taskFieldName = device.ProtocolDefinition.ConveyorSemantics?.TaskNumField;
+        if (string.IsNullOrWhiteSpace(taskFieldName)
+            || !device.ProtocolDefinition.TryGetFieldWithFallback("write", taskFieldName, out ProtocolFieldConfig taskField, out _))
         {
             return;
         }
 
-        int byteStart = address * 2;
+        IReadOnlyList<int> relBytes = taskField.ResolvePhysicalByteOffsets();
+        if (relBytes.Count == 0)
+        {
+            return;
+        }
+
+        int byteEnd = byteStart + payload.Length;
+
         foreach (StationRuntime station in device.PhysicalStations)
         {
-            int offset = station.ByteOffset + taskField.ByteOffset - byteStart;
-            if (offset < 0 || offset + taskField.SizeInBytes > payload.Length
-                || payload[offset] != 0 || payload[offset + 1] != 0)
+            int writeBase = station.WriteByteOffset;
+            bool touched = false;
+            bool allTouchedZero = true;
+
+            foreach (int rel in relBytes)
+            {
+                int abs = writeBase + rel;
+                if (abs >= byteStart && abs < byteEnd)
+                {
+                    touched = true;
+                    byte b = payload[abs - byteStart];
+                    if (b != 0 && !(taskField.DataType == FieldKind.Ascii && b == (byte)' '))
+                    {
+                        allTouchedZero = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!touched || !allTouchedZero)
             {
                 continue;
             }
 
-            // 通信线程只投递操作，状态机及在途缓存由引擎线程统一清除。
             Engine.Enqueue(() =>
             {
-                // 若 WCS 随后已下发新任务，不能让排队的清空删除新任务。
-                if (station.ReadIncomingU16("tasknum") == 0)
+                if (string.IsNullOrEmpty(station.ReadIncomingCode(taskFieldName)))
                 {
                     Engine.Find(station.StationNo)?.ClearFromWcs();
                 }
@@ -462,20 +584,44 @@ public sealed class SimulatorHost : IAsyncDisposable
             }
 
             IPAddress address = parsedAddress;
-
             bool anyAddress = address.Equals(IPAddress.Any);
             List<ModbusDeviceBinding> bindings = [];
 
             foreach (DeviceRuntime device in _devices)
             {
+                if (!device.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 if (anyAddress || device.Config.Ip == listen.Ip)
                 {
+                    DeviceRuntime captured = device;
                     bindings.Add(new ModbusDeviceBinding(
                         device.Config.Id,
                         device.Config.SlaveId,
                         device.Space,
-                        address => DescribeAddress(device, address),
-                        (address, payload) => OnRegistersWritten(device, address, payload)));
+                        addr => DescribeAddress(captured, addr),
+                        (addr, payload) => OnConveyorBytesWritten(captured, addr * 2, payload)));
+                }
+            }
+
+            foreach (SrmDeviceRuntime srm in _srmDevices)
+            {
+                if (!srm.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (anyAddress || srm.Config.Ip == listen.Ip)
+                {
+                    SrmDeviceRuntime captured = srm;
+                    bindings.Add(new ModbusDeviceBinding(
+                        srm.DeviceId,
+                        srm.Config.SlaveId,
+                        srm.Space,
+                        addr => DescribeSrmAddress(captured, addr),
+                        (addr, payload) => captured.OnModbusRegistersWritten(addr, payload)));
                 }
             }
 

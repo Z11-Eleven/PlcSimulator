@@ -23,6 +23,19 @@ public sealed class S7OptionsConfig
     public int CommandLength => CommandPayloadOffset == 2 ? SrmLayout.CommandFrameLength : SrmLayout.CommandAreaLength;
 
     public int AlarmLength { get; set; } = SrmLayout.AlarmAreaLength;
+
+    public int ResolveCommandLength(ProtocolDefinition protocol)
+    {
+        ArgumentNullException.ThrowIfNull(protocol);
+
+        int requiredPayload = Math.Max(1, protocol.GetAreaRequiredBytes("command"));
+        if (CommandPayloadOffset == 2 && requiredPayload == SrmLayout.CommandAreaLength)
+        {
+            return SrmLayout.CommandFrameLength;
+        }
+
+        return CommandPayloadOffset + requiredPayload;
+    }
 }
 
 public sealed class S7DbRegionConfig
@@ -30,4 +43,25 @@ public sealed class S7DbRegionConfig
     public int DbNumber { get; set; }
 
     public int ByteOffset { get; set; }
+}
+
+/// <summary>输送机设备使用 S7comm 通信时的端口与 DB 映射。支持读写同 DB 或分 DB。</summary>
+public sealed class S7ConveyorOptionsConfig
+{
+    public int Port { get; set; } = 102;
+
+    public int MaxPduLength { get; set; } = 960;
+
+    public int ReadDbNumber { get; set; } = 100;
+
+    public int ReadDbByteOffset { get; set; }
+
+    /// <summary>写 DB 编号；为空时与读 DB 共用同一个 DB。</summary>
+    public int? WriteDbNumber { get; set; }
+
+    public int WriteDbByteOffset { get; set; }
+
+    public int EffectiveWriteDbNumber => WriteDbNumber ?? ReadDbNumber;
+
+    public bool IsSharedDb => WriteDbNumber is null || WriteDbNumber == ReadDbNumber;
 }

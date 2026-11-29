@@ -1,6 +1,8 @@
 using PlcSimulator.App.Conveyor;
 using PlcSimulator.App.Shared;
+using PlcSimulator.App.Shared.Protocols;
 using PlcSimulator.App.Srm;
+using PlcSimulator.Core.Protocols;
 
 namespace PlcSimulator.App;
 
@@ -30,6 +32,7 @@ internal sealed class MainForm : Form
     private readonly ToolStripButton _startAllButton = new("全部启动");
     private readonly ToolStripButton _stopAllButton = new("全部停止");
     private readonly ToolStripButton _generateConfigButton = new("配置生成…");
+    private readonly ToolStripButton _manageProtocolsButton = new("协议管理…");
     private readonly ToolStripLabel _statusLabel = new("未加载配置");
 
     private readonly ListView _overview = new();
@@ -129,6 +132,7 @@ internal sealed class MainForm : Form
         _toolStrip.Items.Add(_closeConfigButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_generateConfigButton);
+        _toolStrip.Items.Add(_manageProtocolsButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_statusLabel);
 
@@ -137,6 +141,7 @@ internal sealed class MainForm : Form
         _openConfigButton.Click += OnOpenConfigClick;
         _closeConfigButton.Click += OnCloseConfigClick;
         _generateConfigButton.Click += OnGenerateConfigClick;
+        _manageProtocolsButton.Click += OnManageProtocolsClick;
 
         _overview.Dock = DockStyle.Fill;
         _overview.View = View.Details;
@@ -501,6 +506,21 @@ internal sealed class MainForm : Form
 
         dialog.ConfigGenerated += OnConfigGenerated;
         dialog.ShowDialog(this);
+    }
+
+    private void OnManageProtocolsClick(object? sender, EventArgs e)
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        using var dialog = new ProtocolManagerForm(ProtocolCatalog.GetDefaultLibraryDirectory());
+        dialog.ShowDialog(this);
+        if (dialog.HasChanges && _configs.Count > 0)
+        {
+            SetStatus("协议库已更新；已打开的配置窗口请点击「重新加载」使变更生效");
+        }
     }
 
     private void OnConfigGenerated(object? sender, string configPath)

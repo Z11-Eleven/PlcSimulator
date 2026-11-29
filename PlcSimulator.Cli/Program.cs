@@ -143,7 +143,8 @@ static async Task<int> ServeAsync(string[] args)
         frameLog.EntryAdded += (_, entry) => WriteLine($"{entry.DirectionText} [{entry.DeviceId}] {entry.Summary}");
     }
 
-    await using SimulatorHost host = SimulatorHost.Create(loadResult.Config, frameLog);
+    string? baseDir = Path.GetDirectoryName(Path.GetFullPath(configPath));
+    await using SimulatorHost host = SimulatorHost.Create(loadResult.Config, frameLog, baseDir);
     host.Log = WriteLine;
 
     using var cts = new CancellationTokenSource();
@@ -203,29 +204,33 @@ static int Check(string[] args)
 
     if (loadResult.IsValid)
     {
+        string? baseDir = Path.GetDirectoryName(Path.GetFullPath(configPath));
         int srmCount = loadResult.Config.Devices.Count(
-            static d => string.Equals(d.Protocol, "Socket", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(d.Protocol, "S7", StringComparison.OrdinalIgnoreCase));
+            d => d.ResolveDeviceKind(ProtocolCatalog.Resolve(d.ProtocolType, loadResult.Config, baseDir)) == ProtocolDeviceKind.Srm);
 
         Console.WriteLine(
             $"配置有效：{loadResult.Config.Devices.Count} 台设备"
             + $"（输送线 {loadResult.Config.Devices.Count - srmCount} 台、堆垛机 {srmCount} 台），"
-            + $"{loadResult.Config.Devices.Sum(static d => d.Stations.Count)} 个站台。");
+            + $"{loadResult.Config.Devices.Sum(static d => d.Stations.Count)} 个站台，"
+            + $"内联协议 {loadResult.Config.Protocols.Count} 个。");
 
         Console.WriteLine();
         Console.WriteLine("点位映射：");
 
         foreach (DeviceConfig device in loadResult.Config.Devices)
         {
-            if (string.Equals(device.Protocol, "Socket", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(device.Protocol, "S7", StringComparison.OrdinalIgnoreCase))
+            ProtocolDefinition protocol = ProtocolCatalog.Resolve(device.ProtocolType, loadResult.Config, baseDir);
+            if (device.ResolveDeviceKind(protocol) == ProtocolDeviceKind.Srm)
             {
-                PrintSrmDevice(device);
+                PrintSrmDevice(device, protocol);
                 continue;
             }
 
             Console.WriteLine();
-            Console.WriteLine($"  设备 {device.Id}  {device.Ip}:{device.Port}  站号 {device.SlaveId}  对接协议 {device.ProtocolType}");
+            string endpoint = device.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && device.S7Conveyor is { } s7
+                ? $"{device.Ip}:{s7.Port}  S7 读DB{s7.ReadDbNumber}.{s7.ReadDbByteOffset} / 写DB{s7.EffectiveWriteDbNumber}.{s7.WriteDbByteOffset}"
+                : $"{device.Ip}:{device.Port}  站号 {device.SlaveId}";
+            Console.WriteLine($"  设备 {device.Id}  {endpoint}  对接协议 {protocol.Name}（{device.Protocol}）");
 
             foreach (RegisterBlockConfig block in device.Blocks)
             {
@@ -236,9 +241,10 @@ static int Check(string[] args)
 
             foreach (StationConfig station in device.Stations)
             {
+                string writeNote = station.WriteByteOffset is int wo ? $"  写字节 {wo}" : string.Empty;
                 Console.WriteLine(
                     $"    站台 {station.StationNo}：字节 [{station.ByteOffset}, {station.ByteOffset + station.LengthBytes})"
-                    + $" = 寄存器 [{station.ByteOffset / 2}, {(station.ByteOffset + station.LengthBytes) / 2})");
+                    + $" = 寄存器 [{station.ByteOffset / 2}, {(station.ByteOffset + station.LengthBytes) / 2}){writeNote}");
             }
         }
 
@@ -248,32 +254,39 @@ static int Check(string[] args)
     return 1;
 }
 
-/// <summary>堆垛机（Socket 传输）的点位摘要：三个端口与三段区间的字节范围。</summary>
-static void PrintSrmDevice(DeviceConfig device)
+static void PrintSrmDevice(DeviceConfig device, ProtocolDefinition protocol)
 {
     Console.WriteLine();
-    Console.WriteLine($"  设备 {device.Id}  {device.Ip}  对接协议 {device.ProtocolType}（堆垛机 · {device.Protocol} 传输）");
+    Console.WriteLine($"  设备 {device.Id}  {device.Ip}  对接协议 {protocol.Name}（堆垛机 · {device.Protocol} 传输）");
 
+    int cmdLen = Math.Max(1, protocol.GetAreaRequiredBytes("command"));
     if (device.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && device.S7 is S7OptionsConfig s7)
     {
         Console.WriteLine($"    S7 端口 {s7.Port}，最大 PDU {s7.MaxPduLength} 字节");
-        Console.WriteLine($"    指令 DB{s7.Command.DbNumber}.{s7.Command.ByteOffset}（{s7.CommandLength} 字节，负载偏移 {s7.CommandPayloadOffset}，可写）"
+        Console.WriteLine($"    指令 DB{s7.Command.DbNumber}.{s7.Command.ByteOffset}（{s7.ResolveCommandLength(protocol)} 字节，负载偏移 {s7.CommandPayloadOffset}，可写）"
             + $" / 状态 DB{s7.Status.DbNumber}.{s7.Status.ByteOffset}（{s7.StatusLength} 字节，只读）"
             + $" / 报警 DB{s7.Alarm.DbNumber}.{s7.Alarm.ByteOffset}（{s7.AlarmLength} 字节，只读）");
     }
 
-    if (device.SocketPorts is SocketPortsConfig ports)
+    if (device.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase) && device.ModbusSrm is ModbusSrmOptionsConfig modbus)
     {
-        Console.WriteLine($"    端口：指令 {ports.Command} / 状态 {ports.Status} / 报警 {ports.Alarm}");
-        Console.WriteLine(
-            $"    帧长：指令 {SrmLayout.CommandFrameLength} 字节（固定）"
-            + $"，状态 {ports.StatusFrameLength} 字节，报警 {ports.AlarmFrameLength} 字节");
+        int statusLen = modbus.StatusLength ?? protocol.GetAreaDefaultBytes("status");
+        int alarmLen = modbus.AlarmLength ?? protocol.GetAreaDefaultBytes("alarm");
+        Console.WriteLine($"    Modbus 端口 {device.Port}  站号 {device.SlaveId}");
+        Console.WriteLine($"    指令字节 [{modbus.CommandByteOffset}, {modbus.CommandByteOffset + modbus.CommandPayloadOffset + cmdLen})（前导 {modbus.CommandPayloadOffset}）"
+            + $" / 状态 [{modbus.StatusByteOffset}, {modbus.StatusByteOffset + statusLen})"
+            + $" / 报警 [{modbus.AlarmByteOffset}, {modbus.AlarmByteOffset + alarmLen})");
     }
 
-    Console.WriteLine(
-        $"    数据区：指令 [{SrmLayout.CommandAreaBase}, {SrmLayout.CommandAreaBase + SrmLayout.CommandAreaLength})"
-        + $"，状态 [{SrmLayout.StatusAreaBase}, {SrmLayout.StatusAreaBase + SrmLayout.StatusAreaLength})"
-        + $"，报警 [{SrmLayout.AlarmAreaBase}, {SrmLayout.AlarmAreaBase + SrmLayout.AlarmAreaLength})");
+    if (device.SocketPorts is SocketPortsConfig ports)
+    {
+        int payloadOffset = protocol.GetArea("command")?.PayloadOffset ?? SrmLayout.CommandPayloadOffset;
+        int frameLen = payloadOffset == 2 && cmdLen == SrmLayout.CommandAreaLength ? SrmLayout.CommandFrameLength : payloadOffset + cmdLen;
+        Console.WriteLine($"    端口：指令 {ports.Command} / 状态 {ports.Status} / 报警 {ports.Alarm}");
+        Console.WriteLine(
+            $"    帧长：指令 {frameLen} 字节"
+            + $"，状态 {ports.StatusFrameLength} 字节，报警 {ports.AlarmFrameLength} 字节");
+    }
 
     if (device.Srm is SrmOptionsConfig srm)
     {
@@ -387,7 +400,8 @@ static async Task<int> SrmAsync(string[] args)
             Console.WriteLine($"  {entry.DirectionText} [{entry.DeviceId}] {entry.Summary}");
     }
 
-    await using SimulatorHost host = SimulatorHost.Create(loadResult.Config, frameLog);
+    string? baseDir = Path.GetDirectoryName(Path.GetFullPath(configPath));
+    await using SimulatorHost host = SimulatorHost.Create(loadResult.Config, frameLog, baseDir);
     host.Log = static message => Console.WriteLine($"  · {message}");
 
     using var cts = new CancellationTokenSource();

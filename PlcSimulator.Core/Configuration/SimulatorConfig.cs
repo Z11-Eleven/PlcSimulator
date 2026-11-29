@@ -1,3 +1,5 @@
+using PlcSimulator.Core.Protocols;
+
 namespace PlcSimulator.Core.Configuration;
 
 public sealed class SimulatorConfig
@@ -9,6 +11,13 @@ public sealed class SimulatorConfig
     public ByteOrderConfig ByteOrder { get; set; } = new();
 
     public FaultInjectionConfig FaultInjection { get; set; } = new();
+
+    /// <summary>配置内联自定义协议（优先级高于外部协议库与内置预设）。</summary>
+    public Dictionary<string, ProtocolDefinition> Protocols { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>可选外部协议库目录（相对配置文件目录或绝对路径）。</summary>
+    public string? ProtocolDirectory { get; set; }
 
     public List<DeviceConfig> Devices { get; set; } = [];
 }

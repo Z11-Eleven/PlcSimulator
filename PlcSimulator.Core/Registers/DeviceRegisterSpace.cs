@@ -109,6 +109,18 @@ public sealed class DeviceRegisterSpace : IRegisterSpace
 
         int byteOffset = bitAddress / 8;
         byte mask = (byte)(1 << (bitAddress % 8));
+        return TryModifyByte(byteOffset, mask, value ? mask : (byte)0);
+    }
+
+    /// <summary>
+    /// 在同一把锁内对单个字节做掩码清除与置位，避免与并发写同字节其他位的线程丢失更新。
+    /// </summary>
+    public bool TryModifyByte(int byteOffset, byte clearMask, byte setMask)
+    {
+        if (byteOffset < 0)
+        {
+            return false;
+        }
 
         lock (_sync)
         {
@@ -118,9 +130,7 @@ public sealed class DeviceRegisterSpace : IRegisterSpace
             }
 
             int offset = byteOffset - block.BaseByteOffset;
-            block.Data[offset] = value
-                ? (byte)(block.Data[offset] | mask)
-                : (byte)(block.Data[offset] & ~mask);
+            block.Data[offset] = (byte)((block.Data[offset] & ~clearMask) | setMask);
 
             _dirty.Mark(byteOffset, 1);
             Interlocked.Increment(ref _version);

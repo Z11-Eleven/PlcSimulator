@@ -9,6 +9,9 @@ public enum FieldKind
     I32,
     Ascii,
     Hex,
+    I8,
+    Float32,
+    Bit,
 }
 
 /// <summary>站台数据块内的一个字段。偏移一律以字节计，与数据库 value 字段同口径。</summary>
@@ -16,10 +19,11 @@ public sealed record FieldDescriptor(string Name, int ByteOffset, FieldKind Kind
 {
     public int SizeInBytes => Kind switch
     {
-        FieldKind.U8 => 1,
+        FieldKind.U8 or FieldKind.I8 => 1,
         FieldKind.U16 or FieldKind.I16 => 2,
-        FieldKind.U32 or FieldKind.I32 => 4,
+        FieldKind.U32 or FieldKind.I32 or FieldKind.Float32 => 4,
         FieldKind.Ascii or FieldKind.Hex => Length,
+        FieldKind.Bit => Length > 0 ? Length : 1,
         _ => 0,
     };
 

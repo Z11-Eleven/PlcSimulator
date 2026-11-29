@@ -101,7 +101,7 @@ public sealed class StationStateView : UserControl
             SetCell(row, ColumnState, snapshot.StateText);
             SetCell(row, ColumnStep, snapshot.LastEvent);
             SetCell(row, ColumnDwell, $"{snapshot.TimeInState.TotalSeconds:F1} s");
-            SetCell(row, ColumnTaskNum, snapshot.TaskNum == 0 ? string.Empty : snapshot.TaskNum.ToString());
+            SetCell(row, ColumnTaskNum, snapshot.TaskDisplay);
             SetCell(row, ColumnBarcode, snapshot.Barcode);
             SetCell(row, ColumnInject, snapshot.State == StationState.Idle ? "有货" : "清空");
             SetCell(row, ColumnManual, ManualButtonText(snapshot.Manual));
