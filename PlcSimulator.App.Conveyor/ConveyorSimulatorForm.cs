@@ -44,6 +44,15 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
         _faultView.RefreshHits();
     }
 
+    protected override void ApplyTheme()
+    {
+        base.ApplyTheme();
+        _pointView.ApplyTheme();
+        _stateView.ApplyTheme();
+        _pathView.ApplyTheme();
+        _faultView.ApplyTheme();
+    }
+
     /// <summary>
     /// 两类设备挤在一份配置里时给个明示：本窗口只显示输送线，堆垛机那半边会照常起服务，
     /// 但没有可操作的界面、报文还会混进本窗口的日志。用常驻横幅而不是弹框——每次打开都弹会烦。

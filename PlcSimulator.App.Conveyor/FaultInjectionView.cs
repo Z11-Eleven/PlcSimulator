@@ -19,6 +19,7 @@ public sealed class FaultInjectionView : UserControl
     private readonly Label _summary = new();
     private IFaultInjector _injector = PassThroughFaultInjector.Instance;
     private bool _loading;
+    private bool _summaryHighlightError;
 
     public FaultInjectionView()
     {
@@ -81,12 +82,35 @@ public sealed class FaultInjectionView : UserControl
         if (_injector.Enabled)
         {
             _summary.Text = $"故障注入已启用，共 {_injector.Rules.Count} 条规则。被故障命中的报文会在「报文日志」里标注规则名。";
-            _summary.ForeColor = Color.Firebrick;
+            _summaryHighlightError = true;
         }
         else
         {
             _summary.Text = "故障注入未启用（配置里 faultInjection.enabled 为 false，或没有任何启用的规则）。";
-            _summary.ForeColor = Color.DimGray;
+            _summaryHighlightError = false;
+        }
+
+        ApplySummaryStyle();
+    }
+
+    public void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        ApplySummaryStyle();
+        _grid.Invalidate();
+    }
+
+    private void ApplySummaryStyle()
+    {
+        if (_summaryHighlightError)
+        {
+            _summary.BackColor = UiTheme.Colors.Error.Back;
+            _summary.ForeColor = UiTheme.Colors.Error.Fore;
+        }
+        else
+        {
+            _summary.BackColor = UiTheme.Colors.Panel;
+            _summary.ForeColor = UiTheme.Colors.Muted;
         }
     }
 
@@ -138,7 +162,8 @@ public sealed class FaultInjectionView : UserControl
         if (!_injector.SetRuleEnabledAt(e.RowIndex, enabled))
         {
             _summary.Text = $"未能切换第 {e.RowIndex + 1} 条规则。";
-            _summary.ForeColor = Color.Firebrick;
+            _summaryHighlightError = true;
+            ApplySummaryStyle();
         }
     }
 }

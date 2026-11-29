@@ -23,8 +23,6 @@ public sealed class SrmStateView : UserControl
     private const int ColumnFire = 8;
     private const int ColumnReset = 9;
 
-    private static readonly Color ManualRowColor = Color.FromArgb(255, 243, 224);
-
     private readonly BufferedDataGridView _grid = new();
     private SimulationEngine? _engine;
     private List<SrmMachine> _machines = [];
@@ -66,10 +64,11 @@ public sealed class SrmStateView : UserControl
             SrmMachine machine = _machines[i];
             SrmSnapshot snapshot = machine.Snapshot();
             SrmSemanticsConfig sem = machine.Runtime.ProtocolDefinition.SrmSemantics ?? new SrmSemanticsConfig();
+            (string modeText, UiTheme.Tone modeTone) = ModeDisplay(snapshot.FunctionMode, sem);
             DataGridViewRow row = _grid.Rows[i];
 
             SetCell(row, ColumnReport, ReportText(snapshot.FunctionReport, sem));
-            SetCell(row, ColumnMode, ModeText(snapshot.FunctionMode, sem));
+            SetCell(row, ColumnMode, modeText);
             SetCell(row, ColumnPosition, snapshot.Position.ToChineseText());
             SetCell(row, ColumnFork1, ForkText(snapshot.Forks, 1));
             SetCell(row, ColumnFork2, ForkText(snapshot.Forks, 2));
@@ -77,16 +76,38 @@ public sealed class SrmStateView : UserControl
             SetCell(row, ColumnManual, ManualButtonText(machine.Manual));
             SetCell(row, ColumnFire, FireButtonText(machine.FireAlarm));
 
-            row.Cells[ColumnReport].Style.BackColor = ReportColor(snapshot.FunctionReport, sem);
-            row.Cells[ColumnReport].Style.ForeColor = Color.White;
+            ReportTone(snapshot.FunctionReport, sem).Apply(row.Cells[ColumnReport].Style);
+            modeTone.Apply(row.Cells[ColumnMode].Style);
 
             // 打手动的整行铺底色，与站台面板的观感一致。
-            Color rowColor = machine.Manual ? ManualRowColor : Color.White;
+            Color rowColor = machine.Manual ? UiTheme.Colors.Warning.Back : UiTheme.Colors.Surface;
             if (row.DefaultCellStyle.BackColor != rowColor)
             {
                 row.DefaultCellStyle.BackColor = rowColor;
             }
+
+            if (row.DefaultCellStyle.ForeColor != UiTheme.Colors.Text)
+            {
+                row.DefaultCellStyle.ForeColor = UiTheme.Colors.Text;
+            }
+
+            if (row.DefaultCellStyle.SelectionBackColor != UiTheme.Colors.Selection)
+            {
+                row.DefaultCellStyle.SelectionBackColor = UiTheme.Colors.Selection;
+            }
+
+            if (row.DefaultCellStyle.SelectionForeColor != UiTheme.Colors.Text)
+            {
+                row.DefaultCellStyle.SelectionForeColor = UiTheme.Colors.Text;
+            }
         }
+    }
+
+    public void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        UpdateMachines();
+        _grid.Invalidate();
     }
 
     private static string ManualButtonText(bool manual) => manual ? "恢复自动" : "打手动";
@@ -107,11 +128,11 @@ public sealed class SrmStateView : UserControl
         return report.ToString();
     }
 
-    private static string ModeText(int mode, SrmSemanticsConfig sem)
+    private static (string Text, UiTheme.Tone Tone) ModeDisplay(int mode, SrmSemanticsConfig sem)
     {
         if (sem.ModeFault != 0 && (mode & sem.ModeFault) == sem.ModeFault)
         {
-            return "故障";
+            return ("故障", UiTheme.Colors.Error);
         }
 
         bool isManual = sem.ModeManual != 0
@@ -119,11 +140,11 @@ public sealed class SrmStateView : UserControl
             : sem.ModeAutoBit != 0 && (mode & sem.ModeAutoBit) == 0;
         if (isManual)
         {
-            return "手动";
+            return ("手动", UiTheme.Colors.Warning);
         }
 
         bool isReady = sem.ModeReadyBit != 0 && (mode & sem.ModeReadyBit) == sem.ModeReadyBit;
-        return isReady ? "自动·就绪" : "自动";
+        return (isReady ? "自动·就绪" : "自动", UiTheme.Colors.Ready);
     }
 
     private static string ForkText(IReadOnlyList<SrmForkSnapshot> forks, byte forkNo)
@@ -140,19 +161,19 @@ public sealed class SrmStateView : UserControl
         return "—";   // 单货叉配置下没有第 2 个货叉
     }
 
-    private static Color ReportColor(int report, SrmSemanticsConfig sem)
+    private static UiTheme.Tone ReportTone(int report, SrmSemanticsConfig sem)
     {
         if (report == sem.Idle)
         {
-            return Color.FromArgb(76, 175, 80);
+            return new(UiTheme.Colors.Panel, UiTheme.Colors.Muted);
         }
 
         if (report == sem.GetDone || report == sem.PutDone || report == sem.StockDone || report == sem.PosGetDone)
         {
-            return Color.FromArgb(0, 188, 212);
+            return UiTheme.Colors.Active;
         }
 
-        return Color.FromArgb(255, 152, 0);
+        return UiTheme.Colors.Ready;
     }
 
     private static void SetCell(DataGridViewRow row, int columnIndex, string value)

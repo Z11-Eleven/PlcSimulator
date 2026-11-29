@@ -1,4 +1,5 @@
 using System.Text;
+using PlcSimulator.App.Shared;
 using PlcSimulator.Devices;
 using PlcSimulator.Devices.Stations;
 using PlcSimulator.Devices.Topology;
@@ -35,7 +36,6 @@ public sealed class PathDiagnosticView : UserControl
     {
         Text = "填站台号后回车或点「诊断」。只读分析，不会下发任务、不改动现场状态。",
         AutoSize = true,
-        ForeColor = Color.FromArgb(130, 130, 130),
     };
 
     private SimulatorHost? _host;
@@ -49,7 +49,6 @@ public sealed class PathDiagnosticView : UserControl
         _output.ReadOnly = true;
         _output.ScrollBars = ScrollBars.Both;
         _output.WordWrap = false;
-        _output.BackColor = Color.White;
         _output.Dock = DockStyle.Fill;
 
         _from.KeyDown += OnInputKeyDown;
@@ -74,6 +73,13 @@ public sealed class PathDiagnosticView : UserControl
     {
         _host = host;
         _output.Clear();
+    }
+
+    public void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        UiTheme.MutedLabel(_hint);
+        UiTheme.AccentButton(_diagnose);
     }
 
     private void LayoutForm()

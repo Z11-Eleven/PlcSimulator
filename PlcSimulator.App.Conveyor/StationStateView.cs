@@ -22,8 +22,6 @@ public sealed class StationStateView : UserControl
     private const int ColumnManual = 8;
     private const int ColumnReset = 9;
 
-    private static readonly Color ManualRowColor = Color.FromArgb(255, 243, 224);
-
     private readonly BufferedDataGridView _grid = new();
     private readonly DeviceSearchBar _search = new();
     private SimulationEngine? _engine;
@@ -106,29 +104,52 @@ public sealed class StationStateView : UserControl
             SetCell(row, ColumnInject, snapshot.State == StationState.Idle ? "有货" : "清空");
             SetCell(row, ColumnManual, ManualButtonText(snapshot.Manual));
 
-            row.Cells[ColumnState].Style.BackColor = StateColor(snapshot.State);
-            row.Cells[ColumnState].Style.ForeColor = Color.White;
+            StateTone(snapshot.State).Apply(row.Cells[ColumnState].Style);
 
             // 手动站台整行铺底色，堵塞时一眼能看出卡在哪个站台。
-            Color rowColor = snapshot.Manual ? ManualRowColor : Color.White;
+            Color rowColor = snapshot.Manual ? UiTheme.Colors.Warning.Back : UiTheme.Colors.Surface;
             if (row.DefaultCellStyle.BackColor != rowColor)
             {
                 row.DefaultCellStyle.BackColor = rowColor;
             }
+
+            if (row.DefaultCellStyle.ForeColor != UiTheme.Colors.Text)
+            {
+                row.DefaultCellStyle.ForeColor = UiTheme.Colors.Text;
+            }
+
+            if (row.DefaultCellStyle.SelectionBackColor != UiTheme.Colors.Selection)
+            {
+                row.DefaultCellStyle.SelectionBackColor = UiTheme.Colors.Selection;
+            }
+
+            if (row.DefaultCellStyle.SelectionForeColor != UiTheme.Colors.Text)
+            {
+                row.DefaultCellStyle.SelectionForeColor = UiTheme.Colors.Text;
+            }
         }
+    }
+
+    public void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        if (_engine is not null)
+        {
+            Update(_engine.Snapshots());
+        }
+
+        _grid.Invalidate();
     }
 
     private static string ManualButtonText(bool manual) => manual ? "恢复自动" : "打手动";
 
-    private static Color StateColor(StationState state) => state switch
+    private static UiTheme.Tone StateTone(StationState state) => state switch
     {
-        StationState.Idle => Color.FromArgb(76, 175, 80),
-        StationState.Loaded => Color.FromArgb(33, 150, 243),
-        StationState.Executing => Color.FromArgb(255, 152, 0),
-        StationState.WaitingDownstream => Color.FromArgb(156, 39, 176),
-        StationState.Done => Color.FromArgb(0, 188, 212),
-        StationState.Fault => Color.FromArgb(244, 67, 54),
-        _ => Color.FromArgb(158, 158, 158),
+        StationState.Executing or StationState.Transferring => UiTheme.Colors.Ready,
+        StationState.WaitingDownstream => UiTheme.Colors.Warning,
+        StationState.Fault => UiTheme.Colors.Error,
+        StationState.Loaded or StationState.Done => UiTheme.Colors.Active,
+        _ => new(UiTheme.Colors.Panel, UiTheme.Colors.Muted),
     };
 
     private static void SetCell(DataGridViewRow row, int columnIndex, string value)

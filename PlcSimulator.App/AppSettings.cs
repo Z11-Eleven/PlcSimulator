@@ -36,16 +36,21 @@ internal sealed class AppSettings
     /// <summary>「配置生成」页上次的输出路径。</summary>
     public string? LastOutputPath { get; set; }
 
-    public static AppSettings Load()
+    /// <summary>界面外观主题名称（对应 <c>AppTheme</c> 枚举名）。</summary>
+    public string? Theme { get; set; }
+
+    public static AppSettings Load() => Load(SettingsFile);
+
+    internal static AppSettings Load(string settingsFile)
     {
         try
         {
-            if (!File.Exists(SettingsFile))
+            if (!File.Exists(settingsFile))
             {
                 return new AppSettings();
             }
 
-            AppSettings settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsFile))
+            AppSettings settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(settingsFile))
                 ?? new AppSettings();
 
             // 老设置文件里只有单个 LastConfigPath：不迁移的话，用户升级后
@@ -65,13 +70,20 @@ internal sealed class AppSettings
         }
     }
 
-    public void Save()
+    public void Save() => Save(SettingsFile);
+
+    internal void Save(string settingsFile)
     {
         try
         {
-            Directory.CreateDirectory(SettingsDirectory);
+            string? directory = Path.GetDirectoryName(settingsFile);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
             File.WriteAllText(
-                SettingsFile,
+                settingsFile,
                 JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

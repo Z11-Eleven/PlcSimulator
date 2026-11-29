@@ -155,6 +155,12 @@ public sealed class PointMonitorView : UserControl
         _grid.Invalidate();
     }
 
+    public void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        _grid.Invalidate();
+    }
+
     private static bool OverlapsField(List<(int Start, int End)> ranges, int stationBaseOffset, ProtocolFieldConfig field)
     {
         if (ranges.Count == 0)
@@ -391,8 +397,10 @@ public sealed class PointMonitorView : UserControl
 
                 if (writeSide.Length > 0 && !string.Equals(readSide, writeSide, StringComparison.Ordinal))
                 {
-                    e.CellStyle.BackColor = Color.FromArgb(255, 224, 178);
-                    e.CellStyle.ForeColor = Color.FromArgb(150, 40, 0);
+                    if (e.CellStyle is not null)
+                    {
+                        UiTheme.Colors.Error.Apply(e.CellStyle);
+                    }
                     return;
                 }
             }
@@ -404,7 +412,10 @@ public sealed class PointMonitorView : UserControl
             return;
         }
 
-        e.CellStyle.BackColor = Color.FromArgb(255, 245, 200);
+        if (e.CellStyle is not null)
+        {
+            UiTheme.Colors.Warning.Apply(e.CellStyle);
+        }
     }
 
     private sealed record DeviceRange(DeviceRuntime Device, int RowStart, int RowCount);

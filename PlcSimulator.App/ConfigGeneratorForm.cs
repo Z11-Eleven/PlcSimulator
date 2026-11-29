@@ -1,3 +1,4 @@
+using PlcSimulator.App.Shared;
 using PlcSimulator.App.Views;
 
 namespace PlcSimulator.App;
@@ -26,6 +27,34 @@ internal sealed class ConfigGeneratorForm : Form
         _view.PrefillPaths(csvPath, outputPath);
 
         Controls.Add(_view);
+        ApplyTheme();
+        UiTheme.Changed += OnThemeChanged;
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UiTheme.ApplyWindowChrome(this);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        UiTheme.Changed -= OnThemeChanged;
+        base.OnFormClosed(e);
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        if (!IsDisposed)
+        {
+            ApplyTheme();
+        }
+    }
+
+    private void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        _view.ApplyTheme();
     }
 
     /// <summary>生成完成时触发，参数是生成出来的配置路径。</summary>

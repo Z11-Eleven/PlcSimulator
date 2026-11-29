@@ -12,7 +12,7 @@ public sealed class FrameLogView : UserControl
 {
     private const int MaxRendered = 20_000;
 
-    private readonly ListView _list = new();
+    private readonly ThemedListView _list = new();
     private readonly List<FrameLogEntry> _entries = [];
     private readonly List<FrameLogEntry> _visibleEntries = [];
     private readonly ToolStrip _toolStrip = new();
@@ -57,6 +57,12 @@ public sealed class FrameLogView : UserControl
         _list.VirtualListSize = 0;
     }
 
+    public void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        _list.Invalidate();
+    }
+
     private void RefreshVisibleEntries()
     {
         _visibleEntries.Clear();
@@ -84,7 +90,6 @@ public sealed class FrameLogView : UserControl
         _list.View = View.Details;
         _list.VirtualMode = true;
         _list.FullRowSelect = true;
-        _list.GridLines = true;
         _list.HideSelection = false;
 
         _list.Columns.Add("时间", 110);

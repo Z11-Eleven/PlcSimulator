@@ -144,12 +144,12 @@ public static class ConfigBuilder
                 stationNo,
                 ImportTable.Cell(raw, iName),
                 options.IpOverride ?? ImportTable.Cell(raw, iUser),
-                FirstPart(ImportTable.Cell(raw, iObjects)),
+                FirstDbItem(ImportTable.Cell(raw, iObjects)),
                 ImportTable.Cell(raw, iBelong),
                 ImportTable.Cell(raw, iGroup),
                 ImportTable.Cell(raw, iProtocol),
-                ToInt(FirstPart(ImportTable.Cell(raw, iValue))),
-                ToInt(FirstPart(ImportTable.Cell(raw, iSignal))),
+                ToInt(FirstDbItem(ImportTable.Cell(raw, iValue))),
+                ToInt(FirstDbItem(ImportTable.Cell(raw, iSignal))),
                 ToInt(ImportTable.Cell(raw, iType)),
                 ToInt(ImportTable.Cell(raw, iX)),
                 ToInt(ImportTable.Cell(raw, iY)),
@@ -335,8 +335,12 @@ public static class ConfigBuilder
         return config;
     }
 
-    private static string FirstPart(string value)
-        => value.Split(',')[0].Trim();
+    // 输送机模拟只使用首项 DB 的编号、偏移和长度。兼容四项和五项导出，后续项不参与生成或校验。
+    private static string FirstDbItem(string value)
+    {
+        int separator = value.IndexOf(',');
+        return (separator < 0 ? value : value[..separator]).Trim();
+    }
 
     /// <summary>数据库导出里空值写成 "null"，这里归一成空串。</summary>
     private static string Normalize(string value)

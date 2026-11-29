@@ -56,7 +56,9 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- serve --config PlcSimulato
 | `locationx/locationy/width/height` | 站台布局 |
 | `arrowdirection`、`zonecode`、`remark`、`field5` | 方向、分区与拓扑辅助信息 |
 
-地址单位默认“寄存器”：字节地址和长度均为输入值乘以 2。选择“字节”时直接使用输入值。
+`objects`、`value` 和 `signaltype` 支持逗号分隔的四项和五项配置，也兼容单值。
+生成时只用首项 DB 编号分组，并取首项偏移和长度。后续项可以留空，不参与校验。
+地址单位默认“寄存器”：字节地址和长度均为首项值乘以 2。选择“字节”时直接使用首项值。
 `belong=0` 的行和站台编号为空的行会跳过，并在生成日志中说明。
 
 ```powershell

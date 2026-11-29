@@ -260,7 +260,7 @@ public sealed class SrmPointMonitorView : UserControl
         if (_lastChanged.TryGetValue(_rows[e.RowIndex], out DateTime changed)
             && (DateTime.Now - changed).TotalMilliseconds <= 800)
         {
-            e.CellStyle.BackColor = Color.FromArgb(255, 245, 200);
+            UiTheme.Colors.Warning.Apply(e.CellStyle);
         }
     }
 
