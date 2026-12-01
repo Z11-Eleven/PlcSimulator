@@ -43,7 +43,7 @@ public sealed class SrmStateView : UserControl
         foreach (SrmMachine machine in _machines)
         {
             _grid.Rows.Add(
-                machine.DeviceId,
+                machine.DeviceId + (machine.Runtime.Options.Interaction.Enabled ? "（联动）" : "（独立）"),
                 string.Empty,
                 string.Empty,
                 string.Empty,

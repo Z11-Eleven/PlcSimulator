@@ -111,6 +111,7 @@ public static class SrmConfigBuilder
             {
                 ForkType = forkType, ForkCount = forks, TravelDelayMs = options.TravelDelayMs,
                 ActionDelayMs = options.ActionDelayMs, JitterMs = options.JitterMs,
+                Interaction = new() { Enabled = options.EnableDeviceInteraction },
                 PickStations = Stations(Common("pickstation")), PutStations = Stations(Common("putstation")),
                 NearFarStationsRaw = Common("field4"), AvoidanceRaw = Common("field5"),
             };

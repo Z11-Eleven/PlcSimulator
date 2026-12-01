@@ -28,12 +28,15 @@ public sealed class SimulatorHost : IAsyncDisposable
     private readonly List<IProtocolServer> _servers = [];
     private readonly Dictionary<string, ByteOrderPolicy> _policies = new(StringComparer.OrdinalIgnoreCase);
     private Action<string>? _log;
+    private readonly DeviceInteractionCoordinator.Endpoint _interaction;
 
-    private SimulatorHost(SimulatorConfig config, IFrameLog frameLog, string? configBaseDir)
+    private SimulatorHost(SimulatorConfig config, IFrameLog frameLog, string? configBaseDir,
+        DeviceInteractionCoordinator coordinator)
     {
         _config = config;
         _frameLog = frameLog;
         _configBaseDir = configBaseDir;
+        _interaction = coordinator.Register(this);
     }
 
     public Action<string>? Log
@@ -58,12 +61,15 @@ public sealed class SimulatorHost : IAsyncDisposable
 
     public bool IsRunning => _servers.Count > 0;
 
-    public static SimulatorHost Create(SimulatorConfig config, IFrameLog? frameLog = null, string? configBaseDir = null)
+    public static SimulatorHost Create(SimulatorConfig config, IFrameLog? frameLog = null, string? configBaseDir = null,
+        DeviceInteractionCoordinator? coordinator = null)
     {
         ArgumentNullException.ThrowIfNull(config);
 
-        var host = new SimulatorHost(config, frameLog ?? NullFrameLog.Instance, configBaseDir);
-        host.Build();
+        var host = new SimulatorHost(config, frameLog ?? NullFrameLog.Instance, configBaseDir,
+            coordinator ?? new DeviceInteractionCoordinator());
+        try { host.Build(); }
+        catch { host._interaction.Dispose(); throw; }
         return host;
     }
 
@@ -151,6 +157,7 @@ public sealed class SimulatorHost : IAsyncDisposable
 
     public async Task StopAsync()
     {
+        _interaction.CancelPending();
         await Engine.StopAsync().ConfigureAwait(false);
 
         if (_servers.Count == 0)
@@ -229,7 +236,17 @@ public sealed class SimulatorHost : IAsyncDisposable
         _servers.Add(server);
     }
 
-    public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await StopAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _interaction.Dispose();
+        }
+    }
 
     private async Task StartS7Async(CancellationToken cancellationToken)
     {
@@ -328,7 +345,7 @@ public sealed class SimulatorHost : IAsyncDisposable
                     protocol,
                     Resolve(deviceConfig.ReadByteOrderPolicy),
                     Resolve(deviceConfig.SingleFieldWriteByteOrderPolicy));
-                var machine = new SrmMachine(srmRuntime);
+                var machine = new SrmMachine(srmRuntime, interactionGateway: _interaction);
 
                 machine.StateChanged += (_, snapshot) => Log?.Invoke(
                     $"[{snapshot.DeviceId}] {snapshot.LastEvent}");

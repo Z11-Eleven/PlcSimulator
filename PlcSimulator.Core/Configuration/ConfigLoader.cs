@@ -553,6 +553,11 @@ public static class ConfigLoader
             errors.Add($"设备 {label} 的 srm 延时参数不能为负。");
         }
 
+        if (srm.Interaction is null)
+        {
+            errors.Add($"设备 {label} 的 srm.interaction 不能为 null；独立运行请设置 enabled=false。");
+        }
+
         if (srm.ForkCount is < 1 or > 2)
         {
             errors.Add($"设备 {label} 的 srm.forkCount={srm.ForkCount} 只能是 1 或 2。");

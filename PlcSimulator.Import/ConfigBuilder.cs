@@ -23,6 +23,8 @@ public sealed class ImportOptions
 
     public int TravelDelayMs { get; set; } = 1000;
 
+    public bool EnableDeviceInteraction { get; set; }
+
     public S7OptionsConfig S7 { get; set; } = new();
 
     public S7ConveyorOptionsConfig S7Conveyor { get; set; } = new();

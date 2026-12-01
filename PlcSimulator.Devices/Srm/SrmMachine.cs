@@ -1,5 +1,6 @@
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Protocols;
+using PlcSimulator.Core.Interactions;
 
 namespace PlcSimulator.Devices.Srm;
 
@@ -16,6 +17,8 @@ public sealed class SrmMachine : IDeviceMachine
     private readonly SrmSemanticsConfig _semantics;
     private readonly SrmFork[] _forks;
     private readonly Random _random;
+    private readonly IDeviceInteractionGateway? _interactionGateway;
+    private string? _lastPublishedEvent;
 
     private SrmPoint _position;
     private bool _faulted;
@@ -25,13 +28,15 @@ public sealed class SrmMachine : IDeviceMachine
     private SrmRuntimeStatus _lastWritten;
     private bool _hasWritten;
 
-    public SrmMachine(SrmDeviceRuntime runtime, int? randomSeed = null)
+    public SrmMachine(SrmDeviceRuntime runtime, int? randomSeed = null,
+        IDeviceInteractionGateway? interactionGateway = null)
     {
         ArgumentNullException.ThrowIfNull(runtime);
 
         _runtime = runtime;
         _options = runtime.Options;
         _semantics = runtime.ProtocolDefinition.SrmSemantics ?? new SrmSemanticsConfig();
+        _interactionGateway = interactionGateway;
         _random = randomSeed is int seed ? new Random(seed) : new Random();
 
         int forkCount = Math.Clamp(_options.ForkCount, 1, 2);
@@ -64,6 +69,7 @@ public sealed class SrmMachine : IDeviceMachine
             }
 
             _manual = value;
+            if (value) { CancelWaitingHandoffs(); }
             LastEvent = value ? "打手动" : "恢复自动";
             Publish();
         }
@@ -98,6 +104,7 @@ public sealed class SrmMachine : IDeviceMachine
     {
         foreach (SrmFork fork in _forks)
         {
+            ReleaseHandoff(fork);
             fork.Reset();
         }
 
@@ -115,6 +122,7 @@ public sealed class SrmMachine : IDeviceMachine
 
     public void MarkFaulted(string reason)
     {
+        CancelWaitingHandoffs();
         _faulted = true;
         LastEvent = $"故障：{reason}";
         Publish();
@@ -222,6 +230,8 @@ public sealed class SrmMachine : IDeviceMachine
             fork.Target = SrmPoint.FromCommand(command);
             fork.ElapsedMs = 0;
             fork.RequiredMs = RequiredMsFor(target);
+            fork.ActionId = Guid.NewGuid();
+            fork.RetryElapsedMs = 200;
 
             _activeFork = fork.ForkNo;
             LastEvent = $"货叉{fork.ForkNo} {target.ToChineseText()}，任务号 {(string.IsNullOrEmpty(fork.TaskCode) ? "0" : fork.TaskCode)}";
@@ -250,6 +260,7 @@ public sealed class SrmMachine : IDeviceMachine
 
         foreach (SrmFork fork in SelectForks(forkNo))
         {
+            ReleaseHandoff(fork);
             fork.Reset();
         }
 
@@ -285,11 +296,65 @@ public sealed class SrmMachine : IDeviceMachine
             }
 
             fork.ElapsedMs += deltaMs;
+            fork.RetryElapsedMs += deltaMs;
             if (fork.ElapsedMs >= fork.RequiredMs)
             {
-                CompleteFork(fork);
+                if (TryCompleteHandoff(fork)) { CompleteFork(fork); }
             }
         }
+    }
+
+    private void ReleaseHandoff(SrmFork fork)
+    {
+        if (fork.Handoff is not null) { _interactionGateway?.Release(fork.Handoff); }
+        fork.Handoff = null;
+    }
+
+    private void CancelWaitingHandoffs()
+    {
+        foreach (SrmFork fork in _forks)
+        {
+            if (fork.Handoff?.Result.Status == HandoffStatus.Waiting)
+            {
+                _interactionGateway?.Release(fork.Handoff);
+            }
+        }
+    }
+
+    private bool TryCompleteHandoff(SrmFork fork)
+    {
+        // 解析后的动作点为 1 时是货架，大于 1 才对应输送机站台；0 保留独立动作行为。
+        if (!_options.Interaction.Enabled || fork.Target.ActionPoint <= 1
+            || fork.State is not (SrmForkState.PickLocating or SrmForkState.PutLocating)) { return true; }
+        if (_manual || _faulted)
+        {
+            LastEvent = $"货叉{fork.ForkNo} 等待交接：堆垛机处于手动或故障";
+            return false;
+        }
+        List<string> allowed = fork.State == SrmForkState.PickLocating ? _options.PickStations : _options.PutStations;
+        string[] stations = _options.StationPoints.Where(p => p.Value == fork.Target.ActionPoint && allowed.Contains(p.Key))
+            .Select(p => p.Key).ToArray();
+        if (stations.Length != 1 || _interactionGateway is null)
+        {
+            LastEvent = $"货叉{fork.ForkNo} 等待交接："
+                + (stations.Length != 1 ? $"动作点 {fork.Target.ActionPoint} 的站台映射缺失或不唯一" : "未连接交互协调器");
+            return false;
+        }
+        if (fork.Handoff?.Result.Status == HandoffStatus.Cancelled) { ReleaseHandoff(fork); }
+        fork.Handoff ??= _interactionGateway.Request(new(fork.ActionId, DeviceId, fork.ForkNo, stations[0],
+            fork.State == SrmForkState.PickLocating ? HandoffOperation.Pick : HandoffOperation.Put));
+        if (fork.Handoff.Result.Status == HandoffStatus.Completed)
+        {
+            ReleaseHandoff(fork);
+            return true;
+        }
+        if (fork.RetryElapsedMs >= 200)
+        {
+            fork.RetryElapsedMs = 0;
+            _interactionGateway.Retry(fork.Handoff);
+        }
+        LastEvent = $"货叉{fork.ForkNo} 等待站台 {stations[0]} 交接：{fork.Handoff.Result.Reason}";
+        return false;
     }
 
     private void CompleteFork(SrmFork fork)
@@ -375,14 +440,15 @@ public sealed class SrmMachine : IDeviceMachine
     {
         SrmRuntimeStatus values = BuildStatusValues();
 
-        if (_hasWritten && values == _lastWritten)
+        if (_hasWritten && values == _lastWritten && _lastPublishedEvent == LastEvent)
         {
             return;
         }
 
-        _runtime.WriteStatus(values);
+        if (!_hasWritten || values != _lastWritten) { _runtime.WriteStatus(values); }
         _lastWritten = values;
         _hasWritten = true;
+        _lastPublishedEvent = LastEvent;
 
         StateChanged?.Invoke(this, Snapshot());
     }
@@ -423,6 +489,9 @@ public sealed class SrmMachine : IDeviceMachine
 /// <summary>单个货叉的运行时状态。</summary>
 internal sealed class SrmFork(byte forkNo)
 {
+    public Guid ActionId { get; set; }
+    public HandoffTicket? Handoff { get; set; }
+    public double RetryElapsedMs { get; set; }
     public byte ForkNo { get; } = forkNo;
 
     public SrmForkState State { get; set; } = SrmForkState.Idle;

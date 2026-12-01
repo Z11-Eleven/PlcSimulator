@@ -1,4 +1,5 @@
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Hosting;
 
 namespace PlcSimulator.App.Shared;
 
@@ -11,7 +12,8 @@ public static class SessionFactory
     /// 这里不弹框：弹框是界面的事，而这句话主窗口打开配置、子窗口重载都要用，文案得一致。
     /// </para>
     /// </summary>
-    public static bool TryLoad(string path, out SimulatorSession session, out string failure)
+    public static bool TryLoad(string path, out SimulatorSession session, out string failure,
+        DeviceInteractionCoordinator? coordinator = null)
     {
         session = null!;
         failure = string.Empty;
@@ -35,7 +37,7 @@ public static class SessionFactory
             return false;
         }
 
-        session = new SimulatorSession(path, result);
+        session = new SimulatorSession(path, result, coordinator);
         return true;
     }
 }

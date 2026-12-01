@@ -35,6 +35,15 @@ public class SrmConfigBuilderTests
         Assert.Equal(6000, device.SocketPorts!.Alarm);
         Assert.Empty(config.Server.Listen);
         Assert.True(ConfigLoader.Validate(config).IsValid);
+        Assert.False(device.Srm.Interaction.Enabled);
+    }
+
+    [Fact]
+    public void Interaction_ExplicitOption_EnablesGeneratedDevices()
+    {
+        var config = Build(string.Join('\n', Header, Row("SC01", 2000), Row("SC01", 4000), Row("SC01", 6000)),
+            new() { DeviceKind = ImportDeviceKind.Srm, EnableDeviceInteraction = true }, out _);
+        Assert.True(Assert.Single(config.Devices).Srm!.Interaction.Enabled);
     }
 
     [Fact]

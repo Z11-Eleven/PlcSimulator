@@ -53,12 +53,14 @@ public sealed class SimulatorSession : IAsyncDisposable
     private Task? _stopInFlight;
 
     private SimulatorHost _host;
+    private readonly DeviceInteractionCoordinator? _coordinator;
 
-    public SimulatorSession(string path, ConfigLoadResult result)
+    public SimulatorSession(string path, ConfigLoadResult result, DeviceInteractionCoordinator? coordinator = null)
     {
         Path = path;
         Result = result;
         FrameLog = new RingBufferFrameLog();
+        _coordinator = coordinator;
         _host = CreateHost(result);
     }
 
@@ -141,7 +143,11 @@ public sealed class SimulatorSession : IAsyncDisposable
     /// </summary>
     public Task<ReloadResult> ReloadAsync() => RunExclusive(ReloadCoreAsync);
 
-    public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        await _host.DisposeAsync().ConfigureAwait(false);
+    }
 
     public override string ToString() => DisplayName;
 
@@ -205,7 +211,7 @@ public sealed class SimulatorSession : IAsyncDisposable
             ? null
             : System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(Path));
 
-        SimulatorHost host = SimulatorHost.Create(result.Config, FrameLog, configBaseDir);
+        SimulatorHost host = SimulatorHost.Create(result.Config, FrameLog, configBaseDir, _coordinator);
 
         // 日志出口挂在会话上（而不是窗口上）：窗口可能后开，
         // 挂在窗口上的话会错过 Build 阶段那几条（故障注入已启用、设备已禁用…）。

@@ -1,6 +1,7 @@
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Faults;
 using PlcSimulator.Core.Protocols;
+using PlcSimulator.Core.Interactions;
 using PlcSimulator.Devices.Topology;
 
 namespace PlcSimulator.Devices.Stations;
@@ -44,6 +45,48 @@ public sealed class ConveyorStationMachine
     /// 标志保持为真——此时它表示「站上是别人送来的、等 WCS 处置的货」。
     /// </summary>
     private bool _cargoStays;
+    private bool _awaitingSrmDispatch;
+    private string _srmIncomingTask = string.Empty;
+    private string _srmIncomingTarget = string.Empty;
+
+    /// <summary>只能在本站引擎线程执行，不自动转发交接货物。</summary>
+    public HandoffResult TryHandoff(DeviceHandoffRequest request)
+    {
+        if (_manual || _state == StationState.Fault || _simulation.Initial.Fault)
+        {
+            return HandoffResult.Wait("站台手动或故障");
+        }
+        if (request.Operation == HandoffOperation.Pick)
+        {
+            if (_state != StationState.Loaded) { return HandoffResult.Wait("取货站台尚未有货待命"); }
+            SetLoaded(false);
+            RaiseChanged($"堆垛机 {request.DeviceId} 货叉{request.ForkNo} 取货交接完成，站台已清空");
+        }
+        else
+        {
+            if (_state != StationState.Idle) { return HandoffResult.Wait("放货站台被占用或正在作业"); }
+            const string handoffTask = "1000";
+            if (_semantics.TaskNumField is not string taskFieldName
+                || !_station.Device.ProtocolDefinition.TryGetField("read", taskFieldName, out ProtocolFieldConfig taskField)
+                || (taskField.DataType == FieldKind.Ascii && taskField.EffectiveSizeInBytes < handoffTask.Length)
+                || !_station.TryWriteOutgoingCode(taskFieldName, handoffTask))
+            {
+                return HandoffResult.Wait("站台读取区任务号字段无法写入 1000");
+            }
+
+            ClearCargo();
+            _autoForward = false;
+            _cargoStays = true;
+            _activeTaskCode = handoffTask;
+            WriteHandshake(0);
+            _clearWaitMs = 0;
+            _srmIncomingTask = NormalizeCode(_station.ReadIncomingCode(_semantics.TaskNumField));
+            _srmIncomingTarget = NormalizeCode(_station.ReadIncomingCode(_semantics.ToField));
+            _awaitingSrmDispatch = true;
+            Transition(StationState.Loaded, $"堆垛机 {request.DeviceId} 货叉{request.ForkNo} 放货交接完成，任务号 1000，等待 WCS");
+        }
+        return HandoffResult.Done;
+    }
 
     // 在途货物的内容，进入 Transferring 时记录，送达时写入目标站台
     private string _cargoTaskCode = string.Empty;
@@ -189,6 +232,7 @@ public sealed class ConveyorStationMachine
             return;
         }
 
+        _awaitingSrmDispatch = false;
         _autoForward = false;
         _cargoStays = false;
         ClearCargo();
@@ -238,6 +282,7 @@ public sealed class ConveyorStationMachine
     /// <summary>把站台复位成配置初值（含手/自动，手动状态不会保留）。</summary>
     public void Reset()
     {
+        _awaitingSrmDispatch = false;
         StationInitializer.Apply(_station.Device, _station);
         _activeTaskCode = string.Empty;
         _clearWaitMs = 0;
@@ -263,6 +308,7 @@ public sealed class ConveyorStationMachine
         string fromStationNo,
         string toStationNo)
     {
+        _awaitingSrmDispatch = false;
         _station.AcceptCargo(taskCode, barcode, goodsType, fromStationNo, toStationNo);
 
         _cargoTaskCode = NormalizeCode(taskCode);
@@ -311,6 +357,18 @@ public sealed class ConveyorStationMachine
         }
 
         string incomingTo = NormalizeCode(_station.ReadIncomingCode(_semantics.ToField));
+        if (_awaitingSrmDispatch)
+        {
+            if (incomingTo.Length == 0 || incomingTo == _station.StationNo
+                || _stationLookup?.Invoke(incomingTo) == this
+                || (taskCode == _srmIncomingTask && incomingTo == _srmIncomingTarget))
+            {
+                return;
+            }
+
+            _awaitingSrmDispatch = false;
+        }
+
         if (_cargoStays
             && string.Equals(taskCode, _cargoTaskCode, StringComparison.Ordinal)
             && string.Equals(_cargoFinalTargetNo, incomingTo, StringComparison.Ordinal))

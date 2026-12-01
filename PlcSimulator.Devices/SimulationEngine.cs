@@ -25,6 +25,20 @@ public sealed class SimulationEngine : IAsyncDisposable
     private readonly IFaultInjector _faultInjector;
     private CancellationTokenSource? _cts;
     private Task? _loop;
+    private long _generation;
+
+    public long Generation => Interlocked.Read(ref _generation);
+
+    /// <summary>设备交接只允许排入运行引擎，旧运行周期的操作不能在重启后执行。</summary>
+    public bool TryEnqueueWhileRunning(long generation, Action action)
+    {
+        if (!IsRunning || generation != Generation) { return false; }
+        _pending.Enqueue(() =>
+        {
+            if (IsRunning && generation == Generation) { action(); }
+        });
+        return true;
+    }
 
     public SimulationEngine(TimeSpan? tick = null, IFaultInjector? faultInjector = null)
     {
@@ -118,6 +132,7 @@ public sealed class SimulationEngine : IAsyncDisposable
             return;
         }
 
+        Interlocked.Increment(ref _generation);
         _cts = new CancellationTokenSource();
         _loop = RunAsync(_cts.Token);
     }
@@ -131,6 +146,7 @@ public sealed class SimulationEngine : IAsyncDisposable
         }
 
         _cts = null;
+        Interlocked.Increment(ref _generation);
 
         await cts.CancelAsync().ConfigureAwait(false);
 
