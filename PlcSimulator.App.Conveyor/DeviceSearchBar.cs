@@ -6,7 +6,7 @@ namespace PlcSimulator.App.Conveyor;
 internal sealed class DeviceSearchBar : ToolStrip
 {
     private readonly ToolStripTextBox _input = new() { AutoSize = false, Width = 280 };
-    private readonly ToolStripLabel _result = new();
+    private readonly ToolStripLabel _result = new() { Alignment = ToolStripItemAlignment.Right };
     private string _query = string.Empty;
 
     public DeviceSearchBar()
@@ -14,7 +14,7 @@ internal sealed class DeviceSearchBar : ToolStrip
         Dock = DockStyle.Top;
         GripStyle = ToolStripGripStyle.Hidden;
         _input.ToolTipText = "输入设备编号、设备名称、站台号或站台名称，支持部分匹配";
-        _input.TextBox.PlaceholderText = "设备编号 / 站台号 / 名称";
+        _input.TextBox.PlaceholderText = "设备编号 / 站台号 / 名称 (Esc 清除)";
         var clear = new ToolStripButton("清除搜索");
         clear.Click += (_, _) => _input.Clear();
         _input.TextChanged += (_, _) =>
@@ -30,7 +30,7 @@ internal sealed class DeviceSearchBar : ToolStrip
                 e.SuppressKeyPress = true;
             }
         };
-        Items.AddRange([new ToolStripLabel("搜索设备"), _input, clear, new ToolStripSeparator(), _result]);
+        Items.AddRange([new ToolStripLabel("搜索设备"), _input, clear, _result]);
     }
 
     public event EventHandler? QueryChanged;

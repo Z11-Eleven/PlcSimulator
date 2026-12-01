@@ -1,4 +1,5 @@
 using PlcSimulator.App.Shared;
+using PlcSimulator.App.Shared.Help;
 
 namespace PlcSimulator.App.Conveyor;
 
@@ -16,10 +17,10 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
     public ConveyorSimulatorForm(SimulatorSession session)
         : base(session)
     {
-        AddTab("点位监视", _pointView);
-        AddTab("流程状态机", _stateView);
-        AddTab("路径诊断", _pathView);
-        AddTab("故障注入", _faultView);
+        AddTab("点位监视", _pointView, HelpTopic.ConveyorPoints);
+        AddTab("流程状态机", _stateView, HelpTopic.ConveyorState);
+        AddTab("路径诊断", _pathView, HelpTopic.PathDiagnostic);
+        AddTab("故障注入", _faultView, HelpTopic.FaultInjection);
 
         ShowCompositionBannerIfNeeded(session);
     }

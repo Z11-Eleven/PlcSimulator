@@ -409,6 +409,18 @@ public sealed class PointMonitorView : UserControl
         if (!_lastChanged.TryGetValue(_rows[e.RowIndex], out DateTime changed)
             || (DateTime.Now - changed).TotalMilliseconds > 800)
         {
+            if (e.CellStyle is not null)
+            {
+                PointRow row = _rows[e.RowIndex];
+                if (e.ColumnIndex == ColumnValue && (row.Field.IsViewOnly || !row.IsReadField))
+                {
+                    e.CellStyle.ForeColor = UiTheme.Colors.Muted;
+                }
+                else if (e.ColumnIndex is ColumnOffset or ColumnRegister or ColumnChanged)
+                {
+                    e.CellStyle.ForeColor = UiTheme.Colors.Muted;
+                }
+            }
             return;
         }
 

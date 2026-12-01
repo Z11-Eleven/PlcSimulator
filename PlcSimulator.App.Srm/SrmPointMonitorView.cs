@@ -21,11 +21,20 @@ public sealed class SrmPointMonitorView : UserControl
 
     private static readonly string[] OrderedAreas = ["command", "status", "alarm"];
 
-    private readonly ComboBox _deviceFilter = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 150 };
-    private readonly ComboBox _areaFilter = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120 };
-    private readonly TextBox _searchBox = new() { Width = 180, PlaceholderText = "搜索字段或设备…" };
-    private readonly Label _countLabel = new() { AutoSize = true, Margin = new Padding(8, 6, 8, 0), ForeColor = Color.DimGray };
-    private readonly Button _submitCommandButton = new() { Text = "发送当前指令区", AutoSize = true };
+    private readonly CardPanel _toolbarCard = new()
+    {
+        Dock = DockStyle.Top,
+        AutoSize = true,
+        UseSurfaceBackground = false,
+        Padding = new Padding(8, 6, 8, 6),
+        Margin = new Padding(0, 0, 0, 6),
+    };
+    private readonly ComboBox _deviceFilter = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 150, Margin = new Padding(0, 2, 10, 0) };
+    private readonly ComboBox _areaFilter = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120, Margin = new Padding(0, 2, 10, 0) };
+    private readonly TextBox _searchBox = new() { Width = 190, PlaceholderText = "搜索字段名或设备 (Esc 清除)…", Margin = new Padding(0, 2, 6, 0) };
+    private readonly Button _clearFilterButton = new() { Text = "清除", Width = 62, Height = 26, Margin = new Padding(0, 1, 10, 0) };
+    private readonly Button _submitCommandButton = new() { Text = "发送当前指令区", Width = 124, Height = 28, Margin = new Padding(0, 0, 12, 0) };
+    private readonly Label _countLabel = new() { AutoSize = true, Margin = new Padding(4, 6, 4, 0) };
     private readonly BufferedDataGridView _grid = new();
 
     private readonly List<SrmPointRow> _allRows = [];
@@ -37,6 +46,7 @@ public sealed class SrmPointMonitorView : UserControl
     public SrmPointMonitorView()
     {
         Dock = DockStyle.Fill;
+        Font = UiTheme.UiFont;
         BuildToolbarAndGrid();
     }
 
@@ -66,6 +76,14 @@ public sealed class SrmPointMonitorView : UserControl
         _deviceFilter.SelectedIndex = 0;
         _areaFilter.SelectedIndex = 0;
         ApplyFilter();
+    }
+
+    public void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        UiTheme.MutedLabel(_countLabel);
+        UiTheme.AccentButton(_submitCommandButton);
+        _grid.Invalidate();
     }
 
     public void RefreshDirty()
@@ -103,39 +121,54 @@ public sealed class SrmPointMonitorView : UserControl
     {
         var toolbar = new FlowLayoutPanel
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
-            Padding = new Padding(6, 5, 6, 5),
-            BackColor = Color.FromArgb(245, 247, 250),
+            WrapContents = true,
         };
 
         _areaFilter.Items.AddRange(["全部区域", "command", "status", "alarm"]);
         _deviceFilter.SelectedIndexChanged += (_, _) => ApplyFilter();
         _areaFilter.SelectedIndexChanged += (_, _) => ApplyFilter();
         _searchBox.TextChanged += (_, _) => ApplyFilter();
+        _searchBox.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape && _searchBox.TextLength > 0)
+            {
+                _searchBox.Clear();
+                e.SuppressKeyPress = true;
+            }
+        };
+        _clearFilterButton.Click += (_, _) =>
+        {
+            _searchBox.Clear();
+            if (_deviceFilter.Items.Count > 0) _deviceFilter.SelectedIndex = 0;
+            if (_areaFilter.Items.Count > 0) _areaFilter.SelectedIndex = 0;
+        };
         _submitCommandButton.Click += OnSubmitCommandClick;
 
-        toolbar.Controls.Add(new Label { Text = "设备", AutoSize = true, Margin = new Padding(4, 6, 4, 0) });
+        toolbar.Controls.Add(new Label { Text = "设备", AutoSize = true, Margin = new Padding(2, 6, 6, 0) });
         toolbar.Controls.Add(_deviceFilter);
-        toolbar.Controls.Add(new Label { Text = "逻辑区", AutoSize = true, Margin = new Padding(10, 6, 4, 0) });
+        toolbar.Controls.Add(new Label { Text = "逻辑区", AutoSize = true, Margin = new Padding(2, 6, 6, 0) });
         toolbar.Controls.Add(_areaFilter);
-        toolbar.Controls.Add(new Label { Text = "过滤", AutoSize = true, Margin = new Padding(10, 6, 4, 0) });
+        toolbar.Controls.Add(new Label { Text = "过滤", AutoSize = true, Margin = new Padding(2, 6, 6, 0) });
         toolbar.Controls.Add(_searchBox);
+        toolbar.Controls.Add(_clearFilterButton);
         toolbar.Controls.Add(_submitCommandButton);
         toolbar.Controls.Add(_countLabel);
+
+        _toolbarCard.Controls.Add(toolbar);
 
         _grid.Dock = DockStyle.Fill;
         _grid.VirtualMode = true;
         _grid.AllowUserToAddRows = false;
         _grid.AllowUserToDeleteRows = false;
-        _grid.RowHeadersWidth = 48;
         _grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         _grid.SelectionMode = DataGridViewSelectionMode.CellSelect;
         _grid.EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2;
 
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 90, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "逻辑区", FillWeight = 75, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字段", FillWeight = 150, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字段", FillWeight = 155, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字节偏移（区基址+相对）", FillWeight = 125, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", FillWeight = 95, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前值（可编辑）", FillWeight = 130, ReadOnly = false });
@@ -147,7 +180,7 @@ public sealed class SrmPointMonitorView : UserControl
         _grid.DataError += (_, e) => e.ThrowException = false;
 
         Controls.Add(_grid);
-        Controls.Add(toolbar);
+        Controls.Add(_toolbarCard);
     }
 
     private void ApplyFilter()
@@ -196,7 +229,7 @@ public sealed class SrmPointMonitorView : UserControl
 
         _grid.RowCount = _rows.Count;
         _grid.Invalidate();
-        _countLabel.Text = $"{_rows.Count} / {_allRows.Count} 个点位";
+        _countLabel.Text = $"显示 {_rows.Count} / {_allRows.Count} 个点位";
     }
 
     private void OnCellValueNeeded(object? sender, DataGridViewCellValueEventArgs e)
@@ -252,15 +285,36 @@ public sealed class SrmPointMonitorView : UserControl
 
     private void OnCellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)
     {
-        if (e.RowIndex < 0 || e.RowIndex >= _rows.Count)
+        if (e.RowIndex < 0 || e.RowIndex >= _rows.Count || e.CellStyle is null)
         {
             return;
         }
 
-        if (_lastChanged.TryGetValue(_rows[e.RowIndex], out DateTime changed)
+        SrmPointRow row = _rows[e.RowIndex];
+        if (_lastChanged.TryGetValue(row, out DateTime changed)
             && (DateTime.Now - changed).TotalMilliseconds <= 800)
         {
             UiTheme.Colors.Warning.Apply(e.CellStyle);
+            return;
+        }
+
+        if (e.ColumnIndex == ColumnArea)
+        {
+            e.CellStyle.ForeColor = row.Area switch
+            {
+                "command" => UiTheme.Colors.Active.Fore,
+                "status" => UiTheme.Colors.Ready.Fore,
+                "alarm" => UiTheme.Colors.Warning.Fore,
+                _ => UiTheme.Colors.Text,
+            };
+        }
+        else if (e.ColumnIndex == ColumnValue && row.Field.IsViewOnly)
+        {
+            e.CellStyle.ForeColor = UiTheme.Colors.Muted;
+        }
+        else if (e.ColumnIndex is ColumnOffset or ColumnChanged)
+        {
+            e.CellStyle.ForeColor = UiTheme.Colors.Muted;
         }
     }
 

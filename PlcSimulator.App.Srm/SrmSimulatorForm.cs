@@ -1,4 +1,5 @@
 using PlcSimulator.App.Shared;
+using PlcSimulator.App.Shared.Help;
 
 namespace PlcSimulator.App.Srm;
 
@@ -15,8 +16,8 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
     public SrmSimulatorForm(SimulatorSession session)
         : base(session)
     {
-        AddTab("堆垛机面板", _stateView);
-        AddTab("点位监视", _pointView);
+        AddTab("堆垛机面板", _stateView, HelpTopic.SrmState);
+        AddTab("点位监视", _pointView, HelpTopic.SrmPoints);
 
         if (session.Composition == DeviceComposition.Empty)
         {
@@ -43,5 +44,6 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
     {
         base.ApplyTheme();
         _stateView.ApplyTheme();
+        _pointView.ApplyTheme();
     }
 }

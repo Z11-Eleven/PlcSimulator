@@ -17,20 +17,24 @@ namespace PlcSimulator.App.Conveyor;
 /// </summary>
 public sealed class PathDiagnosticView : UserControl
 {
-    private const int Pad = 12;
-    private const int RowHeight = 26;
+    private const int Pad = 14;
+    private const int RowHeight = 28;
     private const int Gap = 8;
-    private const int InputWidth = 110;
+    private const int InputWidth = 120;
     private const int ButtonWidth = 88;
 
-    private readonly Panel _form = new() { Dock = DockStyle.Top };
+    private readonly CardPanel _formCard = new() { Dock = DockStyle.Top, Padding = new Padding(2) };
+    private readonly Panel _form = new() { Dock = DockStyle.Fill };
+    private readonly Panel _outputHost = new() { Dock = DockStyle.Fill, Padding = new Padding(0, 8, 0, 0) };
+    private readonly CardPanel _outputCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
     private readonly TextBox _output = new();
 
     private readonly Label _fromLabel = new() { Text = "起点站台", AutoSize = true };
-    private readonly TextBox _from = new();
+    private readonly TextBox _from = new() { PlaceholderText = "如 9001" };
     private readonly Label _toLabel = new() { Text = "目标站台", AutoSize = true };
-    private readonly TextBox _to = new();
+    private readonly TextBox _to = new() { PlaceholderText = "如 9004" };
     private readonly Button _diagnose = new() { Text = "诊断" };
+    private readonly Button _clear = new() { Text = "清空" };
 
     private readonly Label _hint = new()
     {
@@ -44,25 +48,33 @@ public sealed class PathDiagnosticView : UserControl
     public PathDiagnosticView()
     {
         Dock = DockStyle.Fill;
+        Padding = new Padding(10);
+        Font = UiTheme.UiFont;
 
         _output.Multiline = true;
         _output.ReadOnly = true;
         _output.ScrollBars = ScrollBars.Both;
         _output.WordWrap = false;
+        _output.Font = UiTheme.MonoFont;
         _output.Dock = DockStyle.Fill;
 
         _from.KeyDown += OnInputKeyDown;
         _to.KeyDown += OnInputKeyDown;
         _diagnose.Click += (_, _) => Diagnose();
+        _clear.Click += (_, _) => _output.Clear();
 
-        foreach (Control control in new Control[] { _fromLabel, _from, _toLabel, _to, _diagnose, _hint })
+        foreach (Control control in new Control[] { _fromLabel, _from, _toLabel, _to, _diagnose, _clear, _hint })
         {
             _form.Controls.Add(control);
         }
 
-        // Dock 布局按 z 序从后往前处理：先加 Fill 的输出区，再加 Dock=Top 的输入区。
-        Controls.Add(_output);
-        Controls.Add(_form);
+        _formCard.Controls.Add(_form);
+        _outputCard.Controls.Add(_output);
+        _outputHost.Controls.Add(_outputCard);
+
+        // Dock 布局按 z 序从后往前处理：先加 Fill 的输出区，再加 Dock=Top 的输入卡片。
+        Controls.Add(_outputHost);
+        Controls.Add(_formCard);
 
         _form.Layout += (_, _) => LayoutForm();
         LayoutForm();
@@ -80,6 +92,7 @@ public sealed class PathDiagnosticView : UserControl
         UiTheme.Apply(this);
         UiTheme.MutedLabel(_hint);
         UiTheme.AccentButton(_diagnose);
+        _output.BorderStyle = BorderStyle.None;
     }
 
     private void LayoutForm()
@@ -96,26 +109,26 @@ public sealed class PathDiagnosticView : UserControl
             int y = Pad;
             int x = Pad;
 
-            _fromLabel.Location = new Point(x, y + 4);
+            _fromLabel.Location = new Point(x, y + 5);
             x += _fromLabel.PreferredWidth + Gap;
 
-            _from.Location = new Point(x, y);
-            _from.Width = InputWidth;
+            _from.SetBounds(x, y + 1, InputWidth, 26);
             x += _from.Width + Gap * 3;
 
-            _toLabel.Location = new Point(x, y + 4);
+            _toLabel.Location = new Point(x, y + 5);
             x += _toLabel.PreferredWidth + Gap;
 
-            _to.Location = new Point(x, y);
-            _to.Width = InputWidth;
+            _to.SetBounds(x, y + 1, InputWidth, 26);
             x += _to.Width + Gap * 3;
 
-            _diagnose.Location = new Point(x, y - 1);
-            _diagnose.Width = ButtonWidth;
+            _diagnose.SetBounds(x, y, ButtonWidth, 28);
+            x += _diagnose.Width + Gap;
 
-            _hint.Location = new Point(Pad, y + RowHeight + 6);
+            _clear.SetBounds(x, y, 72, 28);
 
-            _form.Height = Pad + RowHeight + _hint.PreferredHeight + Pad;
+            _hint.Location = new Point(Pad, y + RowHeight + 8);
+
+            _formCard.Height = Pad + RowHeight + _hint.PreferredHeight + Pad + 6;
         }
         finally
         {

@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "server": {
+    "listen": [{ "ip": "127.0.0.1", "port": 15020 }],
+    "recordRawFrames": true
+  },
+  "devices": [
+    {
+      "id": "DEMO-CV",
+      "name": "上手示例输送线",
+      "deviceType": "Conveyor",
+      "protocol": "Modbus",
+      "protocolType": "NTI",
+      "ip": "127.0.0.1",
+      "port": 15020,
+      "slaveId": 1,
+      "blocks": [{ "group": "demo", "baseByteOffset": 0, "lengthBytes": 90 }],
+      "stations": [
+        {
+          "stationNo": "1001",
+          "name": "入站",
+          "group": "demo",
+          "byteOffset": 0,
+          "lengthBytes": 30,
+          "locationX": 0, "locationY": 0, "width": 1, "height": 1,
+          "arrowDirection": "4",
+          "zoneCode": "demo"
+        },
+        {
+          "stationNo": "1002",
+          "name": "中转",
+          "group": "demo",
+          "byteOffset": 30,
+          "lengthBytes": 30,
+          "locationX": 1, "locationY": 0, "width": 1, "height": 1,
+          "arrowDirection": "4",
+          "zoneCode": "demo"
+        },
+        {
+          "stationNo": "1003",
+          "name": "出站",
+          "group": "demo",
+          "byteOffset": 60,
+          "lengthBytes": 30,
+          "locationX": 2, "locationY": 0, "width": 1, "height": 1,
+          "arrowDirection": "4",
+          "zoneCode": "demo"
+        }
+      ]
+    }
+  ]
+}

@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 
 namespace PlcSimulator.App.Shared;
@@ -9,10 +11,38 @@ public enum AppTheme
     DarkWatch,
 }
 
+/// <summary>
+/// 带细线边框的轻量卡片容器，跟随 <see cref="UiTheme"/> 自动切换底色与边框色。
+/// </summary>
+public sealed class CardPanel : Panel
+{
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool UseSurfaceBackground { get; set; } = true;
+
+    public CardPanel()
+    {
+        DoubleBuffered = true;
+        ResizeRedraw = true;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        using var pen = new Pen(UiTheme.Colors.Line);
+        e.Graphics.DrawRectangle(pen, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
+    }
+}
+
 public static class UiTheme
 {
     private const int DwmwaUseImmersiveDarkModeBefore20H1 = 19;
     private const int DwmwaUseImmersiveDarkMode = 20;
+
+    public static Font UiFont { get; } = new("Microsoft YaHei UI", 9f, FontStyle.Regular);
+    public static Font UiFontBold { get; } = new("Microsoft YaHei UI", 9f, FontStyle.Bold);
+    public static Font SectionFont { get; } = new("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+    public static Font SmallFont { get; } = new("Microsoft YaHei UI", 8.2f, FontStyle.Regular);
+    public static Font MonoFont { get; } = new("Consolas", 9f, FontStyle.Regular);
 
     public readonly record struct Tone(Color Back, Color Fore)
     {
@@ -30,22 +60,22 @@ public static class UiTheme
         Color Accent, Color Selection, Color OnAccent, Tone Ready, Tone Active, Tone Warning, Tone Error);
 
     private static readonly Palette ClassicBlue = new(
-        Rgb(0xffffff), Rgb(0xf5f8fc), Rgb(0xeaf1f9), Rgb(0xdbe5ef), Rgb(0x18273c), Rgb(0x566882),
-        Rgb(0x255792), Rgb(0xe4eef9), Color.White,
-        new(Rgb(0xe3f3ea), Rgb(0x24674b)), new(Rgb(0xe3edf9), Rgb(0x27598a)),
-        new(Rgb(0xfff0d6), Rgb(0x855016)), new(Rgb(0xfbe8e9), Rgb(0x9f383d)));
+        Rgb(0xffffff), Rgb(0xf4f7fb), Rgb(0xe9f0f8), Rgb(0xd6e1ee), Rgb(0x18273c), Rgb(0x566882),
+        Rgb(0x255792), Rgb(0xe1ecf9), Color.White,
+        new(Rgb(0xe3f3ea), Rgb(0x206346)), new(Rgb(0xe3edf9), Rgb(0x225488)),
+        new(Rgb(0xfff0d6), Rgb(0x8a5114)), new(Rgb(0xfbe8e9), Rgb(0xa33238)));
 
     private static readonly Palette LightGreen = ClassicBlue with
     {
-        Surface = Rgb(0xfdfefa), Panel = Rgb(0xf5f7f1), Header = Rgb(0xedf2e9), Line = Rgb(0xdbe4d9),
-        Text = Rgb(0x20312a), Muted = Rgb(0x52675c), Accent = Rgb(0x285d48), Selection = Rgb(0xe4efe5),
+        Surface = Rgb(0xfdfefa), Panel = Rgb(0xf3f6ef), Header = Rgb(0xeaf0e5), Line = Rgb(0xd5e0d2),
+        Text = Rgb(0x1e3028), Muted = Rgb(0x51665b), Accent = Rgb(0x265e47), Selection = Rgb(0xe0ece2),
     };
 
     private static readonly Palette DarkWatch = new(
-        Rgb(0x111c26), Rgb(0x182631), Rgb(0x1b2c37), Rgb(0x334651), Rgb(0xedf4f7), Rgb(0xa9bcc7),
-        Rgb(0x86dfcd), Rgb(0x25404b), Rgb(0x102d2b),
-        new(Rgb(0x213a34), Rgb(0xa0dfb9)), new(Rgb(0x263f48), Rgb(0x91d9d0)),
-        new(Rgb(0x413528), Rgb(0xffd390)), new(Rgb(0x412e33), Rgb(0xffb5ac)));
+        Rgb(0x111c26), Rgb(0x17242f), Rgb(0x1c2c38), Rgb(0x2f4350), Rgb(0xedf4f7), Rgb(0x9fb4c0),
+        Rgb(0x7fd8c7), Rgb(0x243f4b), Rgb(0x0d2725),
+        new(Rgb(0x1d3932), Rgb(0x9ce0b7)), new(Rgb(0x213d48), Rgb(0x8ed8d2)),
+        new(Rgb(0x3f3324), Rgb(0xffd28b)), new(Rgb(0x422a30), Rgb(0xffb2a8)));
 
     public static AppTheme Current { get; private set; } = AppTheme.ClassicBlue;
 
@@ -93,9 +123,11 @@ public static class UiTheme
         control.ForeColor = palette.Text;
         control.BackColor = control switch
         {
+            CardPanel card => card.UseSurfaceBackground ? palette.Surface : palette.Panel,
+            SplitContainer => palette.Line,
             ToolStripDropDown => palette.Panel,
             ToolStrip or TabControl => palette.Header,
-            TextBoxBase or ComboBox or UpDownBase or ListView or DataGridView or Button => palette.Surface,
+            TextBoxBase or ComboBox or UpDownBase or ListView or ListBox or DataGridView or Button => palette.Surface,
             Form or Panel or UserControl or TabPage => palette.Panel,
             _ => control.Parent?.BackColor ?? palette.Panel,
         };
@@ -105,12 +137,23 @@ public static class UiTheme
             case Form form:
                 ApplyWindowChrome(form);
                 break;
+            case SplitContainer split:
+                split.SplitterWidth = 5;
+                split.Panel1.BackColor = palette.Panel;
+                split.Panel2.BackColor = palette.Panel;
+                break;
             case ToolStripDropDown dropDown:
                 dropDown.Renderer = _renderer;
                 ApplyItems(dropDown.Items, palette.Panel);
                 break;
+            case StatusStrip statusStrip:
+                statusStrip.Renderer = _renderer;
+                statusStrip.Padding = new Padding(8, 3, 8, 3);
+                ApplyItems(statusStrip.Items, palette.Header);
+                break;
             case ToolStrip strip:
                 strip.Renderer = _renderer;
+                strip.Padding = new Padding(6, 4, 6, 4);
                 ApplyItems(strip.Items, palette.Header);
                 break;
             case TabPage page:
@@ -118,6 +161,9 @@ public static class UiTheme
                 break;
             case DataGridView grid:
                 ApplyGrid(grid);
+                break;
+            case ListBox listBox:
+                listBox.BorderStyle = BorderStyle.FixedSingle;
                 break;
             case TextBoxBase textBox:
                 textBox.BorderStyle = BorderStyle.FixedSingle;
@@ -127,6 +173,7 @@ public static class UiTheme
                 break;
             case Button button:
                 button.FlatStyle = FlatStyle.Flat;
+                button.Cursor = Cursors.Hand;
                 button.FlatAppearance.BorderSize = 1;
                 button.FlatAppearance.BorderColor = palette.Line;
                 button.FlatAppearance.MouseOverBackColor = palette.Selection;
@@ -135,6 +182,11 @@ public static class UiTheme
             case ComboBox combo:
                 combo.FlatStyle = FlatStyle.Flat;
                 break;
+        }
+
+        if (control.ContextMenuStrip is ContextMenuStrip contextMenu)
+        {
+            Apply(contextMenu);
         }
 
         foreach (Control child in control.Controls)
@@ -169,21 +221,114 @@ public static class UiTheme
     public static void AccentButton(Button button)
     {
         button.FlatStyle = FlatStyle.Flat;
+        button.Cursor = Cursors.Hand;
         button.BackColor = Colors.Accent;
         button.ForeColor = Colors.OnAccent;
         button.FlatAppearance.BorderSize = 1;
         button.FlatAppearance.BorderColor = Colors.Accent;
-        button.FlatAppearance.MouseOverBackColor = Colors.Accent;
-        button.FlatAppearance.MouseDownBackColor = Colors.Accent;
+        button.FlatAppearance.MouseOverBackColor = Blend(Colors.Accent, Colors.OnAccent, 0.12f);
+        button.FlatAppearance.MouseDownBackColor = Blend(Colors.Accent, Colors.Surface, 0.18f);
+    }
+
+    public static void DangerButton(Button button)
+    {
+        button.FlatStyle = FlatStyle.Flat;
+        button.Cursor = Cursors.Hand;
+        button.BackColor = Colors.Error.Back;
+        button.ForeColor = Colors.Error.Fore;
+        button.FlatAppearance.BorderSize = 1;
+        button.FlatAppearance.BorderColor = Blend(Colors.Error.Fore, Colors.Line, 0.55f);
+        button.FlatAppearance.MouseOverBackColor = Blend(Colors.Error.Back, Colors.Error.Fore, 0.12f);
+        button.FlatAppearance.MouseDownBackColor = Blend(Colors.Error.Back, Colors.Error.Fore, 0.2f);
     }
 
     public static void MutedLabel(Label label) => label.ForeColor = Colors.Muted;
 
-    public static void Banner(Panel banner, Label label)
+    public static void SectionTitle(Label label)
+    {
+        label.Font = SectionFont;
+        label.ForeColor = Colors.Accent;
+    }
+
+    public static void Banner(Control banner, Label? label = null)
     {
         banner.BackColor = Colors.Warning.Back;
-        label.BackColor = Colors.Warning.Back;
-        label.ForeColor = Colors.Warning.Fore;
+        banner.ForeColor = Colors.Warning.Fore;
+        if (label is not null)
+        {
+            label.BackColor = Colors.Warning.Back;
+            label.ForeColor = Colors.Warning.Fore;
+        }
+    }
+
+    public static Color Blend(Color from, Color to, float amount)
+    {
+        amount = Math.Clamp(amount, 0f, 1f);
+        int r = (int)Math.Round(from.R + (to.R - from.R) * amount);
+        int g = (int)Math.Round(from.G + (to.G - from.G) * amount);
+        int b = (int)Math.Round(from.B + (to.B - from.B) * amount);
+        return Color.FromArgb(255, r, g, b);
+    }
+
+    public static void DrawPillBadge(
+        Graphics graphics,
+        Rectangle cellBounds,
+        string text,
+        Font font,
+        Color backColor,
+        Color foreColor,
+        HorizontalAlignment alignment = HorizontalAlignment.Left)
+    {
+        if (string.IsNullOrEmpty(text) || cellBounds.Width <= 8 || cellBounds.Height <= 8)
+        {
+            return;
+        }
+
+        Size textSize = TextRenderer.MeasureText(graphics, text, font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
+        int pillWidth = Math.Min(cellBounds.Width - 10, textSize.Width + 16);
+        int pillHeight = Math.Min(cellBounds.Height - 6, Math.Max(20, textSize.Height + 6));
+        int x = alignment switch
+        {
+            HorizontalAlignment.Center => cellBounds.X + (cellBounds.Width - pillWidth) / 2,
+            HorizontalAlignment.Right => cellBounds.Right - pillWidth - 6,
+            _ => cellBounds.X + 6,
+        };
+        int y = cellBounds.Y + (cellBounds.Height - pillHeight) / 2;
+        Rectangle pillRect = new(x, y, Math.Max(12, pillWidth), Math.Max(14, pillHeight));
+
+        SmoothingMode prevSmoothing = graphics.SmoothingMode;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (GraphicsPath path = CreateRoundedRect(pillRect, pillRect.Height / 2))
+        using (var brush = new SolidBrush(backColor))
+        {
+            graphics.FillPath(brush, path);
+        }
+        graphics.SmoothingMode = prevSmoothing;
+
+        TextRenderer.DrawText(
+            graphics,
+            text,
+            font,
+            pillRect,
+            foreColor,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    }
+
+    public static GraphicsPath CreateRoundedRect(Rectangle bounds, int radius)
+    {
+        var path = new GraphicsPath();
+        int diameter = Math.Min(Math.Max(2, radius * 2), Math.Min(bounds.Width, bounds.Height));
+        Rectangle arc = new(bounds.Location, new Size(diameter, diameter));
+
+        path.AddArc(arc, 180, 90);
+        arc.X = bounds.Right - diameter;
+        path.AddArc(arc, 270, 90);
+        arc.Y = bounds.Bottom - diameter;
+        path.AddArc(arc, 0, 90);
+        arc.X = bounds.Left;
+        path.AddArc(arc, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 
     private static void ApplyGrid(DataGridView grid)
@@ -195,10 +340,19 @@ public static class UiTheme
         grid.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
         grid.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.Single;
         grid.RowHeadersBorderStyle = DataGridViewHeaderBorderStyle.Single;
+        grid.RowHeadersVisible = false;
         grid.EnableHeadersVisualStyles = false;
+        grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+        grid.ColumnHeadersHeight = 32;
+        grid.RowTemplate.Height = 30;
 
         SetColors(grid.DefaultCellStyle, palette.Surface, palette.Text, palette.Selection, palette.Text);
+        grid.DefaultCellStyle.Padding = new Padding(6, 2, 6, 2);
+
         SetColors(grid.ColumnHeadersDefaultCellStyle, palette.Header, palette.Muted, palette.Header, palette.Muted);
+        grid.ColumnHeadersDefaultCellStyle.Font = UiFontBold;
+        grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
+
         SetColors(grid.RowHeadersDefaultCellStyle, palette.Panel, palette.Muted, palette.Selection, palette.Text);
 
         foreach (DataGridViewColumn column in grid.Columns)
@@ -207,6 +361,23 @@ public static class UiTheme
             {
                 button.FlatStyle = FlatStyle.Flat;
                 SetColors(button.DefaultCellStyle, palette.Panel, palette.Text, palette.Selection, palette.Text);
+            }
+            else if (column is DataGridViewComboBoxColumn combo)
+            {
+                combo.FlatStyle = FlatStyle.Flat;
+                combo.DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton;
+                SetColors(combo.DefaultCellStyle, palette.Surface, palette.Text, palette.Selection, palette.Text);
+            }
+        }
+
+        if (!grid.VirtualMode)
+        {
+            foreach (DataGridViewRow row in grid.Rows)
+            {
+                if (row.Height < 30)
+                {
+                    row.Height = 30;
+                }
             }
         }
 
@@ -231,6 +402,11 @@ public static class UiTheme
         {
             item.ForeColor = palette.Text;
             item.BackColor = itemBack;
+
+            if (item is ToolStripButton or ToolStripDropDownButton)
+            {
+                item.Padding = new Padding(6, 3, 6, 3);
+            }
 
             if (item is ToolStripTextBox textBox)
             {
@@ -270,6 +446,23 @@ public static class UiTheme
         {
             _palette = palette;
             RoundedEdges = false;
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using var pen = new Pen(_palette.Line);
+            if (e.ToolStrip is StatusStrip)
+            {
+                e.Graphics.DrawLine(pen, 0, 0, e.ToolStrip.Width, 0);
+            }
+            else if (e.ToolStrip is ToolStripDropDown)
+            {
+                e.Graphics.DrawRectangle(pen, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
+            }
+            else
+            {
+                e.Graphics.DrawLine(pen, 0, e.ToolStrip.Height - 1, e.ToolStrip.Width, e.ToolStrip.Height - 1);
+            }
         }
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)

@@ -9,6 +9,8 @@
     <ProjectReference Include="..\PlcSimulator.Hosting\PlcSimulator.Hosting.csproj" />
     <!-- 「配置生成」页与命令行导入工具共用 CsvTable / ConfigBuilder，避免两套解析 -->
     <ProjectReference Include="..\PlcSimulator.Import\PlcSimulator.Import.csproj" />
+    <None Include="..\config\examples\quick-start.conveyor.json" Link="config\examples\quick-start.conveyor.json"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <PropertyGroup>

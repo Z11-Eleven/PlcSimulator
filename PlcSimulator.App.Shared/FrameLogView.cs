@@ -91,6 +91,8 @@ public sealed class FrameLogView : UserControl
         _list.VirtualMode = true;
         _list.FullRowSelect = true;
         _list.HideSelection = false;
+        _list.Font = UiTheme.MonoFont;
+        _list.RowHeight = 26;
 
         _list.Columns.Add("时间", 110);
         _list.Columns.Add("方向", 50);
@@ -116,7 +118,7 @@ public sealed class FrameLogView : UserControl
 
         FrameLogEntry entry = _visibleEntries[e.ItemIndex];
 
-        e.Item = new ListViewItem(
+        var item = new ListViewItem(
         [
             entry.Timestamp.ToString("HH:mm:ss.fff"),
             entry.DirectionText,
@@ -125,7 +127,23 @@ public sealed class FrameLogView : UserControl
             entry.Summary,
             entry.Raw is null ? string.Empty : HexFormat.ToHex(entry.Raw, 48),
             entry.LatencyMs.ToString("F2"),
-        ]);
+        ])
+        {
+            UseItemStyleForSubItems = false,
+        };
+
+        item.SubItems[0].ForeColor = UiTheme.Colors.Muted;
+        item.SubItems[1].ForeColor = entry.DirectionText.Contains('发') || entry.DirectionText.Contains("TX", StringComparison.OrdinalIgnoreCase)
+            ? UiTheme.Colors.Ready.Fore
+            : UiTheme.Colors.Active.Fore;
+        if (entry.Summary.Contains("故障", StringComparison.Ordinal) || entry.Summary.Contains("异常", StringComparison.Ordinal) || entry.Summary.Contains("错误", StringComparison.Ordinal))
+        {
+            item.SubItems[4].ForeColor = UiTheme.Colors.Error.Fore;
+        }
+        item.SubItems[5].ForeColor = UiTheme.Colors.Muted;
+        item.SubItems[6].ForeColor = UiTheme.Colors.Muted;
+
+        e.Item = item;
     }
 
     private void ExportWithDialog()

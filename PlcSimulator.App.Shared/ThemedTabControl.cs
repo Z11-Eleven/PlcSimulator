@@ -15,7 +15,8 @@ public sealed class ThemedTabControl : TabControl
             | ControlStyles.OptimizedDoubleBuffer
             | ControlStyles.ResizeRedraw,
             true);
-        Padding = new Point(14, 6);
+        Padding = new Point(16, 7);
+        ItemSize = new Size(0, 34);
     }
 
     public override Color BackColor
@@ -34,6 +35,7 @@ public sealed class ThemedTabControl : TabControl
     {
         base.OnMouseMove(e);
         int index = HitTestTab(e.Location);
+        Cursor = index >= 0 ? Cursors.Hand : Cursors.Default;
         if (index != _hoverIndex)
         {
             _hoverIndex = index;
@@ -44,6 +46,7 @@ public sealed class ThemedTabControl : TabControl
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
+        Cursor = Cursors.Default;
         if (_hoverIndex != -1)
         {
             _hoverIndex = -1;
@@ -78,7 +81,7 @@ public sealed class ThemedTabControl : TabControl
             {
                 Rectangle activeRect = new(tabRect.X, tabRect.Y, tabRect.Width, Math.Max(tabRect.Height, stripBottom - tabRect.Y + 1));
                 g.FillRectangle(surfaceBrush, activeRect);
-                g.FillRectangle(accentBrush, activeRect.X, activeRect.Y, activeRect.Width, 2);
+                g.FillRectangle(accentBrush, activeRect.X, activeRect.Y, activeRect.Width, 3);
                 g.DrawLine(linePen, activeRect.Left, activeRect.Top, activeRect.Left, stripBottom);
                 g.DrawLine(linePen, activeRect.Right - 1, activeRect.Top, activeRect.Right - 1, stripBottom);
             }
@@ -87,11 +90,12 @@ public sealed class ThemedTabControl : TabControl
                 g.FillRectangle(hoverBrush, tabRect);
             }
 
-            Color textColor = selected || hovered ? palette.Text : palette.Muted;
+            Color textColor = selected ? palette.Text : (hovered ? palette.Text : palette.Muted);
+            Font tabFont = selected ? UiTheme.UiFontBold : Font;
             TextRenderer.DrawText(
                 g,
                 TabPages[i].Text,
-                Font,
+                tabFont,
                 tabRect,
                 textColor,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);

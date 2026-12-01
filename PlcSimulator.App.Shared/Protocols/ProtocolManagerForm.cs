@@ -5,11 +5,13 @@ using PlcSimulator.Core.ByteOrder;
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Protocols;
 
+using PlcSimulator.App.Shared.Help;
+
 namespace PlcSimulator.App.Shared.Protocols;
 
 /// <summary>
-/// 协议模板管理与可视化编辑窗口：支持浏览内置预设、新建/复制自定义协议、配置字节/位映射与语义码表、
-/// 实时校验字节冲突与 16 字节网格预览，并保存到协议库或导入导出 JSON。
+/// 协议模板管理与可视化编辑窗口：支持浏览内置预设、搜索筛选、新建/复制自定义协议、配置字节/位映射与语义码表、
+/// 实时校验字节冲突与 16 字节网格联动预览，并保存到协议库或导入导出 JSON。
 /// </summary>
 public sealed class ProtocolManagerForm : Form
 {
@@ -17,62 +19,81 @@ public sealed class ProtocolManagerForm : Form
 
     private readonly string _libraryDirectory;
     private readonly SimulatorConfig _libraryLookupConfig;
+    private readonly List<ProtocolDefinition> _allProtocols = [];
 
-    private readonly ListBox _protocolList = new() { Dock = DockStyle.Fill, IntegralHeight = false };
-    private readonly Button _newButton = new() { Text = "新建" };
-    private readonly Button _cloneButton = new() { Text = "复制" };
-    private readonly Button _importButton = new() { Text = "导入…" };
-    private readonly Button _exportButton = new() { Text = "导出…" };
-    private readonly Button _deleteButton = new() { Text = "删除" };
+    private readonly Label _libraryTitleLabel = new() { Text = "协议库", AutoSize = true };
+    private readonly Label _libraryCountLabel = new() { AutoSize = true };
+    private readonly TextBox _protocolSearchBox = new() { Dock = DockStyle.Fill, PlaceholderText = "搜索协议名、说明或设备类型…" };
+    private readonly ListBox _protocolList = new() { Dock = DockStyle.Fill, IntegralHeight = false, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 42 };
+    private readonly Button _newButton = new() { Text = "新建", Height = 30 };
+    private readonly Button _cloneButton = new() { Text = "复制", Height = 30 };
+    private readonly Button _importButton = new() { Text = "导入…", Height = 30 };
+    private readonly Button _exportButton = new() { Text = "导出…", Height = 30 };
+    private readonly Button _deleteButton = new() { Text = "删除", Height = 30 };
 
-    private readonly Label _readOnlyBanner = new()
+    private readonly Panel _readOnlyBanner = new() { Dock = DockStyle.Top, Height = 38, Visible = false, Padding = new Padding(12, 4, 12, 4) };
+    private readonly Label _readOnlyBannerLabel = new()
     {
-        Dock = DockStyle.Top,
-        Height = 28,
-        Visible = false,
-        BackColor = Color.FromArgb(255, 248, 225),
-        ForeColor = Color.FromArgb(141, 110, 99),
+        Dock = DockStyle.Fill,
         TextAlign = ContentAlignment.MiddleLeft,
-        Padding = new Padding(10, 0, 10, 0),
-        Text = "内置预设只读，请点击「复制」创建自定义协议。",
+        Text = "内置预设只读，无法直接修改；可一键复制为自定义协议后编辑。",
     };
+    private readonly Button _bannerCloneButton = new() { Text = "复制为自定义", Dock = DockStyle.Right, Width = 112 };
 
+    private readonly CardPanel _metadataCard = new() { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(12, 10, 12, 10), Margin = new Padding(0, 0, 0, 8) };
     private readonly TextBox _nameBox = new();
     private readonly TextBox _displayNameBox = new();
     private readonly ComboBox _deviceKindBox = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly TextBox _descriptionBox = new();
 
-    private readonly ComboBox _areaSelector = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 110 };
-    private readonly NumericUpDown _minBytesInput = new() { Minimum = 0, Maximum = 4096, Width = 72 };
-    private readonly NumericUpDown _payloadOffsetInput = new() { Minimum = 0, Maximum = 512, Width = 68 };
-    private readonly CheckBox _sharedWithReadBox = new() { Text = "与读区共用同一片字节", AutoSize = true };
+    private readonly CardPanel _areaBarCard = new() { Dock = DockStyle.Top, AutoSize = true, UseSurfaceBackground = false, Padding = new Padding(10, 6, 10, 6), Margin = new Padding(0, 0, 0, 8) };
+    private readonly ComboBox _areaSelector = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 115 };
+    private readonly NumericUpDown _minBytesInput = new() { Minimum = 0, Maximum = 4096, Width = 74 };
+    private readonly NumericUpDown _payloadOffsetInput = new() { Minimum = 0, Maximum = 512, Width = 70 };
+    private readonly CheckBox _sharedWithReadBox = new() { Text = "与读区共用同一片字节", AutoSize = true, Margin = new Padding(10, 5, 6, 0) };
     private readonly Label _triggerModeLabel = new() { Text = "触发模式", AutoSize = true };
-    private readonly ComboBox _triggerModeBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120 };
+    private readonly ComboBox _triggerModeBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 124 };
     private readonly Label _triggerFieldLabel = new() { Text = "触发字段", AutoSize = true };
-    private readonly TextBox _triggerFieldBox = new() { Width = 110 };
+    private readonly TextBox _triggerFieldBox = new() { Width = 115 };
 
-    private readonly TabControl _editorTabs = new() { Dock = DockStyle.Fill };
-    private readonly DataGridView _fieldsGrid = new() { Dock = DockStyle.Fill };
-    private readonly Button _addFieldButton = new() { Text = "新增字段" };
-    private readonly Button _removeFieldButton = new() { Text = "删除字段" };
-    private readonly Button _moveUpButton = new() { Text = "上移" };
-    private readonly Button _moveDownButton = new() { Text = "下移" };
+    private readonly ThemedTabControl _editorTabs = new() { Dock = DockStyle.Fill };
+    private readonly BufferedDataGridView _fieldsGrid = new() { Dock = DockStyle.Fill };
+    private readonly Button _addFieldButton = new() { Text = "+ 新增字段", Width = 96, Height = 28 };
+    private readonly Button _removeFieldButton = new() { Text = "删除字段", Width = 84, Height = 28 };
+    private readonly Button _moveUpButton = new() { Text = "↑ 上移", Width = 72, Height = 28 };
+    private readonly Button _moveDownButton = new() { Text = "↓ 下移", Width = 72, Height = 28 };
+    private readonly Label _fieldsHintLabel = new()
+    {
+        Text = "选中字段后切换「字节布局预览」可同步高亮；双击网格字节可快速定位编辑。",
+        AutoSize = true,
+        Margin = new Padding(12, 6, 0, 0),
+    };
 
-    private readonly Panel _semanticsScrollPanel = new() { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Color.White };
+    private readonly Panel _semanticsScrollPanel = new() { Dock = DockStyle.Fill, AutoScroll = true };
+    private readonly List<Label> _semanticSectionHeaders = [];
     private readonly Dictionary<string, TextBox> _conveyorSemanticBoxes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TextBox> _srmSemanticBoxes = new(StringComparer.OrdinalIgnoreCase);
 
-    private readonly ComboBox _previewPolicyBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 170 };
+    private readonly ComboBox _previewPolicyBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 185 };
+    private readonly Label _previewHintLabel = new()
+    {
+        Text = "7..0 表示有效 Bit；虚线为只读视图；红色为冲突；单击高亮字段、双击跳转编辑。",
+        AutoSize = true,
+        Margin = new Padding(12, 6, 0, 0),
+    };
     private readonly ByteLayoutGridControl _layoutGrid = new() { Dock = DockStyle.Fill };
 
-    private readonly ListBox _diagnosticsList = new() { Dock = DockStyle.Fill, IntegralHeight = false };
-    private readonly Label _validationSummaryLabel = new() { AutoSize = true, Font = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold) };
-    private readonly Button _saveButton = new() { Text = "保存到协议库", Width = 115 };
-    private readonly Button _closeButton = new() { Text = "关闭", Width = 80 };
+    private readonly ListBox _diagnosticsList = new() { Dock = DockStyle.Fill, IntegralHeight = false, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 24 };
+    private readonly Label _validationSummaryLabel = new() { AutoSize = true };
+    private readonly Button _saveButton = new() { Text = "保存到协议库 (Ctrl+S)", Width = 156, Height = 32 };
+    private readonly Button _closeButton = new() { Text = "关闭", Width = 86, Height = 32 };
 
     private ProtocolDefinition? _current;
     private string _currentArea = "read";
     private bool _suppressEvents;
+    private ValidationVisualState _validationState = ValidationVisualState.None;
+
+    private enum ValidationVisualState { None, Valid, Warning, Error }
 
     public ProtocolManagerForm(string? libraryDirectory = null)
     {
@@ -81,19 +102,87 @@ public sealed class ProtocolManagerForm : Form
             : Path.GetFullPath(libraryDirectory);
         _libraryLookupConfig = new SimulatorConfig { ProtocolDirectory = _libraryDirectory };
 
-        Text = $"协议管理（协议库：{_libraryDirectory}）";
-        Width = 1240;
-        Height = 820;
-        MinimumSize = new Size(1020, 680);
+        Text = $"协议管理 — {_libraryDirectory}";
+        Width = 1280;
+        Height = 840;
+        MinimumSize = new Size(1040, 680);
         StartPosition = FormStartPosition.CenterParent;
-        Font = new Font("Microsoft YaHei UI", 9f);
+        Font = UiTheme.UiFont;
+        KeyPreview = true;
 
         BuildLayout();
+        ApplyTheme();
+        UiTheme.Changed += OnThemeChanged;
         LoadProtocolList();
     }
 
     /// <summary>打开期间是否保存、导入或删除过自定义协议。</summary>
     public bool HasChanges { get; private set; }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UiTheme.ApplyWindowChrome(this);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        UiTheme.Changed -= OnThemeChanged;
+        base.OnFormClosed(e);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.Control && e.KeyCode == Keys.S && _saveButton.Enabled)
+        {
+            e.SuppressKeyPress = true;
+            OnSaveClick(this, EventArgs.Empty);
+        }
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.F1)
+        {
+            HelpCenter.Open(this, _editorTabs.SelectedTab?.Tag is HelpTopic topic ? topic : HelpTopic.ProtocolFields);
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        if (!IsDisposed)
+        {
+            ApplyTheme();
+        }
+    }
+
+    private void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        UiTheme.SectionTitle(_libraryTitleLabel);
+        UiTheme.MutedLabel(_libraryCountLabel);
+        UiTheme.MutedLabel(_fieldsHintLabel);
+        UiTheme.MutedLabel(_previewHintLabel);
+        UiTheme.Banner(_readOnlyBanner, _readOnlyBannerLabel);
+        UiTheme.AccentButton(_bannerCloneButton);
+        UiTheme.AccentButton(_saveButton);
+        UiTheme.DangerButton(_deleteButton);
+
+        foreach (Label header in _semanticSectionHeaders)
+        {
+            UiTheme.SectionTitle(header);
+        }
+
+        _validationSummaryLabel.Font = UiTheme.UiFontBold;
+        ApplyValidationSummaryColor();
+        _layoutGrid.ApplyTheme();
+        _protocolList.Invalidate();
+        _diagnosticsList.Invalidate();
+    }
 
     private void BuildLayout()
     {
@@ -101,8 +190,8 @@ public sealed class ProtocolManagerForm : Form
         {
             Dock = DockStyle.Fill,
             FixedPanel = FixedPanel.Panel1,
-            SplitterDistance = 265,
-            Panel1MinSize = 220,
+            SplitterDistance = 285,
+            Panel1MinSize = 240,
         };
 
         BuildLeftPanel(split.Panel1);
@@ -116,40 +205,69 @@ public sealed class ProtocolManagerForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 3,
-            Padding = new Padding(8),
+            RowCount = 4,
+            Padding = new Padding(10),
         };
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        root.Controls.Add(new Label
+        var headerRow = new Panel { Dock = DockStyle.Fill, Height = 24, Margin = new Padding(0, 0, 0, 6) };
+        _libraryTitleLabel.Dock = DockStyle.Left;
+        _libraryCountLabel.Dock = DockStyle.Right;
+        _libraryCountLabel.TextAlign = ContentAlignment.MiddleRight;
+        headerRow.Controls.Add(_libraryTitleLabel);
+        headerRow.Controls.Add(_libraryCountLabel);
+        root.Controls.Add(headerRow, 0, 0);
+
+        _protocolSearchBox.Margin = new Padding(0, 0, 0, 8);
+        _protocolSearchBox.TextChanged += (_, _) => RebuildFilteredProtocolList(_current?.Name);
+        _protocolSearchBox.KeyDown += (_, e) =>
         {
-            Text = "已加载协议（内置 + 自定义库）",
-            AutoSize = true,
-            Font = new Font(Font, FontStyle.Bold),
-            Margin = new Padding(0, 0, 0, 6),
-        }, 0, 0);
+            if (e.KeyCode == Keys.Escape && _protocolSearchBox.TextLength > 0)
+            {
+                _protocolSearchBox.Clear();
+                e.SuppressKeyPress = true;
+            }
+        };
+        root.Controls.Add(_protocolSearchBox, 0, 1);
 
-        _protocolList.DisplayMember = nameof(ProtocolListEntry.Label);
         _protocolList.SelectedIndexChanged += OnSelectedProtocolChanged;
-        root.Controls.Add(_protocolList, 0, 1);
+        _protocolList.DrawItem += OnDrawProtocolListItem;
+        root.Controls.Add(_protocolList, 0, 2);
 
-        var buttonFlow = new FlowLayoutPanel
+        var buttonGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
-            WrapContents = true,
-            Margin = new Padding(0, 6, 0, 0),
+            ColumnCount = 3,
+            RowCount = 2,
+            Margin = new Padding(0, 8, 0, 0),
         };
+        buttonGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+        buttonGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+        buttonGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34f));
+
+        foreach (Button btn in new[] { _newButton, _cloneButton, _deleteButton, _importButton, _exportButton })
+        {
+            btn.Dock = DockStyle.Fill;
+            btn.Margin = new Padding(3);
+        }
+
         _newButton.Click += OnNewClick;
         _cloneButton.Click += OnCloneClick;
         _importButton.Click += OnImportClick;
         _exportButton.Click += OnExportClick;
         _deleteButton.Click += OnDeleteClick;
 
-        buttonFlow.Controls.AddRange([_newButton, _cloneButton, _importButton, _exportButton, _deleteButton]);
-        root.Controls.Add(buttonFlow, 0, 2);
+        buttonGrid.Controls.Add(_newButton, 0, 0);
+        buttonGrid.Controls.Add(_cloneButton, 1, 0);
+        buttonGrid.Controls.Add(_deleteButton, 2, 0);
+        buttonGrid.Controls.Add(_importButton, 0, 1);
+        buttonGrid.Controls.Add(_exportButton, 1, 1);
+        buttonGrid.SetColumnSpan(_exportButton, 2);
+        root.Controls.Add(buttonGrid, 0, 3);
 
         panel.Controls.Add(root);
     }
@@ -161,13 +279,18 @@ public sealed class ProtocolManagerForm : Form
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 5,
-            Padding = new Padding(8),
+            Padding = new Padding(10),
         };
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 145));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 148));
+
+        _bannerCloneButton.Click += OnCloneClick;
+        _readOnlyBanner.Margin = new Padding(0, 0, 0, 8);
+        _readOnlyBanner.Controls.Add(_readOnlyBannerLabel);
+        _readOnlyBanner.Controls.Add(_bannerCloneButton);
 
         root.Controls.Add(_readOnlyBanner, 0, 0);
         root.Controls.Add(BuildMetadataPanel(), 0, 1);
@@ -182,10 +305,9 @@ public sealed class ProtocolManagerForm : Form
     {
         var table = new TableLayoutPanel
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
             ColumnCount = 6,
-            Margin = new Padding(0, 4, 0, 4),
         };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
@@ -199,6 +321,10 @@ public sealed class ProtocolManagerForm : Form
         _displayNameBox.Dock = DockStyle.Fill;
         _deviceKindBox.Dock = DockStyle.Fill;
         _descriptionBox.Dock = DockStyle.Fill;
+        _nameBox.Margin = new Padding(4, 3, 10, 4);
+        _displayNameBox.Margin = new Padding(4, 3, 10, 4);
+        _deviceKindBox.Margin = new Padding(4, 3, 0, 4);
+        _descriptionBox.Margin = new Padding(4, 3, 0, 0);
 
         _nameBox.TextChanged += OnMetadataChanged;
         _displayNameBox.TextChanged += OnMetadataChanged;
@@ -216,19 +342,17 @@ public sealed class ProtocolManagerForm : Form
         table.Controls.Add(_descriptionBox, 1, 1);
         table.SetColumnSpan(_descriptionBox, 5);
 
-        return table;
+        _metadataCard.Controls.Add(table);
+        return _metadataCard;
     }
 
     private Control BuildAreaBar()
     {
         var flow = new FlowLayoutPanel
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
             WrapContents = true,
-            BackColor = Color.FromArgb(245, 247, 250),
-            Padding = new Padding(6, 4, 6, 4),
-            Margin = new Padding(0, 2, 0, 4),
         };
 
         _areaSelector.SelectedIndexChanged += OnAreaSelected;
@@ -251,18 +375,19 @@ public sealed class ProtocolManagerForm : Form
         flow.Controls.Add(_triggerFieldLabel);
         flow.Controls.Add(_triggerFieldBox);
 
-        return flow;
+        _areaBarCard.Controls.Add(flow);
+        return _areaBarCard;
     }
 
     private Control BuildEditorTabs()
     {
-        var fieldsTab = new TabPage("字段映射");
+        var fieldsTab = new TabPage("字段映射") { Padding = new Padding(4), Tag = HelpTopic.ProtocolFields };
         fieldsTab.Controls.Add(BuildFieldsTabContent());
 
-        var semanticsTab = new TabPage("语义与码值");
+        var semanticsTab = new TabPage("语义与码值") { Padding = new Padding(4), Tag = HelpTopic.ProtocolSemantics };
         semanticsTab.Controls.Add(_semanticsScrollPanel);
 
-        var previewTab = new TabPage("字节布局预览");
+        var previewTab = new TabPage("字节布局预览") { Padding = new Padding(4), Tag = HelpTopic.ProtocolLayout };
         previewTab.Controls.Add(BuildPreviewTabContent());
 
         _editorTabs.TabPages.AddRange([fieldsTab, semanticsTab, previewTab]);
@@ -287,12 +412,12 @@ public sealed class ProtocolManagerForm : Form
         panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(4, 2, 4, 2) };
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(4, 4, 4, 6) };
         _addFieldButton.Click += OnAddFieldClick;
         _removeFieldButton.Click += OnRemoveFieldClick;
         _moveUpButton.Click += (_, _) => MoveSelectedField(-1);
         _moveDownButton.Click += (_, _) => MoveSelectedField(1);
-        bar.Controls.AddRange([_addFieldButton, _removeFieldButton, _moveUpButton, _moveDownButton]);
+        bar.Controls.AddRange([_addFieldButton, _removeFieldButton, _moveUpButton, _moveDownButton, _fieldsHintLabel]);
 
         ConfigureFieldsGrid();
         panel.Controls.Add(bar, 0, 0);
@@ -307,41 +432,41 @@ public sealed class ProtocolManagerForm : Form
         _fieldsGrid.AutoGenerateColumns = false;
         _fieldsGrid.MultiSelect = false;
         _fieldsGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-        _fieldsGrid.RowHeadersWidth = 36;
         _fieldsGrid.EditMode = DataGridViewEditMode.EditOnEnter;
 
-        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "字段名", Width = 115 });
-        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "DisplayName", HeaderText = "中文说明", Width = 115 });
-        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "ByteOffset", HeaderText = "ByteOffset", Width = 78 });
-        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "ByteIndices", HeaderText = "离散字节(如 5,4)", Width = 112 });
+        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "字段名", Width = 120 });
+        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "DisplayName", HeaderText = "中文说明", Width = 120 });
+        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "ByteOffset", HeaderText = "ByteOffset", Width = 84 });
+        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "ByteIndices", HeaderText = "离散字节(如 5,4)", Width = 120 });
         _fieldsGrid.Columns.Add(new DataGridViewComboBoxColumn
         {
             Name = "DataType",
             HeaderText = "数据类型",
-            Width = 82,
+            Width = 88,
             DataSource = Enum.GetValues<FieldKind>(),
         });
-        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Length", HeaderText = "长度", Width = 54 });
+        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Length", HeaderText = "长度", Width = 58 });
         _fieldsGrid.Columns.Add(new DataGridViewComboBoxColumn
         {
             Name = "BitContainer",
             HeaderText = "位容器",
-            Width = 74,
+            Width = 80,
             DataSource = Enum.GetValues<BitContainerKind>(),
         });
-        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "BitIndex", HeaderText = "BitIndex", Width = 66 });
+        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "BitIndex", HeaderText = "BitIndex", Width = 72 });
         _fieldsGrid.Columns.Add(new DataGridViewComboBoxColumn
         {
             Name = "ByteOrder",
             HeaderText = "字节序",
-            Width = 96,
+            Width = 104,
             DataSource = Enum.GetValues<FieldByteOrder>(),
         });
-        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "TrueValue", HeaderText = "TrueValue", Width = 74 });
-        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "FalseValue", HeaderText = "FalseValue", Width = 74 });
-        _fieldsGrid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "IsViewOnly", HeaderText = "只读视图", Width = 68 });
+        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "TrueValue", HeaderText = "TrueValue", Width = 78 });
+        _fieldsGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "FalseValue", HeaderText = "FalseValue", Width = 78 });
+        _fieldsGrid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "IsViewOnly", HeaderText = "只读视图", Width = 72 });
 
         _fieldsGrid.CellValueChanged += OnFieldCellValueChanged;
+        _fieldsGrid.SelectionChanged += OnFieldSelectionChanged;
         _fieldsGrid.CurrentCellDirtyStateChanged += (_, _) =>
         {
             if (_fieldsGrid.IsCurrentCellDirty && _fieldsGrid.CurrentCell is DataGridViewComboBoxCell or DataGridViewCheckBoxCell)
@@ -363,20 +488,16 @@ public sealed class ProtocolManagerForm : Form
         panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(6, 4, 6, 4) };
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(6, 5, 6, 6) };
         _previewPolicyBox.Items.AddRange(["Identity (不改字节序)", "PairReverse (低字两两互换)"]);
         _previewPolicyBox.SelectedIndex = 0;
         _previewPolicyBox.SelectedIndexChanged += (_, _) => RefreshBytePreview();
 
         bar.Controls.Add(MakeCaption("设备字节序预览策略"));
         bar.Controls.Add(_previewPolicyBox);
-        bar.Controls.Add(new Label
-        {
-            Text = "说明：单字节内 7..0 表示有效 Bit 位；虚线表示 IsViewOnly 视图字段；红色边框表示重叠冲突。",
-            AutoSize = true,
-            ForeColor = Color.DimGray,
-            Margin = new Padding(12, 6, 0, 0),
-        });
+        bar.Controls.Add(_previewHintLabel);
+
+        _layoutGrid.FieldActivated += (_, fieldName) => JumpToField(fieldName);
 
         panel.Controls.Add(bar, 0, 0);
         panel.Controls.Add(_layoutGrid, 0, 1);
@@ -390,11 +511,14 @@ public sealed class ProtocolManagerForm : Form
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 3,
-            Padding = new Padding(0, 4, 0, 0),
+            Padding = new Padding(0, 6, 0, 0),
         };
         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _validationSummaryLabel.Margin = new Padding(0, 0, 0, 4);
+        _diagnosticsList.DrawItem += OnDrawDiagnosticItem;
 
         table.Controls.Add(_validationSummaryLabel, 0, 0);
         table.Controls.Add(_diagnosticsList, 0, 1);
@@ -404,7 +528,7 @@ public sealed class ProtocolManagerForm : Form
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.RightToLeft,
             AutoSize = true,
-            Padding = new Padding(0, 6, 0, 0),
+            Padding = new Padding(0, 8, 0, 0),
         };
         _saveButton.Click += OnSaveClick;
         _closeButton.Click += (_, _) => Close();
@@ -415,32 +539,117 @@ public sealed class ProtocolManagerForm : Form
         return table;
     }
 
+    private void OnDrawProtocolListItem(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= _protocolList.Items.Count)
+        {
+            return;
+        }
+
+        UiTheme.Palette palette = UiTheme.Colors;
+        bool selected = (e.State & DrawItemState.Selected) != 0;
+        Color back = selected ? palette.Selection : palette.Surface;
+        using var backBrush = new SolidBrush(back);
+        using var linePen = new Pen(palette.Line);
+        e.Graphics.FillRectangle(backBrush, e.Bounds);
+        e.Graphics.DrawLine(linePen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+
+        if (_protocolList.Items[e.Index] is not ProtocolListEntry entry)
+        {
+            return;
+        }
+
+        ProtocolDefinition p = entry.Protocol;
+        string kindText = p.DeviceKind switch
+        {
+            ProtocolDeviceKind.Conveyor => "输送机",
+            ProtocolDeviceKind.Srm => "堆垛机",
+            _ => "通用",
+        };
+
+        Rectangle badgeSlot = new(e.Bounds.Right - 66, e.Bounds.Top + 4, 60, e.Bounds.Height - 8);
+        UiTheme.Tone badgeTone = p.IsBuiltIn ? palette.Active : palette.Ready;
+        UiTheme.DrawPillBadge(e.Graphics, badgeSlot, p.IsBuiltIn ? "内置" : "自定义", UiTheme.SmallFont, badgeTone.Back, badgeTone.Fore, HorizontalAlignment.Center);
+
+        int textWidth = Math.Max(40, e.Bounds.Width - 76);
+        Rectangle titleRect = new(e.Bounds.X + 10, e.Bounds.Y + 4, textWidth, 18);
+        Rectangle subRect = new(e.Bounds.X + 10, e.Bounds.Y + 22, textWidth, 16);
+
+        TextRenderer.DrawText(e.Graphics, p.Name, UiTheme.UiFontBold, titleRect, palette.Text,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        string subtitle = string.IsNullOrWhiteSpace(p.DisplayName) || string.Equals(p.DisplayName, p.Name, StringComparison.OrdinalIgnoreCase)
+            ? kindText
+            : $"{kindText} · {p.DisplayName}";
+        TextRenderer.DrawText(e.Graphics, subtitle, UiTheme.SmallFont, subRect, palette.Muted,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    }
+
+    private void OnDrawDiagnosticItem(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= _diagnosticsList.Items.Count)
+        {
+            return;
+        }
+
+        UiTheme.Palette palette = UiTheme.Colors;
+        bool selected = (e.State & DrawItemState.Selected) != 0;
+        Color back = selected ? palette.Selection : palette.Surface;
+        using var brush = new SolidBrush(back);
+        e.Graphics.FillRectangle(brush, e.Bounds);
+
+        string text = _diagnosticsList.Items[e.Index]?.ToString() ?? string.Empty;
+        Color fore = text.StartsWith("[错误]", StringComparison.Ordinal)
+            ? palette.Error.Fore
+            : (text.StartsWith("[警告]", StringComparison.Ordinal) ? palette.Warning.Fore : palette.Text);
+
+        Rectangle rect = new(e.Bounds.X + 8, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 16), e.Bounds.Height);
+        TextRenderer.DrawText(e.Graphics, text, Font, rect, fore,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    }
+
     private void LoadProtocolList(string? selectName = null)
     {
         List<string> loadErrors = [];
         IReadOnlyList<ProtocolDefinition> all = ProtocolCatalog.ListAll(config: _libraryLookupConfig, loadErrors: loadErrors);
+        _allProtocols.Clear();
+        _allProtocols.AddRange(all);
+
+        RebuildFilteredProtocolList(selectName);
+
+        if (loadErrors.Count > 0)
+        {
+            MessageBox.Show(this, string.Join("\n", loadErrors), "部分协议文件加载失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void RebuildFilteredProtocolList(string? selectName = null)
+    {
+        string query = _protocolSearchBox.Text.Trim();
+        List<ProtocolDefinition> filtered = query.Length == 0
+            ? _allProtocols
+            : _allProtocols.Where(p =>
+                p.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || p.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || p.Description.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || p.DeviceKind.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
 
         _suppressEvents = true;
         _protocolList.Items.Clear();
         int targetIndex = -1;
-        for (int i = 0; i < all.Count; i++)
+        for (int i = 0; i < filtered.Count; i++)
         {
-            ProtocolDefinition p = all[i];
-            string badge = p.IsBuiltIn ? "[内置]" : "[自定义]";
-            string kind = p.DeviceKind switch
-            {
-                ProtocolDeviceKind.Conveyor => "输送机",
-                ProtocolDeviceKind.Srm => "堆垛机",
-                _ => "通用",
-            };
-            _protocolList.Items.Add(new ProtocolListEntry(p, $"{badge} {p.Name}（{kind}）"));
-
+            ProtocolDefinition p = filtered[i];
+            _protocolList.Items.Add(new ProtocolListEntry(p));
             if (selectName is not null && p.Name.Equals(selectName, StringComparison.OrdinalIgnoreCase))
             {
                 targetIndex = i;
             }
         }
         _suppressEvents = false;
+
+        _libraryCountLabel.Text = query.Length == 0
+            ? $"共 {_allProtocols.Count} 个"
+            : $"{filtered.Count} / {_allProtocols.Count}";
 
         if (_protocolList.Items.Count > 0)
         {
@@ -449,11 +658,6 @@ public sealed class ProtocolManagerForm : Form
         else
         {
             BindProtocol(null);
-        }
-
-        if (loadErrors.Count > 0)
-        {
-            MessageBox.Show(this, string.Join("\n", loadErrors), "部分协议文件加载失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -589,6 +793,7 @@ public sealed class ProtocolManagerForm : Form
         _fieldsGrid.Rows.Clear();
         if (_current is null || string.IsNullOrWhiteSpace(_currentArea))
         {
+            _layoutGrid.HighlightField(null);
             return;
         }
 
@@ -608,6 +813,41 @@ public sealed class ProtocolManagerForm : Form
                 field.FalseValue?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
                 field.IsViewOnly);
             _fieldsGrid.Rows[idx].Tag = field;
+            _fieldsGrid.Rows[idx].Height = 30;
+        }
+
+        SyncSelectedFieldHighlight();
+    }
+
+    private void OnFieldSelectionChanged(object? sender, EventArgs e)
+    {
+        if (!_suppressEvents)
+        {
+            SyncSelectedFieldHighlight();
+        }
+    }
+
+    private void SyncSelectedFieldHighlight()
+    {
+        string? name = _fieldsGrid.CurrentRow?.Tag is ProtocolFieldConfig field ? field.Name : null;
+        _layoutGrid.HighlightField(name);
+    }
+
+    private void JumpToField(string fieldName)
+    {
+        for (int i = 0; i < _fieldsGrid.Rows.Count; i++)
+        {
+            if (_fieldsGrid.Rows[i].Tag is ProtocolFieldConfig field
+                && field.Name.Equals(fieldName, StringComparison.OrdinalIgnoreCase))
+            {
+                _editorTabs.SelectedIndex = 0;
+                _fieldsGrid.ClearSelection();
+                _fieldsGrid.Rows[i].Selected = true;
+                _fieldsGrid.CurrentCell = _fieldsGrid.Rows[i].Cells[0];
+                _fieldsGrid.FirstDisplayedScrollingRowIndex = Math.Max(0, i - 2);
+                _fieldsGrid.Focus();
+                return;
+            }
         }
     }
 
@@ -615,6 +855,7 @@ public sealed class ProtocolManagerForm : Form
     {
         _semanticsScrollPanel.SuspendLayout();
         _semanticsScrollPanel.Controls.Clear();
+        _semanticSectionHeaders.Clear();
         _conveyorSemanticBoxes.Clear();
         _srmSemanticBoxes.Clear();
 
@@ -630,11 +871,11 @@ public sealed class ProtocolManagerForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             ColumnCount = 4,
-            Padding = new Padding(10),
+            Padding = new Padding(12),
         };
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 180));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 180));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
 
         if (protocol.DeviceKind != ProtocolDeviceKind.Srm)
@@ -710,6 +951,12 @@ public sealed class ProtocolManagerForm : Form
         }
 
         _semanticsScrollPanel.Controls.Add(table);
+        UiTheme.Apply(_semanticsScrollPanel);
+        foreach (Label header in _semanticSectionHeaders)
+        {
+            UiTheme.SectionTitle(header);
+        }
+
         _semanticsScrollPanel.ResumeLayout();
     }
 
@@ -721,10 +968,9 @@ public sealed class ProtocolManagerForm : Form
         {
             Text = title,
             AutoSize = true,
-            Font = new Font(Font, FontStyle.Bold),
-            ForeColor = Color.FromArgb(25, 118, 210),
-            Margin = new Padding(0, 6, 0, 6),
+            Margin = new Padding(0, 8, 0, 8),
         };
+        _semanticSectionHeaders.Add(label);
         table.Controls.Add(label, 0, row);
         table.SetColumnSpan(label, 4);
     }
@@ -761,7 +1007,7 @@ public sealed class ProtocolManagerForm : Form
             Text = entry.Caption,
             AutoSize = true,
             Anchor = AnchorStyles.Left,
-            Margin = new Padding(0, 4, 6, 4),
+            Margin = new Padding(column > 0 ? 14 : 0, 5, 6, 5),
         }, column, row);
 
         var box = new TextBox
@@ -770,6 +1016,7 @@ public sealed class ProtocolManagerForm : Form
             Text = entry.Value ?? string.Empty,
             ReadOnly = readOnly,
             Tag = entry.Key,
+            Margin = new Padding(0, 3, 0, 3),
         };
         box.TextChanged += OnSemanticTextChanged;
         targetMap[entry.Key] = box;
@@ -883,6 +1130,7 @@ public sealed class ProtocolManagerForm : Form
         field.FalseValue = ParseNullableLong(CellString(row, "FalseValue"));
         field.IsViewOnly = row.Cells["IsViewOnly"].Value is bool b && b;
 
+        SyncSelectedFieldHighlight();
         RefreshValidation();
         RefreshBytePreview();
     }
@@ -994,7 +1242,15 @@ public sealed class ProtocolManagerForm : Form
 
         _suppressEvents = true;
         BindAreaFieldsGrid();
+        if (_fieldsGrid.Rows.Count > 0)
+        {
+            int last = _fieldsGrid.Rows.Count - 1;
+            _fieldsGrid.ClearSelection();
+            _fieldsGrid.Rows[last].Selected = true;
+            _fieldsGrid.CurrentCell = _fieldsGrid.Rows[last].Cells[0];
+        }
         _suppressEvents = false;
+        SyncSelectedFieldHighlight();
         RefreshValidation();
         RefreshBytePreview();
     }
@@ -1048,6 +1304,7 @@ public sealed class ProtocolManagerForm : Form
         _fieldsGrid.Rows[targetRow].Selected = true;
         _fieldsGrid.CurrentCell = _fieldsGrid.Rows[targetRow].Cells[0];
         _suppressEvents = false;
+        SyncSelectedFieldHighlight();
     }
 
     private void OnNewClick(object? sender, EventArgs e)
@@ -1065,6 +1322,8 @@ public sealed class ProtocolManagerForm : Form
 
         _currentArea = "read";
         BindProtocol(created);
+        _nameBox.Focus();
+        _nameBox.SelectAll();
     }
 
     private void OnCloneClick(object? sender, EventArgs e)
@@ -1078,15 +1337,15 @@ public sealed class ProtocolManagerForm : Form
         ProtocolDefinition cloned = _current.Clone(uniqueName);
         cloned.SourcePath = null;
         BindProtocol(cloned);
+        _nameBox.Focus();
+        _nameBox.SelectAll();
     }
 
     private void OnImportClick(object? sender, EventArgs e)
     {
-        using var dialog = new OpenFileDialog
-        {
-            Title = "导入协议 JSON 文件",
-            Filter = "协议 JSON (*.json)|*.json|所有文件 (*.*)|*.*",
-        };
+        using OpenFileDialog dialog = FileDialogs.Open(
+            "导入协议 JSON 文件",
+            "协议 JSON (*.json)|*.json|所有文件 (*.*)|*.*");
 
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
@@ -1121,12 +1380,10 @@ public sealed class ProtocolManagerForm : Form
         }
 
         CommitPendingEdits();
-        using var dialog = new SaveFileDialog
-        {
-            Title = "导出协议为 JSON",
-            Filter = "协议 JSON (*.json)|*.json",
-            FileName = $"{_current.Name}.json",
-        };
+        using SaveFileDialog dialog = FileDialogs.Save(
+            "导出协议为 JSON",
+            "协议 JSON (*.json)|*.json");
+        dialog.FileName = $"{_current.Name}.json";
 
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
@@ -1234,7 +1491,8 @@ public sealed class ProtocolManagerForm : Form
         if (_current is null)
         {
             _validationSummaryLabel.Text = "未选择协议";
-            _validationSummaryLabel.ForeColor = Color.Gray;
+            _validationState = ValidationVisualState.None;
+            ApplyValidationSummaryColor();
             _saveButton.Enabled = false;
             return;
         }
@@ -1253,20 +1511,32 @@ public sealed class ProtocolManagerForm : Form
         if (!validation.IsValid)
         {
             _validationSummaryLabel.Text = $"校验未通过：{validation.Errors.Count} 个错误，{validation.Warnings.Count} 个警告";
-            _validationSummaryLabel.ForeColor = Color.FromArgb(198, 40, 40);
+            _validationState = ValidationVisualState.Error;
         }
         else if (validation.Warnings.Count > 0)
         {
             _validationSummaryLabel.Text = $"校验通过（含 {validation.Warnings.Count} 条警告）";
-            _validationSummaryLabel.ForeColor = Color.FromArgb(230, 126, 34);
+            _validationState = ValidationVisualState.Warning;
         }
         else
         {
             _validationSummaryLabel.Text = "校验通过：无字节冲突或配置错误";
-            _validationSummaryLabel.ForeColor = Color.FromArgb(46, 125, 50);
+            _validationState = ValidationVisualState.Valid;
         }
 
+        ApplyValidationSummaryColor();
         _saveButton.Enabled = !_current.IsBuiltIn && validation.IsValid;
+    }
+
+    private void ApplyValidationSummaryColor()
+    {
+        _validationSummaryLabel.ForeColor = _validationState switch
+        {
+            ValidationVisualState.Error => UiTheme.Colors.Error.Fore,
+            ValidationVisualState.Warning => UiTheme.Colors.Warning.Fore,
+            ValidationVisualState.Valid => UiTheme.Colors.Ready.Fore,
+            _ => UiTheme.Colors.Muted,
+        };
     }
 
     private void RefreshBytePreview()
@@ -1325,7 +1595,7 @@ public sealed class ProtocolManagerForm : Form
         Text = text,
         AutoSize = true,
         Anchor = AnchorStyles.Left,
-        Margin = new Padding(6, 4, 4, 4),
+        Margin = new Padding(6, 5, 4, 4),
     };
 
     private static string CellString(DataGridViewRow row, string columnName)
@@ -1361,5 +1631,5 @@ public sealed class ProtocolManagerForm : Form
 
     private static string? NullIfEmpty(string text) => string.IsNullOrWhiteSpace(text) ? null : text;
 
-    private sealed record ProtocolListEntry(ProtocolDefinition Protocol, string Label);
+    private sealed record ProtocolListEntry(ProtocolDefinition Protocol);
 }

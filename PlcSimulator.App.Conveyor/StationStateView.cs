@@ -182,6 +182,9 @@ public sealed class StationStateView : UserControl
         _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "复位", FillWeight = 60, UseColumnTextForButtonValue = false });
 
         _grid.CellContentClick += OnCellContentClick;
+        _grid.Columns[ColumnInject].CellTemplate!.ToolTipText = "有货：注入模拟货物。清空：取消本站搬运并清除任务与在途货物。";
+        _grid.Columns[ColumnManual].CellTemplate!.ToolTipText = "暂停或恢复本站机械动作。手动时暂停接货。";
+        _grid.Columns[ColumnReset].CellTemplate!.ToolTipText = "按配置初值重建本站状态，包括手动／自动模式。";
         _grid.DataError += (_, e) => e.ThrowException = false;
 
         Controls.Add(_grid);

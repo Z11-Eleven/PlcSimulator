@@ -17,14 +17,22 @@ namespace PlcSimulator.App.Views;
 /// </summary>
 internal sealed class ConfigImportView : UserControl
 {
-    private const int Pad = 12;
+    private const int Pad = 14;
     private const int LabelWidth = 96;
-    private const int BrowseWidth = 84;
-    private const int Gap = 8;
-    private const int RowHeight = 32;
+    private const int BrowseWidth = 86;
+    private const int Gap = 10;
+    private const int RowHeight = 34;
 
-    private readonly Panel _form = new() { Dock = DockStyle.Top };
+    private readonly CardPanel _formCard = new() { Dock = DockStyle.Top, Padding = new Padding(2) };
+    private readonly Panel _form = new() { Dock = DockStyle.Fill };
+    private readonly Panel _logSection = new() { Dock = DockStyle.Fill, Padding = new Padding(0, 10, 0, 0) };
+    private readonly Label _logTitle = new() { Text = "生成日志", AutoSize = true };
+    private readonly Button _clearLog = new() { Text = "清空日志", Width = 80, Height = 26 };
+    private readonly CardPanel _logCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
     private readonly TextBox _log = new();
+    private readonly Label _basicSectionLabel = new() { Text = "基础配置与文件", AutoSize = true };
+    private readonly Label _paramsSectionLabel = new() { Text = "网络、协议与动作参数", AutoSize = true };
+    private readonly Label _transportSectionLabel = new() { Text = "传输专属地址映射", AutoSize = true };
     private readonly Label _kindLabel = new() { Text = "设备类型", AutoSize = true };
     private readonly ComboBox _kind = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly Label _transportLabel = new() { Text = "通讯方式", AutoSize = true };
@@ -103,15 +111,22 @@ internal sealed class ConfigImportView : UserControl
     public ConfigImportView()
     {
         Dock = DockStyle.Fill;
+        Padding = new Padding(12);
+        Font = UiTheme.UiFont;
         _kind.Items.AddRange(["输送机", "堆垛机"]);
         _kind.SelectedIndex = 0;
         _payload.Items.AddRange(["26 字节（负载偏移 2）", "23 字节（负载偏移 0）"]);
         _payload.SelectedIndex = 0;
 
+        _csvPath.PlaceholderText = "选择 wcs_opcitem 或 wcs_equipmentinfo 导出的 .xlsx / .csv 文件";
+        _outputPath.PlaceholderText = "生成的模拟器 JSON 配置文件路径";
+        _ipOverride.PlaceholderText = "留空使用导出表地址";
+
         _log.Multiline = true;
         _log.ReadOnly = true;
         _log.ScrollBars = ScrollBars.Both;
         _log.WordWrap = false;
+        _log.Font = UiTheme.MonoFont;
         _log.Dock = DockStyle.Fill;
 
         _valueUnit.Items.AddRange(["寄存器（默认）", "字节"]);
@@ -120,6 +135,7 @@ internal sealed class ConfigImportView : UserControl
         _browseCsv.Click += OnBrowseCsvClick;
         _browseOutput.Click += OnBrowseOutputClick;
         _generate.Click += OnGenerateClick;
+        _clearLog.Click += (_, _) => _log.Clear();
         _kind.SelectedIndexChanged += (_, _) => UpdateDeviceKind();
         _transport.SelectedIndexChanged += (_, _) => UpdateDeviceKind();
         _loopback.CheckedChanged += (_, _) => UpdateDeviceKind();
@@ -127,6 +143,7 @@ internal sealed class ConfigImportView : UserControl
 
         foreach (Control control in new Control[]
         {
+            _basicSectionLabel, _paramsSectionLabel, _transportSectionLabel,
             _kindLabel, _kind, _transportLabel, _transport, _loopback, _loopbackStartLabel, _loopbackStart, _travelLabel, _travel,
             _commandDbLabel, _commandDb, _statusDbLabel, _statusDb, _alarmDbLabel, _alarmDb,
             _payloadLabel, _payload, _statusLengthLabel, _statusLength, _alarmLengthLabel, _alarmLength,
@@ -142,9 +159,21 @@ internal sealed class ConfigImportView : UserControl
             _form.Controls.Add(control);
         }
 
-        // Dock 布局按 z 序从后往前处理：先加 Fill 的日志区，再加 Dock=Top 的表单区。
-        Controls.Add(_log);
-        Controls.Add(_form);
+        _formCard.Controls.Add(_form);
+
+        var logHeader = new Panel { Dock = DockStyle.Top, Height = 30, Padding = new Padding(2, 0, 2, 4) };
+        _logTitle.Dock = DockStyle.Left;
+        _clearLog.Dock = DockStyle.Right;
+        logHeader.Controls.Add(_logTitle);
+        logHeader.Controls.Add(_clearLog);
+
+        _logCard.Controls.Add(_log);
+        _logSection.Controls.Add(_logCard);
+        _logSection.Controls.Add(logHeader);
+
+        // Dock 布局按 z 序从后往前处理：先加 Fill 的日志区，再加 Dock=Top 的表单卡片。
+        Controls.Add(_logSection);
+        Controls.Add(_formCard);
 
         _form.Resize += (_, _) => LayoutForm();
         UpdateDeviceKind();
@@ -177,8 +206,13 @@ internal sealed class ConfigImportView : UserControl
     public void ApplyTheme()
     {
         UiTheme.Apply(this);
+        UiTheme.SectionTitle(_basicSectionLabel);
+        UiTheme.SectionTitle(_paramsSectionLabel);
+        UiTheme.SectionTitle(_transportSectionLabel);
+        UiTheme.SectionTitle(_logTitle);
         UiTheme.MutedLabel(_hint);
         UiTheme.AccentButton(_generate);
+        _log.BorderStyle = BorderStyle.None;
     }
 
     private void RefreshProtocolChoices()
@@ -311,112 +345,127 @@ internal sealed class ConfigImportView : UserControl
             int textWidth = Math.Max(160, width - inputX - BrowseWidth - (Gap * 2));
             int browseX = inputX + textWidth + Gap;
             int y = Pad;
+
+            _basicSectionLabel.Location = new Point(Pad, y);
+            y += 24;
+
             int kindX = Pad;
             MoveLabel(_kindLabel, ref kindX, y);
-            _kind.SetBounds(kindX, y, 110, 24);
-            kindX += 126;
+            _kind.SetBounds(kindX, y, 114, 26);
+            kindX += 130;
             MoveLabel(_transportLabel, ref kindX, y);
-            _transport.SetBounds(kindX, y, 100, 24);
-            _loopback.Location = new Point(kindX + 116, y + 3);
+            _transport.SetBounds(kindX, y, 104, 26);
+            _loopback.Location = new Point(kindX + 120, y + 4);
             y += RowHeight;
 
             PlacePathRow(_csvLabel, _csvPath, _browseCsv, y, inputX, textWidth, browseX);
             y += RowHeight;
 
             PlacePathRow(_outputLabel, _outputPath, _browseOutput, y, inputX, textWidth, browseX);
-            y += RowHeight + 6;
+            y += RowHeight + 8;
+
+            _paramsSectionLabel.Location = new Point(Pad, y);
+            y += 24;
 
             // IP 覆盖 / 端口 / 对接协议
             int x = Pad;
             bool useLoopback = IsSrm && _loopback.Checked;
             MoveLabel(useLoopback ? _loopbackStartLabel : _ipLabel, ref x, y);
-            (useLoopback ? _loopbackStart : _ipOverride).SetBounds(x, y, 145, 24);
-            x += 145 + 14;
+            (useLoopback ? _loopbackStart : _ipOverride).SetBounds(x, y, 155, 26);
+            x += 155 + 16;
             if (_port.Visible)
             {
                 MoveLabel(_portLabel, ref x, y);
-                _port.SetBounds(x, y, 68, 24);
-                x += 68 + 14;
+                _port.SetBounds(x, y, 72, 26);
+                x += 72 + 16;
             }
 
             MoveLabel(_protocolTypeLabel, ref x, y);
-            _protocolType.SetBounds(x, y, 145, 24);
+            _protocolType.SetBounds(x, y, 165, 26);
             y += RowHeight;
 
             // 动作延时 / 抖动 / value 单位
             x = Pad;
             MoveLabel(_delayLabel, ref x, y);
-            _delay.SetBounds(x, y, 80, 24);
-            x += 80 + 18;
+            _delay.SetBounds(x, y, 84, 26);
+            x += 84 + 18;
             MoveLabel(_jitterLabel, ref x, y);
-            _jitter.SetBounds(x, y, 70, 24);
-            x += 70 + 18;
+            _jitter.SetBounds(x, y, 74, 26);
+            x += 74 + 18;
             if (IsSrm)
             {
                 MoveLabel(_travelLabel, ref x, y);
-                _travel.SetBounds(x, y, 80, 24);
+                _travel.SetBounds(x, y, 84, 26);
             }
             else
             {
                 MoveLabel(_unitLabel, ref x, y);
-                _valueUnit.SetBounds(x, y, 180, 24);
+                _valueUnit.SetBounds(x, y, 185, 26);
             }
-            y += RowHeight + 4;
+            y += RowHeight + 6;
 
             string transport = _transport.SelectedItem?.ToString() ?? string.Empty;
+            bool hasTransportExtras = (IsSrm && transport is "S7" or "Modbus") || (!IsSrm && transport == "S7");
+            _transportSectionLabel.Visible = hasTransportExtras;
+            if (hasTransportExtras)
+            {
+                _transportSectionLabel.Location = new Point(Pad, y);
+                y += 24;
+            }
+
             if (IsSrm && transport == "S7")
             {
                 x = Pad;
                 MoveLabel(_commandDbLabel, ref x, y);
-                _commandDb.SetBounds(x, y, 70, 24); x += 88;
+                _commandDb.SetBounds(x, y, 72, 26); x += 90;
                 MoveLabel(_statusDbLabel, ref x, y);
-                _statusDb.SetBounds(x, y, 70, 24); x += 88;
+                _statusDb.SetBounds(x, y, 72, 26); x += 90;
                 MoveLabel(_alarmDbLabel, ref x, y);
-                _alarmDb.SetBounds(x, y, 70, 24);
+                _alarmDb.SetBounds(x, y, 72, 26);
                 y += RowHeight;
                 x = Pad;
                 MoveLabel(_payloadLabel, ref x, y);
-                _payload.SetBounds(x, y, 200, 24); x += 218;
+                _payload.SetBounds(x, y, 200, 26); x += 218;
                 MoveLabel(_statusLengthLabel, ref x, y);
-                _statusLength.SetBounds(x, y, 70, 24); x += 88;
+                _statusLength.SetBounds(x, y, 72, 26); x += 90;
                 MoveLabel(_alarmLengthLabel, ref x, y);
-                _alarmLength.SetBounds(x, y, 70, 24);
-                y += RowHeight;
+                _alarmLength.SetBounds(x, y, 72, 26);
+                y += RowHeight + 4;
             }
             else if (!IsSrm && transport == "S7")
             {
                 x = Pad;
                 MoveLabel(_readDbLabel, ref x, y);
-                _readDb.SetBounds(x, y, 66, 24); x += 80;
+                _readDb.SetBounds(x, y, 68, 26); x += 82;
                 MoveLabel(_readDbOffsetLabel, ref x, y);
-                _readDbOffset.SetBounds(x, y, 66, 24); x += 80;
+                _readDbOffset.SetBounds(x, y, 68, 26); x += 82;
                 MoveLabel(_writeDbLabel, ref x, y);
-                _writeDb.SetBounds(x, y, 66, 24); x += 80;
+                _writeDb.SetBounds(x, y, 68, 26); x += 82;
                 MoveLabel(_writeDbOffsetLabel, ref x, y);
-                _writeDbOffset.SetBounds(x, y, 66, 24);
-                y += RowHeight;
+                _writeDbOffset.SetBounds(x, y, 68, 26);
+                y += RowHeight + 4;
             }
             else if (IsSrm && transport == "Modbus")
             {
                 x = Pad;
                 MoveLabel(_modbusCmdOffsetLabel, ref x, y);
-                _modbusCmdOffset.SetBounds(x, y, 72, 24); x += 88;
+                _modbusCmdOffset.SetBounds(x, y, 74, 26); x += 90;
                 MoveLabel(_modbusStatusOffsetLabel, ref x, y);
-                _modbusStatusOffset.SetBounds(x, y, 72, 24); x += 88;
+                _modbusStatusOffset.SetBounds(x, y, 74, 26); x += 90;
                 MoveLabel(_modbusAlarmOffsetLabel, ref x, y);
-                _modbusAlarmOffset.SetBounds(x, y, 72, 24);
-                y += RowHeight;
+                _modbusAlarmOffset.SetBounds(x, y, 74, 26);
+                y += RowHeight + 4;
             }
 
-            _generate.SetBounds(Pad + LabelWidth, y, 110, 26);
-            _embedProtocol.Location = new Point(Pad + LabelWidth + 124, y + 3);
-            y += 34;
+            _generate.SetBounds(Pad + LabelWidth, y, 120, 30);
+            _embedProtocol.Location = new Point(Pad + LabelWidth + 134, y + 6);
+            y += 38;
 
             _hint.Location = new Point(Pad + LabelWidth, y);
             _hint.MaximumSize = new Size(Math.Max(1, width - Pad - LabelWidth - Pad), 0);
-            y += Math.Max(26, _hint.PreferredHeight + 6);
+            y += Math.Max(26, _hint.PreferredHeight + 10);
 
-            _form.Height = y;
+            _formCard.Height = y + 4;
         }
         finally
         {

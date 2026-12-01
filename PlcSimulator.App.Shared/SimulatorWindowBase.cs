@@ -1,3 +1,4 @@
+using PlcSimulator.App.Shared.Help;
 using PlcSimulator.Core.Frames;
 
 namespace PlcSimulator.App.Shared;
@@ -19,17 +20,19 @@ public abstract class SimulatorWindowBase : Form
 
     private readonly System.Windows.Forms.Timer _uiTimer = new();
     private readonly ToolStrip _toolStrip = new();
-    private readonly ToolStripButton _startStopButton = new("启动");
-    private readonly ToolStripButton _resetButton = new("复位");
-    private readonly ToolStripButton _reloadButton = new("重新加载");
-    private readonly ToolStripLabel _statusLabel = new("就绪");
+    private readonly ToolStripButton _startStopButton = new("启动") { ToolTipText = "启动或停止当前配置的服务与状态机" };
+    private readonly ToolStripButton _resetButton = new("复位") { ToolTipText = "按配置初值重建设备与站台状态" };
+    private readonly ToolStripButton _reloadButton = new("重新加载") { ToolTipText = "重新读取配置文件并重建宿主" };
+    private readonly ToolStripButton _helpButton = new("帮助") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "查看当前页的帮助 (F1)" };
     private readonly Panel _banner = new();
     private readonly Label _bannerLabel = new();
+    private readonly Panel _workspaceHost = new() { Dock = DockStyle.Fill, Padding = new Padding(8, 6, 8, 6) };
     private readonly ThemedTabControl _tabs = new();
     private readonly FrameLogView _frameView = new();
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _runLabel = new("已停止");
     private readonly ToolStripStatusLabel _frameLabel = new("报文 0");
+    private readonly ToolStripStatusLabel _statusLabel = new("就绪") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly ToolStripStatusLabel _pathLabel = new();
 
     private long _frameVersion;
@@ -45,8 +48,9 @@ public abstract class SimulatorWindowBase : Form
         _lastComposition = session.Composition;
 
         Text = $"{WindowKind} — {session.DisplayName}";
-        MinimumSize = new Size(900, 600);
-        Size = new Size(1200, 780);
+        Font = UiTheme.UiFont;
+        MinimumSize = new Size(920, 600);
+        Size = new Size(1240, 800);
 
         // 位置由主窗口给（层叠错开）。用 CenterParent 的话多个子窗口会全部落在主窗口
         // 正中央、完全重叠，同时开两个状态机就只能看见最上面那个。
@@ -76,9 +80,9 @@ public abstract class SimulatorWindowBase : Form
     }
 
     /// <summary>加一个功能页。子类在构造体里调用；「报文日志」由基类在 OnLoad 追加到最后。</summary>
-    protected void AddTab(string title, Control content)
+    protected void AddTab(string title, Control content, HelpTopic topic)
     {
-        var page = new TabPage(title) { Padding = new Padding(2) };
+        var page = new TabPage(title) { Padding = new Padding(2), Tag = topic };
         page.Controls.Add(content);
         _tabs.TabPages.Add(page);
     }
@@ -114,7 +118,7 @@ public abstract class SimulatorWindowBase : Form
         if (!_frameLogTabAdded)
         {
             _frameLogTabAdded = true;
-            AddTab("报文日志", _frameView);
+            AddTab("报文日志", _frameView, HelpTopic.FrameLog);
         }
 
         BindSession();
@@ -137,11 +141,26 @@ public abstract class SimulatorWindowBase : Form
         UiTheme.ApplyWindowChrome(this);
     }
 
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.F1)
+        {
+            ShowCurrentHelp();
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private void ShowCurrentHelp() => HelpCenter.Open(this,
+        _tabs.SelectedTab?.Tag is HelpTopic topic ? topic : HelpTopic.QuickStart);
+
     /// <summary>响应全局主题切换；子类覆盖后可刷新自定义语义色。</summary>
     protected virtual void ApplyTheme()
     {
         UiTheme.Apply(this);
         UiTheme.Banner(_banner, _bannerLabel);
+        _pathLabel.ForeColor = UiTheme.Colors.Muted;
         _frameView.ApplyTheme();
         UpdateRunState();
     }
@@ -176,16 +195,16 @@ public abstract class SimulatorWindowBase : Form
         _toolStrip.Items.Add(_reloadButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_resetButton);
-        _toolStrip.Items.Add(new ToolStripSeparator());
-        _toolStrip.Items.Add(_statusLabel);
+        _toolStrip.Items.Add(_helpButton);
 
         _startStopButton.Click += OnStartStopClick;
         _reloadButton.Click += OnReloadClick;
         _resetButton.Click += (_, _) => SessionCommands.Reset(Session, SetStatus);
+        _helpButton.Click += (_, _) => ShowCurrentHelp();
 
         _banner.Dock = DockStyle.Top;
-        _banner.Height = 34;
-        _banner.Padding = new Padding(10, 0, 10, 0);
+        _banner.Height = 36;
+        _banner.Padding = new Padding(12, 0, 12, 0);
         _banner.Visible = false;
 
         _bannerLabel.Dock = DockStyle.Fill;
@@ -193,17 +212,20 @@ public abstract class SimulatorWindowBase : Form
         _banner.Controls.Add(_bannerLabel);
 
         _tabs.Dock = DockStyle.Fill;
+        _workspaceHost.Controls.Add(_tabs);
 
         _statusStrip.Items.Add(_runLabel);
         _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
         _statusStrip.Items.Add(_frameLabel);
-        _statusStrip.Items.Add(new ToolStripStatusLabel { Spring = true, Text = string.Empty });
+        _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
+        _statusStrip.Items.Add(_statusLabel);
+        _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
         _statusStrip.Items.Add(_pathLabel);
 
         _pathLabel.Text = System.IO.Path.GetFullPath(Session.Path);
 
-        // Dock 的停靠优先级由 Z 序决定（后加的先停靠），所以 Fill 的页签要先加。
-        Controls.Add(_tabs);
+        // Dock 的停靠优先级由 Z 序决定（后加的先停靠），所以 Fill 的页签容器要先加。
+        Controls.Add(_workspaceHost);
         Controls.Add(_banner);
         Controls.Add(_toolStrip);
         Controls.Add(_statusStrip);

@@ -6,47 +6,81 @@ using PlcSimulator.Core.Protocols;
 namespace PlcSimulator.App.Shared.Protocols;
 
 /// <summary>
-/// 协议字节占用与 Bit 布局可视化网格（每行 16 字节，支持滚动、只读视图标识、冲突高亮与悬停提示）。
+/// 协议字节占用与 Bit 布局可视化网格（每行 16 字节，支持主题自适应、只读视图标识、冲突高亮、点击整字段高亮与双击跳转编辑）。
 /// </summary>
 public sealed class ByteLayoutGridControl : UserControl
 {
     private const int BytesPerRow = 16;
-    private const int CellWidth = 68;
-    private const int CellHeight = 56;
-    private const int CellGap = 4;
-    private const int PaddingPx = 10;
+    private const int CellWidth = 72;
+    private const int CellHeight = 58;
+    private const int CellGap = 5;
+    private const int PaddingPx = 12;
     private const int RowHeaderWidth = 52;
 
-    private static readonly Color[] Palette =
+    private static readonly Color[] LightFieldPalette =
     [
-        Color.FromArgb(227, 242, 253),
-        Color.FromArgb(232, 245, 233),
-        Color.FromArgb(255, 243, 224),
-        Color.FromArgb(243, 229, 245),
-        Color.FromArgb(224, 247, 250),
-        Color.FromArgb(255, 249, 196),
-        Color.FromArgb(252, 228, 236),
-        Color.FromArgb(232, 234, 246),
+        Color.FromArgb(224, 240, 253),
+        Color.FromArgb(228, 244, 232),
+        Color.FromArgb(255, 242, 222),
+        Color.FromArgb(241, 229, 247),
+        Color.FromArgb(222, 245, 248),
+        Color.FromArgb(252, 246, 206),
+        Color.FromArgb(251, 229, 236),
+        Color.FromArgb(230, 234, 248),
     ];
 
-    private static readonly Color EmptyCellColor = Color.FromArgb(248, 249, 250);
-    private static readonly Color ViewOnlyCellColor = Color.FromArgb(238, 240, 244);
-    private static readonly Color ConflictFillColor = Color.FromArgb(255, 235, 238);
-    private static readonly Color ConflictBorderColor = Color.FromArgb(211, 47, 47);
+    private static readonly Color[] DarkFieldPalette =
+    [
+        Color.FromArgb(30, 56, 76),
+        Color.FromArgb(28, 62, 54),
+        Color.FromArgb(68, 53, 34),
+        Color.FromArgb(56, 41, 68),
+        Color.FromArgb(26, 61, 68),
+        Color.FromArgb(61, 58, 34),
+        Color.FromArgb(68, 40, 50),
+        Color.FromArgb(38, 48, 76),
+    ];
 
     private readonly ToolTip _toolTip = new();
-    private readonly Dictionary<string, Color> _fieldColors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _fieldColorIndex = new(StringComparer.OrdinalIgnoreCase);
 
     private IReadOnlyList<ByteOccupancyCell> _cells = [];
     private int _hoveredByte = -1;
+    private string? _selectedFieldName;
 
     public ByteLayoutGridControl()
     {
         DoubleBuffered = true;
         AutoScroll = true;
-        BackColor = Color.White;
         ResizeRedraw = true;
-        Font = new Font("Microsoft YaHei UI", 8.2f);
+        Font = UiTheme.SmallFont;
+        BackColor = UiTheme.Colors.Surface;
+        ForeColor = UiTheme.Colors.Text;
+    }
+
+    /// <summary>单击某个已占用字节时触发，参数为该字节主字段名。</summary>
+    public event EventHandler<string>? FieldSelected;
+
+    /// <summary>双击某个已占用字节时触发，用于快速跳转到字段映射表编辑该字段。</summary>
+    public event EventHandler<string>? FieldActivated;
+
+    public void ApplyTheme()
+    {
+        BackColor = UiTheme.Colors.Surface;
+        ForeColor = UiTheme.Colors.Text;
+        Invalidate();
+    }
+
+    public void HighlightField(string? fieldName)
+    {
+        string? normalized = string.IsNullOrWhiteSpace(fieldName) ? null : fieldName.Trim();
+        if (string.Equals(_selectedFieldName, normalized, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        _selectedFieldName = normalized;
+        Invalidate();
     }
 
     public void SetData(
@@ -55,7 +89,7 @@ public sealed class ByteLayoutGridControl : UserControl
         ByteOrderPolicy? devicePolicy = null,
         int? minimumDisplayBytes = null)
     {
-        _fieldColors.Clear();
+        _fieldColorIndex.Clear();
         _hoveredByte = -1;
         _toolTip.Hide(this);
 
@@ -71,9 +105,9 @@ public sealed class ByteLayoutGridControl : UserControl
             {
                 foreach (ByteFieldUsage usage in cell.Usages)
                 {
-                    if (!usage.IsViewOnly && !_fieldColors.ContainsKey(usage.Field.Name))
+                    if (!usage.IsViewOnly && !_fieldColorIndex.ContainsKey(usage.Field.Name))
                     {
-                        _fieldColors[usage.Field.Name] = Palette[paletteIndex++ % Palette.Length];
+                        _fieldColorIndex[usage.Field.Name] = paletteIndex++;
                     }
                 }
             }
@@ -86,14 +120,19 @@ public sealed class ByteLayoutGridControl : UserControl
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
+        UiTheme.Palette palette = UiTheme.Colors;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(BackColor);
+        g.Clear(palette.Surface);
 
         if (_cells.Count == 0)
         {
-            using var hintBrush = new SolidBrush(Color.Gray);
-            g.DrawString("暂无字节定义可预览。", Font, hintBrush, PaddingPx, PaddingPx);
+            TextRenderer.DrawText(
+                g,
+                "暂无字节定义可预览。",
+                UiTheme.UiFont,
+                new Point(PaddingPx, PaddingPx),
+                palette.Muted);
             return;
         }
 
@@ -102,22 +141,22 @@ public sealed class ByteLayoutGridControl : UserControl
         int rows = (_cells.Count + BytesPerRow - 1) / BytesPerRow;
         using var headerFont = new Font(Font.FontFamily, 7.8f, FontStyle.Bold);
         using var bitFont = new Font("Consolas", 6.8f, FontStyle.Regular);
-        using var viewPen = new Pen(Color.FromArgb(120, 144, 156), 1f) { DashStyle = DashStyle.Dash };
-        using var normalPen = new Pen(Color.FromArgb(189, 195, 199), 1f);
-        using var conflictPen = new Pen(ConflictBorderColor, 2f);
-        using var hoverPen = new Pen(Color.FromArgb(25, 118, 210), 2f);
+        using var viewPen = new Pen(palette.Muted, 1f) { DashStyle = DashStyle.Dash };
+        using var normalPen = new Pen(palette.Line, 1f);
+        using var conflictPen = new Pen(palette.Error.Fore, 2f);
+        using var accentPen = new Pen(palette.Accent, 2f);
 
         for (int row = 0; row < rows; row++)
         {
             int y = PaddingPx + row * (CellHeight + CellGap);
             int rowStart = row * BytesPerRow;
-            Rectangle rowLabelRect = new(PaddingPx, y, RowHeaderWidth - 4, CellHeight);
+            Rectangle rowLabelRect = new(PaddingPx, y, RowHeaderWidth - 6, CellHeight);
             TextRenderer.DrawText(
                 g,
                 $"B{rowStart}+",
                 headerFont,
                 rowLabelRect,
-                Color.FromArgb(90, 100, 110),
+                palette.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
 
             for (int col = 0; col < BytesPerRow; col++)
@@ -132,7 +171,7 @@ public sealed class ByteLayoutGridControl : UserControl
                 int x = PaddingPx + RowHeaderWidth + col * (CellWidth + CellGap);
                 Rectangle rect = new(x, y, CellWidth, CellHeight);
 
-                DrawCell(g, cell, rect, headerFont, bitFont, normalPen, viewPen, conflictPen, hoverPen);
+                DrawCell(g, cell, rect, palette, headerFont, bitFont, normalPen, viewPen, conflictPen, accentPen);
             }
         }
     }
@@ -147,6 +186,9 @@ public sealed class ByteLayoutGridControl : UserControl
         }
 
         _hoveredByte = byteIndex;
+        Cursor = byteIndex >= 0 && byteIndex < _cells.Count && _cells[byteIndex].Usages.Count > 0
+            ? Cursors.Hand
+            : Cursors.Default;
         Invalidate();
 
         if (byteIndex < 0 || byteIndex >= _cells.Count)
@@ -158,60 +200,120 @@ public sealed class ByteLayoutGridControl : UserControl
         _toolTip.SetToolTip(this, BuildToolTipText(_cells[byteIndex]));
     }
 
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);
+        if (e.Button != MouseButtons.Left)
+        {
+            return;
+        }
+
+        string? fieldName = ResolvePrimaryFieldAt(e.Location);
+        HighlightField(fieldName);
+        if (fieldName is not null)
+        {
+            FieldSelected?.Invoke(this, fieldName);
+        }
+    }
+
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        base.OnMouseDoubleClick(e);
+        if (e.Button != MouseButtons.Left)
+        {
+            return;
+        }
+
+        string? fieldName = ResolvePrimaryFieldAt(e.Location);
+        if (fieldName is not null)
+        {
+            HighlightField(fieldName);
+            FieldActivated?.Invoke(this, fieldName);
+        }
+    }
+
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
         _hoveredByte = -1;
+        Cursor = Cursors.Default;
         _toolTip.Hide(this);
         Invalidate();
+    }
+
+    private string? ResolvePrimaryFieldAt(Point location)
+    {
+        int byteIndex = HitTestByte(location);
+        if (byteIndex < 0 || byteIndex >= _cells.Count)
+        {
+            return null;
+        }
+
+        ByteOccupancyCell cell = _cells[byteIndex];
+        ByteFieldUsage? primary = cell.Usages.FirstOrDefault(static u => !u.IsViewOnly) ?? cell.Usages.FirstOrDefault();
+        return primary?.Field.Name;
     }
 
     private void DrawCell(
         Graphics g,
         ByteOccupancyCell cell,
         Rectangle rect,
+        UiTheme.Palette palette,
         Font headerFont,
         Font bitFont,
         Pen normalPen,
         Pen viewPen,
         Pen conflictPen,
-        Pen hoverPen)
+        Pen accentPen)
     {
         bool onlyView = cell.Usages.Count > 0 && cell.Usages.All(static u => u.IsViewOnly);
         ByteFieldUsage? primary = cell.Usages.FirstOrDefault(static u => !u.IsViewOnly) ?? cell.Usages.FirstOrDefault();
+        bool matchesSelectedField = !string.IsNullOrEmpty(_selectedFieldName)
+            && cell.Usages.Any(u => string.Equals(u.Field.Name, _selectedFieldName, StringComparison.OrdinalIgnoreCase));
 
-        Color fill = EmptyCellColor;
+        Color[] fieldColors = UiTheme.IsDark ? DarkFieldPalette : LightFieldPalette;
+        Color fill = palette.Panel;
         if (cell.HasConflict)
         {
-            fill = ConflictFillColor;
+            fill = palette.Error.Back;
         }
         else if (onlyView)
         {
-            fill = ViewOnlyCellColor;
+            fill = UiTheme.Blend(palette.Panel, palette.Header, 0.7f);
         }
-        else if (primary is not null && _fieldColors.TryGetValue(primary.Field.Name, out Color c))
+        else if (primary is not null && _fieldColorIndex.TryGetValue(primary.Field.Name, out int colorIdx))
         {
-            fill = c;
+            fill = fieldColors[colorIdx % fieldColors.Length];
         }
 
-        using (var brush = new SolidBrush(fill))
+        if (matchesSelectedField && !cell.HasConflict)
         {
-            g.FillRectangle(brush, rect);
+            fill = UiTheme.Blend(fill, palette.Accent, UiTheme.IsDark ? 0.22f : 0.14f);
         }
 
-        Pen border = cell.HasConflict
-            ? conflictPen
-            : (cell.ByteIndex == _hoveredByte ? hoverPen : (onlyView ? viewPen : normalPen));
-        g.DrawRectangle(border, rect);
+        using (GraphicsPath path = UiTheme.CreateRoundedRect(rect, 4))
+        {
+            using (var brush = new SolidBrush(fill))
+            {
+                g.FillPath(brush, path);
+            }
+
+            Pen border = cell.HasConflict
+                ? conflictPen
+                : (cell.ByteIndex == _hoveredByte || matchesSelectedField
+                    ? accentPen
+                    : (onlyView ? viewPen : normalPen));
+            g.DrawPath(border, path);
+        }
 
         // 顶部左：字节编号；右：状态标签（冲突 / 视图）
         TextRenderer.DrawText(
             g,
             $"B{cell.ByteIndex}",
             headerFont,
-            new Rectangle(rect.X + 3, rect.Y + 2, rect.Width - 6, 14),
-            cell.HasConflict ? ConflictBorderColor : Color.FromArgb(60, 70, 80),
-            TextFormatFlags.Left | TextFormatFlags.Top);
+            new Rectangle(rect.X + 4, rect.Y + 3, rect.Width - 8, 14),
+            cell.HasConflict ? palette.Error.Fore : palette.Muted,
+            TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
 
         if (cell.HasConflict)
         {
@@ -219,9 +321,9 @@ public sealed class ByteLayoutGridControl : UserControl
                 g,
                 "冲突",
                 bitFont,
-                new Rectangle(rect.X + 3, rect.Y + 2, rect.Width - 6, 14),
-                ConflictBorderColor,
-                TextFormatFlags.Right | TextFormatFlags.Top);
+                new Rectangle(rect.X + 4, rect.Y + 3, rect.Width - 8, 14),
+                palette.Error.Fore,
+                TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
         }
         else if (onlyView)
         {
@@ -229,27 +331,27 @@ public sealed class ByteLayoutGridControl : UserControl
                 g,
                 "视图",
                 bitFont,
-                new Rectangle(rect.X + 3, rect.Y + 2, rect.Width - 6, 14),
-                Color.FromArgb(96, 125, 139),
-                TextFormatFlags.Right | TextFormatFlags.Top);
+                new Rectangle(rect.X + 4, rect.Y + 3, rect.Width - 8, 14),
+                palette.Active.Fore,
+                TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
         }
 
         // 中部：字段名摘要
         string summary = BuildCellSummary(cell);
-        Rectangle bodyRect = new(rect.X + 3, rect.Y + 16, rect.Width - 6, 22);
+        Rectangle bodyRect = new(rect.X + 4, rect.Y + 17, rect.Width - 8, 22);
         TextRenderer.DrawText(
             g,
             summary,
             Font,
             bodyRect,
-            Color.FromArgb(30, 35, 40),
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            cell.Usages.Count == 0 ? palette.Muted : palette.Text,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
         // 底部：8 位 Bit 条
         bool hasBits = cell.Usages.Any(static u => u.IsBit);
         if (hasBits)
         {
-            DrawBitStrip(g, cell, rect, bitFont);
+            DrawBitStrip(g, cell, rect, palette, bitFont);
         }
         else if (primary is not null)
         {
@@ -257,17 +359,17 @@ public sealed class ByteLayoutGridControl : UserControl
                 g,
                 primary.Field.DataType.ToString(),
                 bitFont,
-                new Rectangle(rect.X + 3, rect.Bottom - 15, rect.Width - 6, 13),
-                Color.FromArgb(100, 110, 120),
-                TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.EndEllipsis);
+                new Rectangle(rect.X + 4, rect.Bottom - 15, rect.Width - 8, 13),
+                palette.Muted,
+                TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
     }
 
-    private static void DrawBitStrip(Graphics g, ByteOccupancyCell cell, Rectangle rect, Font bitFont)
+    private static void DrawBitStrip(Graphics g, ByteOccupancyCell cell, Rectangle rect, UiTheme.Palette palette, Font bitFont)
     {
-        int stripWidth = (rect.Width - 6) / 8;
-        int startX = rect.X + 3;
-        int y = rect.Bottom - 14;
+        int stripWidth = (rect.Width - 8) / 8;
+        int startX = rect.X + 4;
+        int y = rect.Bottom - 15;
 
         for (int b = 7; b >= 0; b--)
         {
@@ -277,9 +379,16 @@ public sealed class ByteLayoutGridControl : UserControl
 
             Color slotBack = bitMatches switch
             {
-                0 => Color.FromArgb(236, 239, 241),
-                1 => Color.FromArgb(129, 199, 132),
-                _ => Color.FromArgb(229, 115, 115),
+                0 => palette.Panel,
+                1 => palette.Ready.Back,
+                _ => palette.Error.Back,
+            };
+
+            Color slotFore = bitMatches switch
+            {
+                0 => palette.Muted,
+                1 => palette.Ready.Fore,
+                _ => palette.Error.Fore,
             };
 
             using var slotBrush = new SolidBrush(slotBack);
@@ -289,8 +398,8 @@ public sealed class ByteLayoutGridControl : UserControl
                 b.ToString(),
                 bitFont,
                 slot,
-                bitMatches == 0 ? Color.Gray : Color.Black,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                slotFore,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
     }
 
@@ -339,9 +448,10 @@ public sealed class ByteLayoutGridControl : UserControl
 
         if (cell.HasConflict && !string.IsNullOrWhiteSpace(cell.ConflictReason))
         {
-            sb.Append($"冲突：{cell.ConflictReason}");
+            sb.AppendLine($"冲突：{cell.ConflictReason}");
         }
 
+        sb.Append("（单击高亮所属字段，双击跳转编辑）");
         return sb.ToString().TrimEnd();
     }
 
