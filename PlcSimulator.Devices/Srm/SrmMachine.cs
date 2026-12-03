@@ -256,7 +256,12 @@ public sealed class SrmMachine : IDeviceMachine
 
     private void ClearForks(in SrmRuntimeCommand command)
     {
-        int forkNo = command.ResolveForkNo();
+        // NTI 的 WCS 自动收尾将两个任务号都置零，货叉号沿用默认值 1。
+        bool clearAll = _runtime.ProtocolDefinition.IsBuiltIn
+            && command.ForkNo == 1
+            && !SrmRuntimeCommand.HasTask(command.Fork1TaskNum)
+            && !SrmRuntimeCommand.HasTask(command.Fork2TaskNum);
+        int forkNo = clearAll ? 0 : command.ResolveForkNo();
 
         foreach (SrmFork fork in SelectForks(forkNo))
         {

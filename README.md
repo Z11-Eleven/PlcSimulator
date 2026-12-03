@@ -343,6 +343,7 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- path PlcSimulator/config/c
 
 Socket 与 S7 共用业务字段和状态机；任务号按两个货叉分别使用两字节编码。
 取货报告为 `113 → 121`，放货报告为 `129 → 137`，功能码 0 清除任务并回到空闲。
+内置 NTI 协议下，WCS 自动收尾发送的功能码 0、双任务号为 0、货叉号为 1 表示清除两个货叉的任务。
 动作点使用 `srm.stationPoints`；避让点使用 `srm.avoidancePoint`。
 生成日志提示避让点未映射时，应先补全该配置再执行火警模拟。
 

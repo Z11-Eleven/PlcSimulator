@@ -42,8 +42,10 @@ public class SrmSocketEndToEndTests
         }
     }
 
-    [Fact]
-    public async Task TaskCycle_GetcPutcNoFunc_ReportsStandbyThenGetDonePutDoneBackToStandby()
+    [Theory]
+    [InlineData(1, 1001)]
+    [InlineData(2, 13576)]
+    public async Task TaskCycle_GetcPutcNoFunc_ReportsStandbyThenGetDonePutDoneBackToStandby(byte forkNo, ushort taskNum)
     {
         SimulatorHost host = await StartSrmAsync(travelDelayMs: 50, actionDelayMs: 50);
 
@@ -51,25 +53,30 @@ public class SrmSocketEndToEndTests
         using (var client = new MiniWcsSrmClient(host.SrmDevices[0].Ports))
         {
             // 取货
-            client.SendCommand(BuildCommand(SrmCommandType.GetC, taskNum: 1001, actionPoint: 2));
+            client.SendCommand(BuildCommand(SrmCommandType.GetC, taskNum, actionPoint: 2, forkNo: forkNo));
             byte[] afterPick = await client.WaitForReportAsync(SrmFunctionReport.GetDone);
 
-            Assert.Equal(1001, (afterPick[4] << 8) | afterPick[5]);
-            Assert.Equal(SrmForkStatusBits.Fork1, afterPick[8]);   // 货叉 1 载货
+            int taskOffset = forkNo == 1 ? 4 : 2;
+            Assert.Equal(taskNum, (afterPick[taskOffset] << 8) | afterPick[taskOffset + 1]);
+            Assert.Equal(forkNo == 1 ? SrmForkStatusBits.Fork1 : SrmForkStatusBits.Fork2, afterPick[8]);
 
             // 放货
-            client.SendCommand(BuildCommand(SrmCommandType.PutC, taskNum: 1001, actionPoint: 3));
+            client.SendCommand(BuildCommand(SrmCommandType.PutC, taskNum, actionPoint: 3, forkNo: forkNo));
             byte[] afterPut = await client.WaitForReportAsync(SrmFunctionReport.PutDone);
 
             Assert.Equal(0, afterPut[8]);   // 已卸空
             Assert.Equal(3, afterPut[10]);  // 位置跟着动作走
 
-            // 清除
-            client.SendCommand(BuildCommand(SrmCommandType.NoFunc, taskNum: 0, actionPoint: 0));
+            // WCS 放货收尾时双任务号为 0，仍使用默认货叉号 1。
+            client.SendCommand(BuildCommand(SrmCommandType.NoFunc, taskNum: 0, actionPoint: 1) with
+            {
+                Fork1GoodsType = 0, Row = 0, Column = 0, Cell = 0, Level = 0, Depth = 0,
+            });
             byte[] idle = await client.WaitForReportAsync(SrmFunctionReport.Idle);
 
             Assert.Equal(0, (idle[4] << 8) | idle[5]);
             Assert.Equal(0, (idle[2] << 8) | idle[3]);
+            Assert.Equal(0, idle[9]);
         }
     }
 
@@ -170,11 +177,11 @@ public class SrmSocketEndToEndTests
         return host;
     }
 
-    private static SrmCommand BuildCommand(byte type, ushort taskNum, byte actionPoint) => new(
-        Fork1TaskNum: taskNum,
-        Fork2TaskNum: 0,
+    private static SrmCommand BuildCommand(byte type, ushort taskNum, byte actionPoint, byte forkNo = 1) => new(
+        Fork1TaskNum: forkNo == 1 ? taskNum : (ushort)0,
+        Fork2TaskNum: forkNo == 2 ? taskNum : (ushort)0,
         CommandType: type,
-        ForkNo: 1,
+        ForkNo: forkNo,
         Fork1GoodsType: 1,
         Fork2GoodsType: 0,
         ActionPoint: actionPoint,
