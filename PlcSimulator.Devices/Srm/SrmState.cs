@@ -4,7 +4,7 @@ using PlcSimulator.Core.Protocols;
 namespace PlcSimulator.Devices.Srm;
 
 /// <summary>
-/// 单个货叉的作业状态。括号里是对应的作业状态字（状态区偏移 6）。
+/// 单个货叉的作业状态。括号里是默认 NTI 协议对应的作业状态字（状态区偏移 6）。
 /// </summary>
 public enum SrmForkState
 {
@@ -38,7 +38,7 @@ public enum SrmForkState
 
 public static class SrmForkStateExtensions
 {
-    /// <summary>货叉状态对应的作业状态字。</summary>
+    /// <summary>货叉状态对应的作业状态字（默认 NTI 口径）。</summary>
     public static byte ToFunctionReport(this SrmForkState state) => state switch
     {
         SrmForkState.Idle => SrmFunctionReport.Idle,
@@ -53,10 +53,21 @@ public static class SrmForkStateExtensions
         _ => SrmFunctionReport.Idle,
     };
 
-    /// <summary>
-    /// 是否正在动作：这段时间里货叉被占用，新的任务类指令会被忽略。
-    /// 「完成待处置」（PickDone 等）不算在动作中——它正等着 WCS 的下一步指令。
-    /// </summary>
+    /// <summary>按自定义协议的语义码表映射到作业状态字。</summary>
+    public static int ToFunctionReport(this SrmForkState state, SrmSemanticsConfig semantics) => state switch
+    {
+        SrmForkState.Idle => semantics.Idle,
+        SrmForkState.PickLocating => semantics.GetPosRunning,
+        SrmForkState.PickDone => semantics.GetDone,
+        SrmForkState.PutLocating => semantics.PutPosRunning,
+        SrmForkState.PutDone => semantics.PutDone,
+        SrmForkState.MoveLocating => semantics.PosGetRunning,
+        SrmForkState.MoveDone => semantics.PosGetDone,
+        SrmForkState.StockLocating => semantics.StockRunning,
+        SrmForkState.StockDone => semantics.StockDone,
+        _ => semantics.Idle,
+    };
+
     public static bool IsInMotion(this SrmForkState state)
         => state is SrmForkState.PickLocating
             or SrmForkState.PutLocating
@@ -80,13 +91,13 @@ public static class SrmForkStateExtensions
 
 /// <summary>堆垛机的一个位置。</summary>
 public readonly record struct SrmPoint(
-    byte ActionPoint,
-    byte Aisle,
-    byte Row,
-    byte Column,
-    byte Cell,
-    byte Level,
-    byte Depth)
+    int ActionPoint,
+    int Aisle,
+    int Row,
+    int Column,
+    int Cell,
+    int Level,
+    int Depth)
 {
     public static SrmPoint FromConfig(SrmPointConfig config) => new(
         config.ActionPoint,
@@ -97,8 +108,16 @@ public readonly record struct SrmPoint(
         config.Level,
         config.Depth);
 
-    /// <summary>从指令里取目标位置。</summary>
     public static SrmPoint FromCommand(in SrmCommand command) => new(
+        command.ActionPoint,
+        command.Aisle,
+        command.Row,
+        command.Column,
+        command.Cell,
+        command.Level,
+        command.Depth);
+
+    public static SrmPoint FromCommand(in SrmRuntimeCommand command) => new(
         command.ActionPoint,
         command.Aisle,
         command.Row,
@@ -116,16 +135,21 @@ public readonly record struct SrmForkSnapshot(
     byte ForkNo,
     SrmForkState State,
     ushort TaskNum,
-    bool Loaded)
+    bool Loaded,
+    string TaskCode = "")
 {
+    public string TaskDisplay => !string.IsNullOrEmpty(TaskCode)
+        ? TaskCode
+        : (TaskNum == 0 ? "-" : TaskNum.ToString());
+
     public string StateText => State.ToChineseText() + (Loaded ? "·载货" : string.Empty);
 }
 
 /// <summary>整台堆垛机的对外快照，供界面与日志展示。</summary>
 public readonly record struct SrmSnapshot(
     string DeviceId,
-    byte FunctionReport,
-    byte FunctionMode,
+    int FunctionReport,
+    int FunctionMode,
     bool Fault,
     SrmPoint Position,
     IReadOnlyList<SrmForkSnapshot> Forks,

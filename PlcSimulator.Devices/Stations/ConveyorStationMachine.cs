@@ -8,31 +8,15 @@ namespace PlcSimulator.Devices.Stations;
 
 /// <summary>
 /// 输送线站台的状态机，模拟货物在站台之间的流转。
-/// <para>
-/// 完整闭环：WCS 写任务号 → <see cref="StationState.Executing"/>（本站动作）
-/// → <see cref="StationState.Transferring"/>（货物在途，两站都无货）
-/// → 送达下一站 → <see cref="StationState.Done"/>（置心跳）→ WCS 写清零值 → 空闲。
-/// </para>
-/// <para>
-/// **逐站推进**：有拓扑时，货物按 <see cref="StationTopology"/> 一站在一站地向目标前进，
-/// 每次只送到「下一站」。这样中间站台都会真实占用，下游堵塞会自然向上游传导。
-/// 没有拓扑（站台未配坐标/方向）时退回按任务里的目标站台直接投送。
-/// </para>
-/// <para>
-/// **中转站台不置心跳**：任务不是 WCS 下的，收发双方都不期待握手；只有收到 WCS
-/// 写入任务号的站台才置心跳，与现场「PLC 执行完 WCS 的任务后回执」的分工一致。
-/// </para>
-/// <para>
-/// 由 <see cref="SimulationEngine"/> 以固定 tick 单线程驱动。业务逻辑因此不触碰
-/// 协议线程与 UI 线程，既不阻塞连接，也能脱离网络做确定性测试。
-/// </para>
+/// 所有字段位置、数据类型与状态位/枚举极性均由 <see cref="ProtocolDefinition"/> 驱动。
 /// </summary>
 public sealed class ConveyorStationMachine
 {
     private readonly StationRuntime _station;
     private readonly SimulationConfig _simulation;
+    private readonly ConveyorSemanticsConfig _semantics;
     private readonly Random _random;
-    private readonly bool _usesAckHandshake;
+    private readonly string? _handshakeField;
     private readonly IFaultInjector _faultInjector;
     private readonly Func<string, ConveyorStationMachine?>? _stationLookup;
     private readonly StationTopology? _topology;
@@ -41,7 +25,7 @@ public sealed class ConveyorStationMachine
     private TimeSpan _stateElapsed;
     private int _actionDelayMs;
     private int _clearWaitMs;
-    private ushort _activeTaskNum;
+    private string _activeTaskCode = string.Empty;
     private long _tickCount;
 
     /// <summary>货物来自上游站台：本站只负责把它继续往下传，不置心跳。</summary>
@@ -62,8 +46,8 @@ public sealed class ConveyorStationMachine
     /// </summary>
     private bool _cargoStays;
     private bool _awaitingSrmDispatch;
-    private ushort _srmIncomingTask;
-    private ushort _srmIncomingTarget;
+    private string _srmIncomingTask = string.Empty;
+    private string _srmIncomingTarget = string.Empty;
 
     /// <summary>只能在本站引擎线程执行，不自动转发交接货物。</summary>
     public HandoffResult TryHandoff(DeviceHandoffRequest request)
@@ -81,15 +65,23 @@ public sealed class ConveyorStationMachine
         else
         {
             if (_state != StationState.Idle) { return HandoffResult.Wait("放货站台被占用或正在作业"); }
+            const string handoffTask = "1000";
+            if (_semantics.TaskNumField is not string taskFieldName
+                || !_station.Device.ProtocolDefinition.TryGetField("read", taskFieldName, out ProtocolFieldConfig taskField)
+                || (taskField.DataType == FieldKind.Ascii && taskField.EffectiveSizeInBytes < handoffTask.Length)
+                || !_station.TryWriteOutgoingCode(taskFieldName, handoffTask))
+            {
+                return HandoffResult.Wait("站台读取区任务号字段无法写入 1000");
+            }
+
             ClearCargo();
             _autoForward = false;
             _cargoStays = true;
-            _activeTaskNum = 1000;
-            _station.WriteOutgoingU16("tasknum", 1000);
+            _activeTaskCode = handoffTask;
             WriteHandshake(0);
             _clearWaitMs = 0;
-            _srmIncomingTask = _station.ReadIncomingU16("tasknum");
-            _srmIncomingTarget = _station.ReadIncomingU16("to");
+            _srmIncomingTask = NormalizeCode(_station.ReadIncomingCode(_semantics.TaskNumField));
+            _srmIncomingTarget = NormalizeCode(_station.ReadIncomingCode(_semantics.ToField));
             _awaitingSrmDispatch = true;
             Transition(StationState.Loaded, $"堆垛机 {request.DeviceId} 货叉{request.ForkNo} 放货交接完成，任务号 1000，等待 WCS");
         }
@@ -97,8 +89,8 @@ public sealed class ConveyorStationMachine
     }
 
     // 在途货物的内容，进入 Transferring 时记录，送达时写入目标站台
-    private ushort _cargoTaskNum;
-    private ushort _cargoGoodsType;
+    private string _cargoTaskCode = string.Empty;
+    private long _cargoGoodsType;
     private string _cargoBarcode = string.Empty;
     private string _cargoFromStationNo = string.Empty;
 
@@ -117,16 +109,13 @@ public sealed class ConveyorStationMachine
     {
         _station = station;
         _simulation = station.Simulation;
+        _semantics = station.Device.ProtocolDefinition.ConveyorSemantics ?? new ConveyorSemanticsConfig();
         _random = randomSeed is int seed ? new Random(seed) : new Random();
         _faultInjector = faultInjector ?? PassThroughFaultInjector.Instance;
         _stationLookup = stationLookup;
         _topology = topology;
 
-        string? handshakeField = StationInitializer.ResolveHandshakeFieldName(station.Device.ProtocolTemplate)
-            ?? throw new InvalidOperationException(
-                $"对接协议 {station.Device.ProtocolTemplate.Name} 既没有 heartbeat 也没有 ack 字段，无法建立握手。");
-
-        _usesAckHandshake = handshakeField != "heartbeat";
+        _handshakeField = StationInitializer.ResolveHandshakeFieldName(station.Device.ProtocolDefinition);
         _manual = !_simulation.Initial.Auto;
         _state = _simulation.Initial.Loaded ? StationState.Loaded : StationState.Idle;
         _actionDelayMs = _simulation.ActionDelayMs;
@@ -159,6 +148,14 @@ public sealed class ConveyorStationMachine
     /// <summary>扣掉手动冻结时长后的有效停留时间（毫秒），只有它才用于推进动作。</summary>
     private double EffectiveElapsedMs => _stateElapsed.TotalMilliseconds - _frozenMs;
 
+    private int HandshakeSetValue => _simulation.Heartbeat.HasExplicitSetValue
+        ? _simulation.Heartbeat.SetValue
+        : _semantics.DefaultSetValue;
+
+    private int HandshakeClearValue => _simulation.Heartbeat.HasExplicitClearValue
+        ? _simulation.Heartbeat.ClearOnValue
+        : _semantics.DefaultClearValue;
+
     /// <summary>推进一帧。delta 由引擎按固定 tick 提供，便于确定性测试。</summary>
     public void Tick(TimeSpan delta)
     {
@@ -167,8 +164,6 @@ public sealed class ConveyorStationMachine
 
         if (_manual)
         {
-            // 手动冻结机械动作。停留时间照涨（看得出卡了多久），但冻结时长要记下来，
-            // 恢复自动后推进判定把它扣掉，否则解冻瞬间就会跳完剩余动作。
             _frozenMs += (long)delta.TotalMilliseconds;
 
             // 「待清零」不冻结：WCS 的清零写与心跳回执属于通信，手动挡的是机械动作。
@@ -204,7 +199,6 @@ public sealed class ConveyorStationMachine
                 break;
 
             case StationState.WaitingDownstream:
-                // 托盘留在本站等下一站空出来，能收了就发车。
                 if (TargetCanAccept())
                 {
                     DepartToTarget();
@@ -213,7 +207,7 @@ public sealed class ConveyorStationMachine
                 break;
 
             case StationState.Transferring:
-                TryDeliver(delta);
+                TryDeliver();
                 break;
 
             case StationState.Done:
@@ -228,11 +222,6 @@ public sealed class ConveyorStationMachine
 
     // ---- 手动注入（GUI 上的按钮） ----
 
-    /// <summary>
-    /// 注入或撤销「站台有货」。清空也可取消作业中或在途的搬运，并清除握手与在途缓存。
-    /// 已送达下游的货物不受影响。撤销（清空）会把随货带来的任务信息也一并清掉——
-    /// 站台既已被人工清干净，就不该再留着一个随后会自己触发一次的任务号。
-    /// </summary>
     public void SetLoaded(bool loaded)
     {
         if (loaded && (_state is StationState.Executing
@@ -240,7 +229,6 @@ public sealed class ConveyorStationMachine
             or StationState.Transferring
             or StationState.Done))
         {
-            // 作业过程中不能注入新货；人工清空则取消当前搬运。
             return;
         }
 
@@ -248,19 +236,16 @@ public sealed class ConveyorStationMachine
         _autoForward = false;
         _cargoStays = false;
         ClearCargo();
-        _activeTaskNum = 0;
+        _activeTaskCode = string.Empty;
         _clearWaitMs = 0;
 
         if (!loaded)
         {
-            // 货被清走，随货的那份任务信息也一起清。留着它的话，下一个 tick 的接单
-            // 会把残留的任务号当成新任务再执行一遍——站台反而更忙，与「清空」的意图相反。
             _station.ClearTaskFields();
             WriteHandshake(0);
-            string handshakeField = _usesAckHandshake ? "ack" : "heartbeat";
-            if (_station.Device.ProtocolTemplate.TryGetWriteField(handshakeField, out _))
+            if (_handshakeField is not null)
             {
-                _station.ClearIncoming(handshakeField);
+                _station.ClearIncoming(_handshakeField);
             }
         }
 
@@ -274,11 +259,6 @@ public sealed class ConveyorStationMachine
         RaiseChanged("WCS 清空站台：任务与在途货物已取消");
     }
 
-    /// <summary>
-    /// 切换手动/自动。手动只冻结动作推进，不改变状态本身：站上的托盘原地留着、
-    /// 上游的托盘在线上等着，恢复自动后从冻结处继续（冻结时长不计入动作延时）。
-    /// 状态字的 X9（AUTO 位）随之下翻转，WCS 能读到本站已被打为手动。
-    /// </summary>
     public void SetManual(bool manual)
     {
         if (_manual == manual)
@@ -293,15 +273,10 @@ public sealed class ConveyorStationMachine
 
     public void InjectBarcode(string barcode)
     {
-        _station.WriteOutgoingAscii("barcode", barcode);
+        _station.TryWriteOutgoingText(_semantics.BarcodeField, barcode);
         RaiseChanged("手动注入条码");
     }
 
-    /// <summary>
-    /// 把本站标成故障。引擎在 tick 里捕获到异常时调用：本站停止推进，
-    /// 免得每帧都抛同一场异常把日志刷爆，也方便在界面上直接看出是哪一台出了问题。
-    /// 手动「复位」可以把它恢复。
-    /// </summary>
     public void MarkFaulted(string reason) => Transition(StationState.Fault, reason);
 
     /// <summary>把站台复位成配置初值（含手/自动，手动状态不会保留）。</summary>
@@ -309,7 +284,7 @@ public sealed class ConveyorStationMachine
     {
         _awaitingSrmDispatch = false;
         StationInitializer.Apply(_station.Device, _station);
-        _activeTaskNum = 0;
+        _activeTaskCode = string.Empty;
         _clearWaitMs = 0;
         _autoForward = false;
         _cargoStays = false;
@@ -318,48 +293,48 @@ public sealed class ConveyorStationMachine
         Transition(_simulation.Initial.Loaded ? StationState.Loaded : StationState.Idle, "复位");
     }
 
-    /// <summary>
-    /// 接收上游送来的货物，整份任务信息（含目标站台）一并写入。
-    /// 由上游站台的状态机在送达时调用；本站随后会自动把它继续往下传。
-    /// 这里不检查本站是否空闲——是否送达由上游依据 <see cref="IsBusy"/> 判断。
-    /// </summary>
     public void ReceiveCargo(
         ushort taskNum,
         string barcode,
         ushort goodsType,
         string fromStationNo,
         string toStationNo)
+        => ReceiveCargo(taskNum == 0 ? string.Empty : taskNum.ToString(), barcode, goodsType, fromStationNo, toStationNo);
+
+    public void ReceiveCargo(
+        string taskCode,
+        string barcode,
+        long goodsType,
+        string fromStationNo,
+        string toStationNo)
     {
         _awaitingSrmDispatch = false;
-        _station.AcceptCargo(taskNum, barcode, goodsType, fromStationNo, toStationNo);
+        _station.AcceptCargo(taskCode, barcode, goodsType, fromStationNo, toStationNo);
 
-        // 随货的这几项直接记在内存里。寄存器那份是按**读布局**写的，而回读走的是写布局——
-        // CATL 两套偏移不同（to 在 @36 / @4），回读会把目标读成 0，托盘会被误判成目标无效而卡住。
-        _cargoTaskNum = taskNum;
+        _cargoTaskCode = NormalizeCode(taskCode);
         _cargoGoodsType = goodsType;
         _cargoBarcode = barcode;
-        _cargoFinalTargetNo = toStationNo;
+        _cargoFinalTargetNo = NormalizeCode(toStationNo);
 
-        // 这是中转货物，不是 WCS 下的任务：标记为自动转发，本站只负责往下传。
-        // _activeTaskNum 也要跟上，否则界面上的任务号列在收到货时是空的。
-        _activeTaskNum = taskNum;
+        _activeTaskCode = _cargoTaskCode;
         _autoForward = true;
-
-        // 新货进站，站上不再有「等 WCS 处置的旧货」。
         _cargoStays = false;
 
-        Transition(StationState.Loaded, $"收到来自 {fromStationNo} 的货物（任务号 {taskNum}，目标 {toStationNo}）");
+        string taskLabel = string.IsNullOrEmpty(_cargoTaskCode) ? "0" : _cargoTaskCode;
+        Transition(StationState.Loaded, $"收到来自 {fromStationNo} 的货物（任务号 {taskLabel}，目标 {toStationNo}）");
     }
 
     public StationSnapshot Snapshot()
-        => new(
+    {
+        ushort legacyTaskNum = ushort.TryParse(_activeTaskCode, out ushort num) ? num : (ushort)0;
+        return new(
             _station.Device.Config.Id,
             _station.StationNo,
             _station.Name,
             _state,
             LastEvent,
-            _activeTaskNum,
-            _station.ReadOutgoingAscii("barcode"),
+            legacyTaskNum,
+            _station.ReadOutgoingText(_semantics.BarcodeField),
             _state is StationState.Loaded
                 or StationState.Executing
                 or StationState.WaitingDownstream
@@ -369,52 +344,56 @@ public sealed class ConveyorStationMachine
             _state == StationState.Fault,
             _stateElapsed,
             _tickCount,
-            _manual);
+            _manual,
+            _activeTaskCode);
+    }
+
+    private bool UsesStationS7AckHandshake
+        => _station.Config.S7 is not null
+            && _station.Device.Config.S7Conveyor is null
+            && string.Equals(_handshakeField, "ack", StringComparison.OrdinalIgnoreCase);
 
     private void TryAcceptTask()
     {
-        ushort taskNum = _station.ReadIncomingU16("tasknum");
-        if (_usesAckHandshake && _station.Config.S7 is not null && _station.ReadS7Command() != 1) { return; }
+        string taskCode = NormalizeCode(_station.ReadIncomingCode(_semantics.TaskNumField));
+        if (UsesStationS7AckHandshake && _station.ReadS7Command() != 1)
+        {
+            return;
+        }
 
+        if (IsEmptyTask(taskCode))
+        {
+            return;
+        }
+
+        string incomingTo = NormalizeCode(_station.ReadIncomingCode(_semantics.ToField));
         if (_awaitingSrmDispatch)
         {
-            ushort target = _station.ReadIncomingU16("to");
-            if (taskNum == 0 || target == 0
-                || target.ToString() == _station.StationNo || _stationLookup?.Invoke(target.ToString()) == this
-                || (taskNum == _srmIncomingTask && target == _srmIncomingTarget)) { return; }
+            if (incomingTo.Length == 0 || incomingTo == _station.StationNo
+                || _stationLookup?.Invoke(incomingTo) == this
+                || (taskCode == _srmIncomingTask && incomingTo == _srmIncomingTarget))
+            {
+                return;
+            }
+
             _awaitingSrmDispatch = false;
-            _cargoStays = false;
         }
 
-        if (taskNum == 0)
-        {
-            return;
-        }
-
-        // 任务号跟着托盘走：托盘离站时本站的字段就清了，所以 WCS 之后写任何非 0 值
-        // ——包括刚执行过的那个号——都是新任务，不做「是否重复」的判断。
-        //
-        // 唯一的例外是站上停着等 WCS 处置的货：寄存器里那份是**随货带来的**信息
-        // （属于这票货的属性），不是新任务。任务号与目标都没变就不再触发，
-        // 否则托盘一停稳就会被自己带来的号反复当成新任务执行、反复置心跳。
         if (_cargoStays
-            && taskNum == _cargoTaskNum
-            && _cargoFinalTargetNo == _station.ReadIncomingU16("to").ToString())
+            && string.Equals(taskCode, _cargoTaskCode, StringComparison.Ordinal)
+            && string.Equals(_cargoFinalTargetNo, incomingTo, StringComparison.Ordinal))
         {
             return;
         }
 
-        _activeTaskNum = taskNum;
+        _activeTaskCode = taskCode;
         _actionDelayMs = Math.Max(0, _simulation.ActionDelayMs + NextJitter());
         _clearWaitMs = 0;
         _cargoStays = false;
 
-        Transition(StationState.Executing, $"收到任务号 {taskNum}，动作中（{_actionDelayMs} ms）");
+        Transition(StationState.Executing, $"收到任务号 {taskCode}，动作中（{_actionDelayMs} ms）");
     }
 
-    /// <summary>
-    /// 中转货物：沿拓扑把它继续往目标方向送。已经到达目标站台时不再移动，货物留在这里。
-    /// </summary>
     private void TryAutoForward()
     {
         string destination = ResolveDestination(_cargoFinalTargetNo);
@@ -427,35 +406,31 @@ public sealed class ConveyorStationMachine
             return;
         }
 
-        _activeTaskNum = _station.ReadIncomingU16("tasknum");
+        _activeTaskCode = NormalizeCode(_station.ReadIncomingCode(_semantics.TaskNumField));
+        if (IsEmptyTask(_activeTaskCode))
+        {
+            _activeTaskCode = _cargoTaskCode;
+        }
+
         _actionDelayMs = Math.Max(0, _simulation.ActionDelayMs + NextJitter());
         _cargoStays = false;
 
         Transition(StationState.Executing, $"中转货物，继续送往站台 {destination}（动作中）");
     }
 
-    /// <summary>
-    /// 本站动作结束。有明确目标站台时货物进入在途，等送达后完成；
-    /// 目标不在仿真范围内时托盘留在本站不动，等 WCS 把目标改对。
-    /// </summary>
     private void FinishAction()
     {
-        // 中转货物的这几项在收货时就记进内存了，不能回读寄存器：寄存器那份按**读布局**写、
-        // 回读走**写布局**，CATL 下两套偏移不同会把目标读成 0。只有 WCS 下的任务才以寄存器为准。
         if (!_autoForward)
         {
-            _cargoTaskNum = _activeTaskNum;
-            _cargoGoodsType = _station.ReadIncomingU16("goodstype");
-            _cargoBarcode = _station.ReadOutgoingAscii("barcode");
-            _cargoFinalTargetNo = _station.ReadIncomingU16("to").ToString();
+            _cargoTaskCode = _activeTaskCode;
+            _cargoGoodsType = _station.ReadIncomingInt64(_semantics.GoodsTypeField);
+            _cargoBarcode = _station.ReadOutgoingText(_semantics.BarcodeField);
+            _cargoFinalTargetNo = NormalizeCode(_station.ReadIncomingCode(_semantics.ToField));
         }
 
-        // 「来源站台」记的是把货交给本站的那一站（上一跳），逐站推进时一路更新
         _cargoFromStationNo = _station.StationNo;
-
         _cargoTargetStationNo = ResolveDestination(_cargoFinalTargetNo);
 
-        // 目标就是本站：货物已经在该在的位置，不搬运也不清任务信息
         if (_cargoTargetStationNo == _station.StationNo)
         {
             _cargoStays = true;
@@ -463,23 +438,15 @@ public sealed class ConveyorStationMachine
             return;
         }
 
-        // 目标不在仿真范围内（虚拟站台、站台号写错、WCS 还没把 to 写全）：托盘留在本站不动，
-        // 任务信息一个字节都不清，等 WCS 把目标改对——改对后 TryAcceptTask 会发现 to 变了并重新执行。
-        // 与「下一站收不下」的区别：那个等的是下游空出来，这个等的是 WCS 改目标。
         if (!HasTarget())
         {
             _cargoStays = true;
-
-            // 中转货物走到这里说明上游传下来的目标是坏的（正常不会发生）：
-            // 不能留着自动转发标记，否则回到 Loaded 后每 tick 都会重试一次、空转。
             _autoForward = false;
 
             Transition(StationState.Loaded, $"目标站台 {_cargoTargetStationNo} 不在仿真范围，托盘留在本站等待");
             return;
         }
 
-        // 下一站收不下就**不发车**：托盘留在本站等，任务信息原样不动。
-        // 推到一半悬在路上、两站都查不到货，既不符合现场也会让 WCS 以为货丢了。
         if (!TargetCanAccept())
         {
             _cargoStays = false;
@@ -490,13 +457,6 @@ public sealed class ConveyorStationMachine
         DepartToTarget();
     }
 
-    /// <summary>
-    /// 下游站台当前能否接收托盘。
-    /// <para>
-    /// 提升机另有规矩：**托盘不能在提升机里停着**。所以发给提升机之前还要多看一站——
-    /// 提升机自己的下一站要是收不下，托盘就留在本站等，别送进提升机卡着。
-    /// </para>
-    /// </summary>
     private bool TargetCanAccept()
     {
         if (_stationLookup?.Invoke(_cargoTargetStationNo) is not ConveyorStationMachine target
@@ -508,10 +468,6 @@ public sealed class ConveyorStationMachine
         return target.CanPassThrough(_cargoFinalTargetNo);
     }
 
-    /// <summary>
-    /// 托盘只是路过本站时，本站的下一站收不收得下。
-    /// 普通站台允许托盘停在自己这里，恒为 true；提升机不允许停盘，所以要往下再看一站。
-    /// </summary>
     private bool CanPassThrough(string finalTarget)
     {
         if (!IsLifter)
@@ -520,8 +476,6 @@ public sealed class ConveyorStationMachine
         }
 
         string next = ResolveDestination(finalTarget);
-
-        // 终点就是本站，没别的地方可去，只能停在盘上
         if (next == _station.StationNo)
         {
             return true;
@@ -530,7 +484,6 @@ public sealed class ConveyorStationMachine
         return _stationLookup?.Invoke(next)?.CanAcceptCargo ?? true;
     }
 
-    /// <summary>本台是不是提升机——现场约定 remark 写「提升机」，拓扑也按它归组。</summary>
     private bool IsLifter
         => string.Equals(_station.Config.Remark, "提升机", StringComparison.Ordinal);
 
@@ -547,20 +500,12 @@ public sealed class ConveyorStationMachine
         return $"下游站台 {_cargoTargetStationNo} 收不下（{state}），托盘留在本站等待";
     }
 
-    /// <summary>
-    /// 托盘真正离站：整份任务信息（含目标站台）一起清掉，本站置为无货。
-    /// 货物内容早已读进 <c>_cargo*</c> 字段，随货一路传到下一站。
-    /// </summary>
     private void DepartToTarget()
     {
         _station.ClearTaskFields();
         Transition(StationState.Transferring, $"货物已离开本站，前往站台 {_cargoTargetStationNo}（在途）");
     }
 
-    /// <summary>
-    /// 解析本次投送的目标：有拓扑时取「往任务目标方向的下一站」，实现逐站推进；
-    /// 没有拓扑或找不到路径时退回任务里的目标站台，一步直达。
-    /// </summary>
     private string ResolveDestination(string finalTarget)
     {
         if (_topology is not null
@@ -572,10 +517,7 @@ public sealed class ConveyorStationMachine
         return finalTarget;
     }
 
-    /// <summary>
-    /// 在途推进：计满在途时长后尝试送达；目标站台忙时保持等待（堵塞）。
-    /// </summary>
-    private void TryDeliver(TimeSpan delta)
+    private void TryDeliver()
     {
         ConveyorStationMachine target = _stationLookup!(_cargoTargetStationNo)!;
         int transferDelayMs = Math.Max(0, _simulation.TransferDelayMs);
@@ -587,7 +529,6 @@ public sealed class ConveyorStationMachine
 
         if (!target.CanAcceptCargo)
         {
-            // 堵塞：目标站台上有货 / 正在作业 / 被打了手动，货物在线上等待，不丢失也不覆盖。
             string reason = target.IsManual
                 ? $"目标站台 {_cargoTargetStationNo} 处于手动，货物在线上等待（堵塞）"
                 : $"目标站台 {_cargoTargetStationNo} 收不下，货物在线上等待（堵塞）";
@@ -600,26 +541,29 @@ public sealed class ConveyorStationMachine
             return;
         }
 
-        // 把「最终目标」继续往下传，而不是本次的下一站——否则收方会以为货已到终点。
         target.ReceiveCargo(
-            _cargoTaskNum, _cargoBarcode, _cargoGoodsType, _cargoFromStationNo, _cargoFinalTargetNo);
+            _cargoTaskCode, _cargoBarcode, _cargoGoodsType, _cargoFromStationNo, _cargoFinalTargetNo);
 
         CompleteWithoutDelivery($"货物已送达站台 {_cargoTargetStationNo}");
     }
 
-    /// <summary>完成本次投送：置心跳并进入待清零；中转货物不置心跳，直接回到空闲。</summary>
     private void CompleteWithoutDelivery(string reason)
     {
-        _activeTaskNum = 0;
+        _activeTaskCode = string.Empty;
 
         bool relayed = _autoForward;
         _autoForward = false;
         ClearCargo();
 
-        // 中转站台不置心跳：任务不是 WCS 下的，收发双方都不期待握手。
         if (relayed)
         {
             Transition(StationState.Idle, $"{reason}（中转，无需握手）");
+            return;
+        }
+
+        if (_handshakeField is null)
+        {
+            Transition(_cargoStays ? StationState.Loaded : StationState.Idle, $"{reason}（无握手字段，直接复位）");
             return;
         }
 
@@ -629,8 +573,9 @@ public sealed class ConveyorStationMachine
             return;
         }
 
-        WriteHandshake((ushort)_simulation.Heartbeat.SetValue);
-        Transition(StationState.Done, $"{reason}；心跳已置 {(ushort)_simulation.Heartbeat.SetValue}，等待 WCS 清零");
+        long setValue = HandshakeSetValue;
+        WriteHandshake(setValue);
+        Transition(StationState.Done, $"{reason}；心跳已置 {setValue}，等待 WCS 清零");
     }
 
     private bool HasTarget()
@@ -649,27 +594,22 @@ public sealed class ConveyorStationMachine
 
         if (_cargoStays)
         {
-            // 货还在站上，任务号与目标是**这票货的标识**，留着：
-            // 下一轮要靠它们区分「随货信息」与「WCS 新下的任务」。
             return;
         }
 
-        _cargoTaskNum = 0;
+        _cargoTaskCode = string.Empty;
         _cargoFinalTargetNo = string.Empty;
     }
 
     private void WaitForWcsClear(TimeSpan delta)
     {
-        ushort heartbeat = ReadHandshake();
+        long heartbeat = ReadHandshake();
 
-        if (heartbeat == (_usesAckHandshake && _station.Config.S7 is not null ? 0 : (ushort)_simulation.Heartbeat.ClearOnValue))
+        if (heartbeat == (UsesStationS7AckHandshake ? 0 : HandshakeClearValue))
         {
             WriteHandshake(0);
             _clearWaitMs = 0;
 
-            // 货物留在本站时回到「有货待命」，否则回到空闲。
-            // 「有货待命」下 _cargoStays 保持为真：它此时表示「站上是别人送来的、
-            // 等 WCS 处置的货」，下一轮靠它区分随货信息与 WCS 新下的任务。
             if (_cargoStays)
             {
                 Transition(StationState.Loaded, "WCS 已清零，货物留在本站");
@@ -691,25 +631,25 @@ public sealed class ConveyorStationMachine
         }
     }
 
-    /// <summary>
-    /// 写握手字段。NTI 用 16 位心跳寄存器；CATL 用回执字节 ack，
-    /// 其语义不同（置 1 表示「已收到命令」，随后 WCS 会把整块回写成 0）。
-    /// </summary>
-    private void WriteHandshake(ushort value)
+    private void WriteHandshake(long value)
     {
-        if (_usesAckHandshake)
+        if (_handshakeField is not null)
         {
-            _station.WriteOutgoingU8("ack", (byte)value);
-            return;
+            _station.TryWriteOutgoingInt64(_handshakeField, value);
         }
-
-        _station.WriteOutgoingU16("heartbeat", value);
     }
 
-    private ushort ReadHandshake()
-        => _usesAckHandshake
-            ? _station.Config.S7 is not null ? _station.ReadS7Command() : _station.ReadIncomingU8("ack")
-            : _station.ReadIncomingU16("heartbeat");
+    private long ReadHandshake()
+    {
+        if (UsesStationS7AckHandshake)
+        {
+            return _station.ReadS7Command();
+        }
+
+        return _handshakeField is not null && _station.TryReadInt64("write", _handshakeField, out long val, allowFallback: true)
+            ? val
+            : 0;
+    }
 
     private int NextJitter()
         => _simulation.JitterMs <= 0 ? 0 : _random.Next(-_simulation.JitterMs, _simulation.JitterMs + 1);
@@ -723,52 +663,22 @@ public sealed class ConveyorStationMachine
         RaiseChanged(reason);
     }
 
-    /// <summary>
-    /// 同步状态字。位定义见现场协议：X8 StaLoad（0 有货 / 1 无货）、
-    /// X9 AUTO（1 自动 / 0 手动）、X10 Fault（1 有故障）。
-    /// X11-X14 的动作方向本模拟器暂不产生，始终为 0。
-    /// </summary>
     private void UpdateStatusBits()
     {
-        // 只有本站仍持有货物时才算「有货」：在途与待清零都表示货物已经离开了本站。
         bool loaded = _state is StationState.Loaded or StationState.Executing or StationState.WaitingDownstream;
-
-        // 故障可由状态机进入故障态产生，也可由配置直接指定（模拟现场设备故障）。
         bool fault = _state == StationState.Fault || _simulation.Initial.Fault;
-
-        // AUTO 位与手动开关联动：打手动的站台 X9 归 0，WCS 据此能看出本站已脱离自动。
         bool auto = !_manual;
 
-        if (_station.Device.ProtocolTemplate.Name.Equals(NtiProtocol.ProtocolName, StringComparison.OrdinalIgnoreCase))
-        {
-            int status = 0;
-
-            if (!loaded)
-            {
-                status |= 1 << 8;
-            }
-
-            if (auto)
-            {
-                status |= 1 << 9;
-            }
-
-            if (fault)
-            {
-                status |= 1 << 10;
-            }
-
-            _station.WriteOutgoingU16("status", (ushort)status);
-            return;
-        }
-
-        if (_station.Device.ProtocolTemplate.Name.Equals(CatlProtocol.ProtocolName, StringComparison.OrdinalIgnoreCase))
-        {
-            _station.WriteOutgoingU8("autoManual", (byte)(auto ? 2 : 1));
-            _station.WriteOutgoingU8("status", (byte)(loaded ? 0 : 1));
-            _station.WriteOutgoingU8("fault", (byte)(fault ? 0 : 1));
-        }
+        _station.WriteOutgoingFlag(_semantics.LoadedField, loaded);
+        _station.WriteOutgoingFlag(_semantics.AutoField, auto);
+        _station.WriteOutgoingFlag(_semantics.FaultField, fault);
     }
+
+    private static bool IsEmptyTask(string? code)
+        => string.IsNullOrWhiteSpace(code) || code == "0";
+
+    private static string NormalizeCode(string? code)
+        => string.IsNullOrWhiteSpace(code) || code == "0" ? string.Empty : code.Trim();
 
     private void RaiseChanged(string reason)
     {

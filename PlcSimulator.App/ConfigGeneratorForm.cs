@@ -1,3 +1,5 @@
+using PlcSimulator.App.Shared;
+using PlcSimulator.App.Shared.Help;
 using PlcSimulator.App.Views;
 
 namespace PlcSimulator.App;
@@ -17,8 +19,9 @@ internal sealed class ConfigGeneratorForm : Form
     public ConfigGeneratorForm(string csvPath, string outputPath)
     {
         Text = "配置生成";
-        MinimumSize = new Size(720, 480);
-        Size = new Size(880, 640);
+        Font = UiTheme.UiFont;
+        MinimumSize = new Size(780, 560);
+        Size = new Size(940, 700);
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
 
@@ -26,6 +29,45 @@ internal sealed class ConfigGeneratorForm : Form
         _view.PrefillPaths(csvPath, outputPath);
 
         Controls.Add(_view);
+        ApplyTheme();
+        UiTheme.Changed += OnThemeChanged;
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UiTheme.ApplyWindowChrome(this);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.F1)
+        {
+            HelpCenter.Open(this, HelpTopic.ConfigImport);
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        UiTheme.Changed -= OnThemeChanged;
+        base.OnFormClosed(e);
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        if (!IsDisposed)
+        {
+            ApplyTheme();
+        }
+    }
+
+    private void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        _view.ApplyTheme();
     }
 
     /// <summary>生成完成时触发，参数是生成出来的配置路径。</summary>

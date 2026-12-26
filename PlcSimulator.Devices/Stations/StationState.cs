@@ -76,8 +76,13 @@ public readonly record struct StationSnapshot(
     bool Fault,
     TimeSpan TimeInState,
     long TickCount,
-    bool Manual = false)
+    bool Manual = false,
+    string TaskCode = "")
 {
+    public string TaskDisplay => !string.IsNullOrEmpty(TaskCode)
+        ? TaskCode
+        : (TaskNum == 0 ? string.Empty : TaskNum.ToString());
+
     /// <summary>是否正在作业（动作中 / 等下站 / 在途 / 待清零）。</summary>
     public bool IsBusy => StationStateRules.IsBusy(State);
 

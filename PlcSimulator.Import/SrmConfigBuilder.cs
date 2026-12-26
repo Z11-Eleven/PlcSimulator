@@ -2,18 +2,30 @@ using System.Net;
 using System.Buffers.Binary;
 using System.Globalization;
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Core.Protocols;
 
 namespace PlcSimulator.Import;
 
-/// <summary>合并 wcs_equipmentinfo 中同一设备的通信行，生成 NTI 堆垛机配置。</summary>
+/// <summary>合并 wcs_equipmentinfo 中同一设备的通信行，生成堆垛机配置（支持 Socket / S7 / Modbus 及自定义协议）。</summary>
 public static class SrmConfigBuilder
 {
     public static SimulatorConfig Build(ImportTable table, ImportOptions options, out List<string> notes)
     {
         notes = [];
-        if (options.SrmTransport is not ("Socket" or "S7"))
+        if (options.SrmTransport is not ("Socket" or "S7" or "Modbus"))
         {
-            throw new InvalidDataException("堆垛机通讯方式只能选择 Socket 或 S7。");
+            throw new InvalidDataException("堆垛机通讯方式只能选择 Socket、S7 或 Modbus。");
+        }
+
+        ProtocolDefinition protocolDef = ProtocolCatalog.Resolve(
+            options.SrmProtocolType,
+            config: string.IsNullOrWhiteSpace(options.ProtocolDirectory)
+                ? null
+                : new SimulatorConfig { ProtocolDirectory = options.ProtocolDirectory },
+            configBaseDir: options.ProtocolDirectory);
+        if (protocolDef.DeviceKind == ProtocolDeviceKind.Conveyor)
+        {
+            throw new InvalidDataException($"协议 \"{protocolDef.Name}\" 属于输送机，不能用于生成堆垛机配置。");
         }
         foreach (string column in new[] { "equipmentnum", "RIPADDR", "protocoltype" })
         {
@@ -147,12 +159,16 @@ public static class SrmConfigBuilder
             var device = new DeviceConfig
             {
                 Id = id, Name = Common("field3") is { Length: > 0 } name ? name : id,
-                Ip = ip, Protocol = options.SrmTransport, ProtocolType = "SRM", ProtocolTypeRaw = rawProtocol,
+                Ip = ip, Protocol = options.SrmTransport, ProtocolType = protocolDef.Name, ProtocolTypeRaw = rawProtocol,
                 DeviceType = "Srm", Belong = Common("field2"), Srm = srm,
             };
             if (options.SrmTransport == "Socket")
             {
-                var ports = new SocketPortsConfig();
+                var ports = new SocketPortsConfig
+                {
+                    StatusFrameLength = protocolDef.GetAreaDefaultBytes("status"),
+                    AlarmFrameLength = protocolDef.GetAreaDefaultBytes("alarm"),
+                };
                 if (rawProtocol.Contains("Socket", StringComparison.OrdinalIgnoreCase))
                 {
                     int[] declared = group.Select(r => Number(Cell(r, "rport"), id, "rport")).Distinct().ToArray();
@@ -167,16 +183,46 @@ public static class SrmConfigBuilder
                 }
                 device.SocketPorts = ports;
             }
+            else if (options.SrmTransport == "Modbus")
+            {
+                int cmdLen = options.ModbusSrm.CommandPayloadOffset + Math.Max(1, protocolDef.GetAreaRequiredBytes("command"));
+                int statusLen = options.ModbusSrm.StatusLength ?? Math.Max(1, protocolDef.GetAreaDefaultBytes("status"));
+                int alarmLen = options.ModbusSrm.AlarmLength ?? Math.Max(1, protocolDef.GetAreaDefaultBytes("alarm"));
+                int cmdStart = options.ModbusSrm.CommandByteOffset;
+                int statusStart = Math.Max(options.ModbusSrm.StatusByteOffset, cmdStart + cmdLen);
+                int alarmStart = Math.Max(options.ModbusSrm.AlarmByteOffset, statusStart + statusLen);
+                int totalBytes = Math.Max(cmdStart + cmdLen, Math.Max(statusStart + statusLen, alarmStart + alarmLen));
+
+                device.Port = options.Port;
+                device.SlaveId = 1;
+                device.ModbusSrm = new ModbusSrmOptionsConfig
+                {
+                    CommandByteOffset = cmdStart,
+                    CommandPayloadOffset = options.ModbusSrm.CommandPayloadOffset,
+                    StatusByteOffset = statusStart,
+                    AlarmByteOffset = alarmStart,
+                    StatusLength = statusLen,
+                    AlarmLength = alarmLen,
+                };
+                device.Blocks = [new RegisterBlockConfig { Group = string.Empty, BaseByteOffset = 0, LengthBytes = totalBytes + 64 }];
+                notes.Add($"设备 {id} 转为 Modbus TCP（{ip}:{options.Port}），指令 @{cmdStart} / 状态 @{statusStart} / 报警 @{alarmStart}。");
+            }
             else
             {
                 var source = options.S7;
+                int statusLength = source.StatusLength;
+                if (!protocolDef.IsBuiltIn)
+                {
+                    statusLength = Math.Max(statusLength, protocolDef.GetAreaRequiredBytes("status"));
+                }
+
                 device.S7 = new S7OptionsConfig
                 {
                     Port = source.Port, MaxPduLength = source.MaxPduLength,
                     Command = new() { DbNumber = options.SrmCommandDbOverride ?? source.Command.DbNumber, ByteOffset = source.Command.ByteOffset },
                     Status = new() { DbNumber = options.SrmStatusDbOverride ?? source.Status.DbNumber, ByteOffset = source.Status.ByteOffset },
                     Alarm = new() { DbNumber = source.Alarm.DbNumber, ByteOffset = source.Alarm.ByteOffset },
-                    CommandPayloadOffset = source.CommandPayloadOffset, StatusLength = source.StatusLength, AlarmLength = source.AlarmLength,
+                    CommandPayloadOffset = source.CommandPayloadOffset, StatusLength = statusLength, AlarmLength = source.AlarmLength,
                 };
                 if (rawProtocol.Contains("S7", StringComparison.OrdinalIgnoreCase))
                 {
@@ -201,7 +247,7 @@ public static class SrmConfigBuilder
                         {
                             throw new InvalidDataException($"设备 {id} 的 wdblength 应为 23 或 26 字节。");
                         }
-                        notes.Add($"设备 {id} 导出写入区长度 {declaredLength}；指令布局采用所选的 {device.S7.CommandLength} 字节（负载偏移 {device.S7.CommandPayloadOffset}）。");
+                        notes.Add($"设备 {id} 导出写入区长度 {declaredLength}；指令布局采用所选的 {device.S7.ResolveCommandLength(protocolDef)} 字节（负载偏移 {device.S7.CommandPayloadOffset}）。");
                     }
                     notes.Add($"设备 {id} 使用指令 DB{device.S7.Command.DbNumber} / 状态 DB{device.S7.Status.DbNumber}；报警 DB 使用生成页指定值。");
                 }
@@ -214,14 +260,34 @@ public static class SrmConfigBuilder
             notes.Add($"设备 {id}：合并 {group.Count()} 行，{forks} 个货叉，{srm.StationPoints.Count} 个动作点。");
         }
 
-        var config = new SimulatorConfig { Server = new() { Listen = [] }, Devices = devices };
-        ConfigLoadResult validation = ConfigLoader.Validate(config);
+        List<ListenEndpointConfig> listen = options.SrmTransport == "Modbus"
+            ? [.. devices
+                .Select(static d => (d.Ip, d.Port))
+                .Distinct()
+                .Select(ep => new ListenEndpointConfig { Ip = ep.Ip, Port = ep.Port })]
+            : [];
+
+        var config = new SimulatorConfig
+        {
+            Server = new() { Listen = listen, AcceptAnySlaveId = true },
+            Devices = devices,
+        };
+        if (!protocolDef.IsBuiltIn && options.EmbedCustomProtocol)
+        {
+            config.Protocols[protocolDef.Name] = protocolDef.Clone();
+        }
+        else if (!protocolDef.IsBuiltIn && !string.IsNullOrWhiteSpace(options.ProtocolDirectory))
+        {
+            config.ProtocolDirectory = options.ProtocolDirectory;
+        }
+
+        ConfigLoadResult validation = ConfigLoader.Validate(config, options.ProtocolDirectory);
         if (!validation.IsValid)
         {
             throw new InvalidDataException("生成配置校验失败：" + string.Join("；", validation.Errors)
                 + " 多台设备端口冲突时可选择独立回环 IP。");
         }
-        notes.Add($"已生成 {devices.Count} 台 NTI 堆垛机（{options.SrmTransport}）。");
+        notes.Add($"已生成 {devices.Count} 台堆垛机（协议 {protocolDef.Name} · {options.SrmTransport}）。");
         return config;
     }
 

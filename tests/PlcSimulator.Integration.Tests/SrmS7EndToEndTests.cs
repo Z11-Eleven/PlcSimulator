@@ -113,9 +113,9 @@ public class SrmS7EndToEndTests
     }
 
     [Theory]
-    [InlineData(2)]
-    [InlineData(0)]
-    public async Task DbReadWrite_PickPutClear_PreservesSocketFields(int payloadOffset)
+    [InlineData(2, 1)]
+    [InlineData(0, 2)]
+    public async Task DbReadWrite_PickPutClear_PreservesSocketFields(int payloadOffset, byte forkNo)
     {
         var config = Config(payloadOffset);
         await using var host = SimulatorHost.Create(config);
@@ -123,20 +123,21 @@ public class SrmS7EndToEndTests
         using var client = await Client.ConnectAsync(config.Devices[0].S7!.Port);
         byte[] idle = await client.ReadAsync(61, 0, 74);
         Assert.Equal(SrmFunctionMode.Standby, idle[7]);
-        byte[] command = Command(payloadOffset, SrmCommandType.GetC, 0x1234, 2);
+        byte[] command = Command(payloadOffset, SrmCommandType.GetC, 0x1234, 2, forkNo);
         Assert.Equal(0xFF, await client.WriteAsync(60, 0, command));
         Assert.Equal(command, await client.ReadAsync(60, 0, command.Length));
         byte[] pick = await WaitAsync(client, SrmFunctionReport.GetDone);
-        Assert.Equal(0x12, pick[4]);
-        Assert.Equal(0x34, pick[5]);
-        Assert.Equal(SrmForkStatusBits.Fork1, pick[8]);
-        Assert.Equal(0xFF, await client.WriteAsync(60, 0, Command(payloadOffset, SrmCommandType.PutC, 0x1234, 3)));
+        int taskOffset = forkNo == 1 ? 4 : 2;
+        Assert.Equal(0x1234, BinaryPrimitives.ReadUInt16BigEndian(pick.AsSpan(taskOffset)));
+        Assert.Equal(forkNo == 1 ? SrmForkStatusBits.Fork1 : SrmForkStatusBits.Fork2, pick[8]);
+        Assert.Equal(0xFF, await client.WriteAsync(60, 0, Command(payloadOffset, SrmCommandType.PutC, 0x1234, 3, forkNo)));
         byte[] put = await WaitAsync(client, SrmFunctionReport.PutDone);
         Assert.Equal(0, put[8]);
         Assert.Equal(3, put[10]);
-        Assert.Equal(0xFF, await client.WriteAsync(60, 0, Command(payloadOffset, SrmCommandType.NoFunc, 0, 0)));
+        Assert.Equal(0xFF, await client.WriteAsync(60, 0, Command(payloadOffset, SrmCommandType.NoFunc, 0, 1)));
         byte[] cleared = await WaitAsync(client, SrmFunctionReport.Idle);
         Assert.All(cleared[2..6], b => Assert.Equal(0, b));
+        Assert.Equal(0, cleared[9]);
         Assert.All(await client.ReadAsync(70, 0, 100), b => Assert.Equal(0, b));
         Assert.Equal(3, await client.WriteAsync(61, 0, new byte[23]));
         await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(3));
@@ -171,7 +172,8 @@ public class SrmS7EndToEndTests
             await using var server = new S7TcpServer([
                 new(IPAddress.Loopback, free, runtime),
                 new(IPAddress.Loopback, ((IPEndPoint)occupied.LocalEndpoint).Port, runtime)]);
-            await Assert.ThrowsAsync<SocketException>(() => server.StartAsync());
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => server.StartAsync());
+            Assert.IsType<SocketException>(ex.InnerException);
             Assert.False(server.IsRunning);
             var probe = new TcpListener(IPAddress.Loopback, free);
             probe.Start();
@@ -194,13 +196,13 @@ public class SrmS7EndToEndTests
         }]
     };
 
-    private static byte[] Command(int offset, byte type, ushort task, byte point)
+    private static byte[] Command(int offset, byte type, ushort task, byte point, byte forkNo = 1)
     {
         byte[] bytes = new byte[offset == 2 ? 26 : 23];
-        BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(offset + 2), task);
+        BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(offset + (forkNo == 1 ? 2 : 0)), task);
         bytes[offset + 4] = type;
         bytes[offset + 5] = 1;
-        bytes[offset + 7] = 1;
+        bytes[offset + 7] = forkNo;
         bytes[offset + 8] = point;
         return bytes;
     }

@@ -1,4 +1,5 @@
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Core.Protocols;
 
 namespace PlcSimulator.Import;
 
@@ -31,6 +32,16 @@ public sealed class ImportOptions
 
     /// <summary>堆垛机 S7 状态 DB 显式覆盖；为空时原 S7 从 rdbaddr 提取，非 S7 回退默认值。</summary>
     public int? SrmStatusDbOverride { get; set; }
+
+    public S7ConveyorOptionsConfig S7Conveyor { get; set; } = new();
+
+    public ModbusSrmOptionsConfig ModbusSrm { get; set; } = new();
+
+    public string SrmProtocolType { get; set; } = "SRM";
+
+    public bool EmbedCustomProtocol { get; set; } = true;
+
+    public string? ProtocolDirectory { get; set; }
 
     public string InputPath { get; set; } = string.Empty;
 
@@ -152,16 +163,27 @@ public static class ConfigBuilder
                 continue;
             }
 
+            string objectsRaw = ImportTable.Cell(raw, iObjects);
+            string valueRaw = ImportTable.Cell(raw, iValue);
+            string signalRaw = ImportTable.Cell(raw, iSignal);
+            bool hasStationS7Mapping = s7 && HasStationS7Tuple(objectsRaw) && HasStationS7Tuple(valueRaw) && HasStationS7Tuple(signalRaw);
+            bool usesDefaultS7Conveyor = options.S7Conveyor.ReadDbNumber == 100
+                && options.S7Conveyor.WriteDbNumber is null
+                && options.S7Conveyor.ReadDbByteOffset == 0
+                && options.S7Conveyor.WriteDbByteOffset == 0;
+            bool parseAsStationS7 = hasStationS7Mapping
+                || (s7 && usesDefaultS7Conveyor && iObjects >= 0 && int.TryParse(FirstDbItem(objectsRaw), out _));
+
             rows.Add(new Row(
                 stationNo,
                 ImportTable.Cell(raw, iName),
                 string.IsNullOrWhiteSpace(options.IpOverride) ? ImportTable.Cell(raw, iUser) : options.IpOverride.Trim(),
-                FirstPart(ImportTable.Cell(raw, iObjects)),
+                FirstDbItem(objectsRaw),
                 ImportTable.Cell(raw, iBelong),
                 ImportTable.Cell(raw, iGroup),
                 ImportTable.Cell(raw, iProtocol),
-                ToInt(FirstPart(ImportTable.Cell(raw, iValue))),
-                ToInt(FirstPart(ImportTable.Cell(raw, iSignal))),
+                ToInt(FirstDbItem(valueRaw)),
+                ToInt(FirstDbItem(signalRaw)),
                 ToInt(ImportTable.Cell(raw, iType)),
                 ToInt(ImportTable.Cell(raw, iX)),
                 ToInt(ImportTable.Cell(raw, iY)),
@@ -171,7 +193,7 @@ public static class ConfigBuilder
                 Normalize(ImportTable.Cell(raw, iZone)),
                 Normalize(ImportTable.Cell(raw, iRemark)),
                 Normalize(ImportTable.Cell(raw, iField5)),
-                s7 ? ParseS7(stationNo, ImportTable.Cell(raw, iObjects), ImportTable.Cell(raw, iValue), ImportTable.Cell(raw, iSignal)) : null));
+                parseAsStationS7 ? ParseS7(stationNo, objectsRaw, valueRaw, signalRaw) : null));
         }
 
         if (skippedNonConveyor.Count > 0)
@@ -200,12 +222,32 @@ public static class ConfigBuilder
             throw new InvalidDataException("点位表中没有可生成的输送机站台（所有有效行均属于非输送机设备）。");
         }
 
-        int unit = !s7 && options.ValueIsRegister ? 2 : 1;
+        bool isS7 = string.Equals(options.ConveyorTransport, "S7", StringComparison.OrdinalIgnoreCase);
+        if (!isS7 && !string.Equals(options.ConveyorTransport, "Modbus", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException("输送机通讯方式只能选择 Modbus 或 S7。");
+        }
+
+        bool useStationS7 = isS7 && rows.Count > 0 && rows.All(static r => r.S7 is not null);
+        int unit = !useStationS7 && options.ValueIsRegister ? 2 : 1;
+
+        ProtocolDefinition protocol = ProtocolCatalog.Resolve(
+            options.ProtocolType,
+            config: string.IsNullOrWhiteSpace(options.ProtocolDirectory)
+                ? null
+                : new SimulatorConfig { ProtocolDirectory = options.ProtocolDirectory },
+            configBaseDir: options.ProtocolDirectory);
+        if (protocol.DeviceKind == ProtocolDeviceKind.Srm)
+        {
+            throw new InvalidDataException($"协议 \"{protocol.Name}\" 属于堆垛机，不能用于生成输送机配置。");
+        }
+
+        bool isBuiltInNti = string.Equals(protocol.Name, NtiProtocol.ProtocolName, StringComparison.OrdinalIgnoreCase) && protocol.IsBuiltIn;
 
         List<DeviceConfig> devices = [];
 
         foreach (IGrouping<(string Ip, string Db, string Belong, string Group), Row> group in
-            rows.GroupBy(r => s7 ? (r.Ip, DbAddress: "", Belong: "", Group: "") : (r.Ip, r.DbAddress, r.Belong, r.Group)))
+            rows.GroupBy(r => useStationS7 ? (r.Ip, DbAddress: "", Belong: "", Group: "") : (r.Ip, r.DbAddress, r.Belong, r.Group)))
         {
             List<Row> members = [.. group.OrderBy(static r => r.Value).ThenBy(static r => r.StationNo, StringComparer.Ordinal)];
 
@@ -216,7 +258,7 @@ public static class ConfigBuilder
             foreach (Row row in members)
             {
                 int byteOffset = row.Value * unit;
-                if (s7)
+                if (useStationS7)
                 {
                     var m = row.S7!;
                     string key = $"{m.Read.DbNumber}:{m.Read.ByteOffset}:{row.SignalType}:{m.Write.DbNumber}:{m.Write.ByteOffset}:{m.WriteLength}:{m.Alarm?.DbNumber}:{m.Alarm?.ByteOffset}:{m.AlarmLength}";
@@ -228,6 +270,17 @@ public static class ConfigBuilder
                 }
                 int lengthBytes = row.SignalType * unit;
 
+                var sim = new SimulationConfig
+                {
+                    ActionDelayMs = options.ActionDelayMs,
+                    JitterMs = options.JitterMs,
+                };
+                if (protocol.ConveyorSemantics is { } sem)
+                {
+                    sim.Heartbeat.SetValue = sem.DefaultSetValue;
+                    sim.Heartbeat.ClearOnValue = sem.DefaultClearValue;
+                }
+
                 stations.Add(new StationConfig
                 {
                     StationNo = row.StationNo,
@@ -235,7 +288,7 @@ public static class ConfigBuilder
                     Group = row.Group,
                     ByteOffset = byteOffset,
                     LengthBytes = lengthBytes,
-                    S7 = row.S7,
+                    S7 = useStationS7 ? row.S7 : null,
                     StationType = row.StationType,
                     LocationX = row.X,
                     LocationY = row.Y,
@@ -245,36 +298,31 @@ public static class ConfigBuilder
                     ZoneCode = row.ZoneCode,
                     Remark = row.Remark,
                     Field5 = row.Field5,
-                    Simulation = new SimulationConfig
-                    {
-                        ActionDelayMs = options.ActionDelayMs,
-                        JitterMs = options.JitterMs,
-                    },
+                    Simulation = sim,
                 });
 
-                maxEnd = Math.Max(maxEnd, byteOffset + Math.Max(lengthBytes, row.S7?.WriteLength ?? 0));
+                maxEnd = Math.Max(maxEnd, byteOffset + Math.Max(lengthBytes, useStationS7 ? (row.S7?.WriteLength ?? 0) : 0));
             }
 
             string ip = group.Key.Ip;
             string belong = group.Key.Belong;
 
-            devices.Add(new DeviceConfig
+            var device = new DeviceConfig
             {
-                Id = s7 ? $"CV-S7-{ip.Replace('.', '_')}" : $"CV-{belong}-{ip.Replace('.', '_')}",
+                Id = useStationS7 ? $"CV-S7-{ip.Replace('.', '_')}" : $"CV-{belong}-{ip.Replace('.', '_')}",
                 Name = $"{belong}线输送机（由 wcs_opcitem 生成）",
                 Ip = ip,
-                Port = s7 ? options.S7.Port : options.Port,
+                Port = useStationS7 ? options.S7.Port : (isS7 ? options.S7Conveyor.Port : options.Port),
                 SlaveId = 1,
-                Protocol = s7 ? "S7" : "Modbus",
-                S7 = s7 ? new S7OptionsConfig { Port = options.S7.Port, MaxPduLength = options.S7.MaxPduLength } : null,
+                Protocol = isS7 ? "S7" : "Modbus",
+                S7 = useStationS7 ? new S7OptionsConfig { Port = options.S7.Port, MaxPduLength = options.S7.MaxPduLength } : null,
                 ProtocolTypeRaw = members[0].ProtocolType,
                 DeviceType = "Conveyor",
-                ProtocolType = options.ProtocolType,
-                ReadByteOrderPolicy = s7 ? null : "NTI-ConveyorRead",
-                SingleFieldWriteByteOrderPolicy = "SingleFieldWrite",
+                ProtocolType = protocol.Name,
+                ReadByteOrderPolicy = isBuiltInNti && !useStationS7 ? "NTI-ConveyorRead" : null,
+                SingleFieldWriteByteOrderPolicy = isBuiltInNti ? "SingleFieldWrite" : null,
                 PollHintMs = 1000,
                 Belong = belong,
-                // 块要盖住 WCS 可能读写的范围；多留一段余量以容纳过量读。
                 Blocks = [new RegisterBlockConfig
                 {
                     Group = group.Key.Group,
@@ -282,14 +330,30 @@ public static class ConfigBuilder
                     LengthBytes = maxEnd + 1024,
                 }],
                 Stations = stations,
-            });
+            };
+
+            if (isS7 && !useStationS7)
+            {
+                device.S7Conveyor = new S7ConveyorOptionsConfig
+                {
+                    Port = options.S7Conveyor.Port,
+                    MaxPduLength = options.S7Conveyor.MaxPduLength,
+                    ReadDbNumber = options.S7Conveyor.ReadDbNumber,
+                    ReadDbByteOffset = options.S7Conveyor.ReadDbByteOffset,
+                    WriteDbNumber = options.S7Conveyor.WriteDbNumber,
+                    WriteDbByteOffset = options.S7Conveyor.WriteDbByteOffset,
+                };
+            }
+
+            devices.Add(device);
         }
 
-        notes.Add($"生成 {devices.Count} 台设备、{rows.Count} 个站台。");
-        if (s7) { notes.Add("S7 按字节使用导出的读/写 DB、偏移和长度；报警区默认零位图，条码不交换字节。"); }
+        notes.Add($"生成 {devices.Count} 台设备、{rows.Count} 个站台（协议 {protocol.Name} · {(isS7 ? "S7" : "Modbus")}）。");
+        if (useStationS7)
+        {
+            notes.Add("S7 按字节使用导出的读/写 DB、偏移和长度；报警区默认零位图，条码不交换字节。");
+        }
 
-        // 站台号重复时 WCS 只认第一个（ConveryPLC 用 StationsInfo.Find 按站台号查找），
-        // 重复项的寄存器段会被永远丢弃 —— 通常意味着数据库录入有误，值得明确报出来。
         foreach (IGrouping<string, Row> duplicated in
             rows.GroupBy(static r => r.StationNo).Where(static g => g.Count() > 1))
         {
@@ -302,30 +366,49 @@ public static class ConfigBuilder
                 + "WCS 按站台号查找只认第一个，重复项的寄存器段不会被解析，请核对数据。");
         }
 
-        return new SimulatorConfig
+        var byteOrder = new ByteOrderConfig();
+        if (isBuiltInNti)
+        {
+            byteOrder.Policies["NTI-ConveyorRead"] = new ByteOrderPolicyConfig
+            {
+                ExtraPairUnswapRanges = [[12, 28]],
+            };
+            byteOrder.Policies["SingleFieldWrite"] = new ByteOrderPolicyConfig();
+        }
+
+        var config = new SimulatorConfig
         {
             Server = new ServerConfig
             {
-                Listen = [.. devices.Where(_ => !s7)
-                    .Select(static d => d.Ip)
-                    .Distinct(StringComparer.Ordinal)
-                    .Select(ip => new ListenEndpointConfig { Ip = ip, Port = options.Port })],
+                Listen = isS7
+                    ? []
+                    : [.. devices
+                        .Select(static d => d.Ip)
+                        .Distinct(StringComparer.Ordinal)
+                        .Select(ip => new ListenEndpointConfig { Ip = ip, Port = options.Port })],
                 AcceptAnySlaveId = true,
             },
-            ByteOrder = new ByteOrderConfig
-            {
-                Policies =
-                {
-                    ["NTI-ConveyorRead"] = new ByteOrderPolicyConfig
-                    {
-                        ExtraPairUnswapRanges = [[12, 28]],
-                    },
-                    ["SingleFieldWrite"] = new ByteOrderPolicyConfig(),
-                },
-            },
+            ByteOrder = byteOrder,
             FaultInjection = new FaultInjectionConfig { Enabled = false },
             Devices = devices,
         };
+
+        if (!protocol.IsBuiltIn && options.EmbedCustomProtocol)
+        {
+            config.Protocols[protocol.Name] = protocol.Clone();
+        }
+        else if (!protocol.IsBuiltIn && !string.IsNullOrWhiteSpace(options.ProtocolDirectory))
+        {
+            config.ProtocolDirectory = options.ProtocolDirectory;
+        }
+
+        return config;
+    }
+
+    private static bool HasStationS7Tuple(string raw)
+    {
+        string[] parts = raw.Split(',');
+        return parts.Length >= 4 && parts.Take(4).All(static p => int.TryParse(p.Trim(), out _));
     }
 
     private static ConveyorS7StationConfig ParseS7(string station, string objects, string values, string lengths)
@@ -371,8 +454,12 @@ public static class ConfigBuilder
         return false;
     }
 
-    private static string FirstPart(string value)
-        => value.Split(',')[0].Trim();
+    // 输送机模拟只使用首项 DB 的编号、偏移和长度。兼容四项和五项导出，后续项不参与生成或校验。
+    private static string FirstDbItem(string value)
+    {
+        int separator = value.IndexOf(',');
+        return (separator < 0 ? value : value[..separator]).Trim();
+    }
 
     /// <summary>数据库导出里空值写成 "null"，这里归一成空串。</summary>
     private static string Normalize(string value)

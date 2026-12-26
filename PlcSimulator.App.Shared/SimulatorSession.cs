@@ -207,7 +207,11 @@ public sealed class SimulatorSession : IAsyncDisposable
 
     private SimulatorHost CreateHost(ConfigLoadResult result)
     {
-        SimulatorHost host = SimulatorHost.Create(result.Config, FrameLog, _coordinator);
+        string? configBaseDir = string.IsNullOrWhiteSpace(Path)
+            ? null
+            : System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(Path));
+
+        SimulatorHost host = SimulatorHost.Create(result.Config, FrameLog, configBaseDir, _coordinator);
 
         // 日志出口挂在会话上（而不是窗口上）：窗口可能后开，
         // 挂在窗口上的话会错过 Build 阶段那几条（故障注入已启用、设备已禁用…）。

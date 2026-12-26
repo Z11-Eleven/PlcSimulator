@@ -75,6 +75,24 @@ public class SrmMachineTests
     }
 
     [Fact]
+    public void ApplyCommand_NoFunc_WithOtherForkTask_ClearsOnlySelectedFork()
+    {
+        (SrmDeviceRuntime runtime, SrmMachine machine) = SrmFixtures.CreateMachine(
+            travelDelayMs: 100, actionDelayMs: 100);
+        machine.SubmitCommand(SrmFixtures.Command(SrmCommandType.GetC, taskNum: 1001, forkNo: 1));
+        machine.SubmitCommand(SrmFixtures.Command(SrmCommandType.GetC, taskNum: 2002, forkNo: 2));
+        SrmFixtures.Advance(machine, 250);
+
+        machine.SubmitCommand(SrmFixtures.ClearCommand(forkNo: 1) with { Fork2TaskNum = 2002 });
+        machine.Tick(SrmFixtures.Tick);
+
+        Assert.Equal(0, SrmFixtures.ReadStatusU16(runtime, 4));
+        Assert.Equal(2002, SrmFixtures.ReadStatusU16(runtime, 2));
+        Assert.Equal(SrmFunctionReport.GetDone, SrmFixtures.ReadFunctionReport(runtime));
+        Assert.Equal(SrmForkStatusBits.Fork2, SrmFixtures.ReadStatusByte(runtime, 8));
+    }
+
+    [Fact]
     public void ApplyCommand_Stock_ReportsStockDone()
     {
         (SrmDeviceRuntime runtime, SrmMachine machine) = SrmFixtures.CreateMachine(

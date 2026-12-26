@@ -12,7 +12,7 @@ public sealed class FrameLogView : UserControl
 {
     private const int MaxRendered = 20_000;
 
-    private readonly ListView _list = new();
+    private readonly ThemedListView _list = new();
     private readonly List<FrameLogEntry> _entries = [];
     private readonly List<FrameLogEntry> _visibleEntries = [];
     private readonly ToolStrip _toolStrip = new();
@@ -57,6 +57,12 @@ public sealed class FrameLogView : UserControl
         _list.VirtualListSize = 0;
     }
 
+    public void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        _list.Invalidate();
+    }
+
     private void RefreshVisibleEntries()
     {
         _visibleEntries.Clear();
@@ -84,8 +90,9 @@ public sealed class FrameLogView : UserControl
         _list.View = View.Details;
         _list.VirtualMode = true;
         _list.FullRowSelect = true;
-        _list.GridLines = true;
         _list.HideSelection = false;
+        _list.Font = UiTheme.MonoFont;
+        _list.RowHeight = 26;
 
         _list.Columns.Add("时间", 110);
         _list.Columns.Add("方向", 50);
@@ -111,7 +118,7 @@ public sealed class FrameLogView : UserControl
 
         FrameLogEntry entry = _visibleEntries[e.ItemIndex];
 
-        e.Item = new ListViewItem(
+        var item = new ListViewItem(
         [
             entry.Timestamp.ToString("HH:mm:ss.fff"),
             entry.DirectionText,
@@ -120,7 +127,23 @@ public sealed class FrameLogView : UserControl
             entry.Summary,
             entry.Raw is null ? string.Empty : HexFormat.ToHex(entry.Raw, 48),
             entry.LatencyMs.ToString("F2"),
-        ]);
+        ])
+        {
+            UseItemStyleForSubItems = false,
+        };
+
+        item.SubItems[0].ForeColor = UiTheme.Colors.Muted;
+        item.SubItems[1].ForeColor = entry.DirectionText.Contains('发') || entry.DirectionText.Contains("TX", StringComparison.OrdinalIgnoreCase)
+            ? UiTheme.Colors.Ready.Fore
+            : UiTheme.Colors.Active.Fore;
+        if (entry.Summary.Contains("故障", StringComparison.Ordinal) || entry.Summary.Contains("异常", StringComparison.Ordinal) || entry.Summary.Contains("错误", StringComparison.Ordinal))
+        {
+            item.SubItems[4].ForeColor = UiTheme.Colors.Error.Fore;
+        }
+        item.SubItems[5].ForeColor = UiTheme.Colors.Muted;
+        item.SubItems[6].ForeColor = UiTheme.Colors.Muted;
+
+        e.Item = item;
     }
 
     private void ExportWithDialog()

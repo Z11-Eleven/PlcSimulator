@@ -1,13 +1,17 @@
+using System.Diagnostics;
 using PlcSimulator.App.Conveyor;
 using PlcSimulator.App.Shared;
+using PlcSimulator.App.Shared.Help;
+using PlcSimulator.App.Shared.Protocols;
 using PlcSimulator.App.Srm;
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Core.Protocols;
 using PlcSimulator.Hosting;
 
 namespace PlcSimulator.App;
 
 /// <summary>
-/// 调试台主窗口——**只做会话总览**：列出已加载的配置与运行状态，双击开或切到它的窗口。
+/// 调试台主窗口——**只做会话总览**：列出已加载的配置与运行状态，支持双击/回车开窗与右键单项启停。
 /// <para>
 /// 设备明细不在这一层：输送线的站台在「输送机模拟器」窗口的点位监视表里，
 /// 堆垛机在「堆垛机模拟器」窗口的面板里。两类功能各自成窗，互不参杂。
@@ -28,16 +32,33 @@ internal sealed class MainForm : Form
     private readonly System.Windows.Forms.Timer _uiTimer = new();
 
     private readonly ToolStrip _toolStrip = new();
-    private readonly ToolStripButton _openConfigButton = new("打开配置…");
-    private readonly ToolStripButton _closeConfigButton = new("关闭配置");
-    private readonly ToolStripButton _startAllButton = new("全部启动");
-    private readonly ToolStripButton _stopAllButton = new("全部停止");
-    private readonly ToolStripButton _generateConfigButton = new("配置生成…");
-    private readonly ToolStripLabel _statusLabel = new("未加载配置");
+    private readonly ToolStripButton _startAllButton = new("全部启动") { ToolTipText = "启动总览中所有尚未运行的配置" };
+    private readonly ToolStripButton _stopAllButton = new("全部停止") { ToolTipText = "停止总览中所有运行中的配置" };
+    private readonly ToolStripButton _openConfigButton = new("打开配置…") { ToolTipText = "加载一份新的 JSON 配置文件 (Ctrl+O)" };
+    private readonly ToolStripButton _openWindowButton = new("打开窗口") { ToolTipText = "打开或切到当前选中配置的模拟器窗口 (Enter)" };
+    private readonly ToolStripButton _closeConfigButton = new("关闭配置") { ToolTipText = "卸载当前选中的配置并停止其服务 (Delete)" };
+    private readonly ToolStripButton _generateConfigButton = new("配置生成…") { ToolTipText = "从点位表/设备表生成模拟器 JSON 配置" };
+    private readonly ToolStripButton _manageProtocolsButton = new("协议管理…") { ToolTipText = "浏览内置协议或可视化编辑自定义协议模板" };
+    private readonly ToolStripDropDownButton _settingsButton = new("设置") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "界面外观与偏好设置" };
+    private readonly ToolStripDropDownButton _helpButton = new("帮助") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "使用帮助 (F1) 与上手示例" };
+    private readonly ToolStripMenuItem _appearanceMenu = new("外观");
+    private readonly List<ToolStripMenuItem> _themeMenuItems = [];
 
-    private readonly ListView _overview = new();
+    private readonly Panel _contentHost = new() { Dock = DockStyle.Fill, Padding = new Padding(12, 10, 12, 10) };
+    private readonly Label _sectionTitleLabel = new() { Text = "会话总览", AutoSize = true };
+    private readonly Label _sectionHintLabel = new() { Text = "双击或按 Enter 打开模拟器窗口 · 右键可执行单项启停", AutoSize = true };
+    private readonly Button _gettingStartedButton = new() { Text = "查看上手指引", Dock = DockStyle.Right, Width = 140 };
+    private readonly CardPanel _overviewCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
+    private readonly ThemedListView _overview = new();
+
+    private readonly ContextMenuStrip _overviewMenu = new();
+    private readonly ToolStripMenuItem _menuOpenWindow = new("打开模拟器窗口");
+    private readonly ToolStripMenuItem _menuToggleRun = new("启动");
+    private readonly ToolStripMenuItem _menuRevealFile = new("在资源管理器中显示");
+    private readonly ToolStripMenuItem _menuCloseConfig = new("卸载配置");
 
     private readonly StatusStrip _statusStrip = new();
+    private readonly ToolStripStatusLabel _statusLabel = new("未加载配置") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly ToolStripStatusLabel _summaryLabel = new();
 
     private readonly List<SimulatorSession> _configs = [];
@@ -57,11 +78,16 @@ internal sealed class MainForm : Form
     public MainForm(IReadOnlyList<string> configPaths)
     {
         Text = "PLC 模拟器";
-        MinimumSize = new Size(900, 500);
-        Size = new Size(1180, 620);
+        Font = UiTheme.UiFont;
+        MinimumSize = new Size(940, 520);
+        Size = new Size(1220, 640);
         StartPosition = FormStartPosition.CenterScreen;
+        KeyPreview = true;
 
+        UiTheme.Select(UiTheme.ParseOrDefault(_settings.Theme));
         BuildLayout();
+        ApplyTheme();
+        UiTheme.Changed += OnThemeChanged;
         LoadInitialConfigurations(configPaths);
 
         _uiTimer.Interval = UiRefreshMs;
@@ -72,6 +98,7 @@ internal sealed class MainForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        ResizePathColumn();
 
         if (_pendingPresent.Count == 0)
         {
@@ -87,6 +114,27 @@ internal sealed class MainForm : Form
         {
             OpenSessionWindow(session);
         }
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.Control && e.KeyCode == Keys.O)
+        {
+            e.SuppressKeyPress = true;
+            OnOpenConfigClick(this, EventArgs.Empty);
+        }
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.F1)
+        {
+            HelpCenter.Open(this, HelpTopic.QuickStart);
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     protected override async void OnFormClosing(FormClosingEventArgs e)
@@ -122,45 +170,118 @@ internal sealed class MainForm : Form
         base.OnFormClosing(e);
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UiTheme.ApplyWindowChrome(this);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        UiTheme.Changed -= OnThemeChanged;
+        base.OnFormClosed(e);
+    }
+
     private void BuildLayout()
     {
+        BuildAppearanceMenu();
+        BuildOverviewContextMenu();
+
         _toolStrip.GripStyle = ToolStripGripStyle.Hidden;
         _toolStrip.Items.Add(_startAllButton);
         _toolStrip.Items.Add(_stopAllButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_openConfigButton);
+        _toolStrip.Items.Add(_openWindowButton);
         _toolStrip.Items.Add(_closeConfigButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_generateConfigButton);
-        _toolStrip.Items.Add(new ToolStripSeparator());
-        _toolStrip.Items.Add(_statusLabel);
+        _toolStrip.Items.Add(_manageProtocolsButton);
+        _toolStrip.Items.Add(_helpButton);
+        _toolStrip.Items.Add(_settingsButton);
+
+        var helpContents = new ToolStripMenuItem("使用帮助") { ShortcutKeyDisplayString = "F1" };
+        helpContents.Click += (_, _) => HelpCenter.Open(this, HelpTopic.QuickStart);
+        var loadExample = new ToolStripMenuItem("加载上手示例");
+        loadExample.Click += (_, _) => LoadQuickStartExample();
+        _helpButton.DropDownItems.AddRange([helpContents, loadExample]);
 
         _startAllButton.Click += OnStartAllClick;
         _stopAllButton.Click += OnStopAllClick;
         _openConfigButton.Click += OnOpenConfigClick;
+        _openWindowButton.Click += OnOpenWindowClick;
         _closeConfigButton.Click += OnCloseConfigClick;
         _generateConfigButton.Click += OnGenerateConfigClick;
+        _manageProtocolsButton.Click += OnManageProtocolsClick;
+
+        var headerBar = new Panel { Dock = DockStyle.Top, Height = 30, Padding = new Padding(2, 0, 2, 6) };
+        _sectionTitleLabel.Dock = DockStyle.Left;
+        _sectionHintLabel.Dock = DockStyle.Right;
+        _sectionHintLabel.TextAlign = ContentAlignment.MiddleRight;
+        _gettingStartedButton.Click += (_, _) => HelpCenter.Open(this, HelpTopic.QuickStart);
+        headerBar.Controls.Add(_sectionTitleLabel);
+        headerBar.Controls.Add(_sectionHintLabel);
+        headerBar.Controls.Add(_gettingStartedButton);
 
         _overview.Dock = DockStyle.Fill;
         _overview.View = View.Details;
         _overview.FullRowSelect = true;
         _overview.MultiSelect = false;
         _overview.HideSelection = false;
-        _overview.GridLines = true;
+        _overview.RowHeight = 32;
+        _overview.ContextMenuStrip = _overviewMenu;
 
-        _overview.Columns.Add("配置", 220);
-        _overview.Columns.Add("构成", 200);
-        _overview.Columns.Add("状态", 90);
-        _overview.Columns.Add("报文", 80);
-        _overview.Columns.Add("路径", 560);
+        _overview.Columns.Add("配置", 230);
+        _overview.Columns.Add("构成", 210);
+        _overview.Columns.Add("状态", 104, HorizontalAlignment.Center);
+        _overview.Columns.Add("报文", 88, HorizontalAlignment.Right);
+        _overview.Columns.Add("路径", 520);
 
         _overview.DoubleClick += OnOverviewDoubleClick;
+        _overview.SelectedIndexChanged += (_, _) => UpdateToolbarState();
+        _overview.KeyDown += OnOverviewKeyDown;
+        _overview.Resize += (_, _) => ResizePathColumn();
 
+        _overviewCard.Controls.Add(_overview);
+        _contentHost.Controls.Add(_overviewCard);
+        _contentHost.Controls.Add(headerBar);
+
+        _statusStrip.Items.Add(_statusLabel);
+        _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
         _statusStrip.Items.Add(_summaryLabel);
 
-        Controls.Add(_overview);
+        Controls.Add(_contentHost);
         Controls.Add(_toolStrip);
         Controls.Add(_statusStrip);
+    }
+
+    private void BuildOverviewContextMenu()
+    {
+        _menuOpenWindow.Font = UiTheme.UiFontBold;
+        _menuOpenWindow.Click += OnOpenWindowClick;
+        _menuToggleRun.Click += OnToggleSelectedSessionClick;
+        _menuRevealFile.Click += OnRevealConfigFileClick;
+        _menuCloseConfig.Click += OnCloseConfigClick;
+
+        _overviewMenu.Items.Add(_menuOpenWindow);
+        _overviewMenu.Items.Add(_menuToggleRun);
+        _overviewMenu.Items.Add(new ToolStripSeparator());
+        _overviewMenu.Items.Add(_menuRevealFile);
+        _overviewMenu.Items.Add(_menuCloseConfig);
+        _overviewMenu.Opening += (_, e) =>
+        {
+            SimulatorSession? selected = SelectedSession();
+            if (selected is null)
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            _menuToggleRun.Text = selected.IsRunning ? "停止" : "启动";
+            _menuToggleRun.Enabled = !_busy;
+            _menuCloseConfig.Enabled = !_busy;
+            _menuRevealFile.Enabled = File.Exists(selected.Path);
+        };
     }
 
     // ---- 加载与呈现 ----
@@ -226,7 +347,7 @@ internal sealed class MainForm : Form
             0 => "没有加载任何配置，请用「打开配置…」选一份或点击「配置生成…」",
             _ when failures > 0 => $"已加载 {_configs.Count} 份配置，另有 {failures} 份没加载成功",
             _ when missingCached > 0 => $"已加载 {_configs.Count} 份配置（已自动跳过 {missingCached} 份不存在的缓存路径）",
-            _ => $"已加载 {_configs.Count} 份配置，双击一行打开它的模拟器窗口",
+            _ => $"已加载 {_configs.Count} 份配置，双击或按 Enter 打开模拟器窗口",
         });
     }
 
@@ -259,6 +380,29 @@ internal sealed class MainForm : Form
         added = session;
 
         return true;
+    }
+
+    private void LoadQuickStartExample()
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        string path = Path.Combine(AppContext.BaseDirectory, "config", "examples", "quick-start.conveyor.json");
+        if (_configs.Find(session => string.Equals(session.Path, path, StringComparison.OrdinalIgnoreCase))
+            is SimulatorSession existing)
+        {
+            OpenSessionWindow(existing);
+            return;
+        }
+
+        if (TryAddConfiguration(path, out SimulatorSession? added) && added is not null)
+        {
+            SaveOpenConfigs();
+            RebuildOverview();
+            OpenSessionWindow(added);
+        }
     }
 
     private void OpenSessionWindow(SimulatorSession session)
@@ -321,22 +465,38 @@ internal sealed class MainForm : Form
 
     private void RebuildOverview()
     {
+        string? previousPath = SelectedSession()?.Path;
+
         _overview.BeginUpdate();
         _overview.Items.Clear();
 
         foreach (SimulatorSession session in _configs)
         {
-            var item = new ListViewItem(session.DisplayName) { Tag = session };
+            var item = new ListViewItem(session.DisplayName)
+            {
+                Tag = session,
+                UseItemStyleForSubItems = false,
+            };
             item.SubItems.Add(session.DeviceSummary);
             item.SubItems.Add(session.IsRunning ? "运行中" : "已停止");
             item.SubItems.Add(session.LogRevision.ToString());
             item.SubItems.Add(Path.GetFullPath(session.Path));
 
             _overview.Items.Add(item);
+            if (previousPath is not null && string.Equals(session.Path, previousPath, StringComparison.OrdinalIgnoreCase))
+            {
+                item.Selected = true;
+            }
+        }
+
+        if (_overview.SelectedItems.Count == 0 && _overview.Items.Count > 0)
+        {
+            _overview.Items[0].Selected = true;
         }
 
         _overview.EndUpdate();
         RefreshOverview();
+        ResizePathColumn();
     }
 
     /// <summary>只更新会变的两列，不重建——重建会丢选中项。</summary>
@@ -350,18 +510,115 @@ internal sealed class MainForm : Form
             }
 
             SetSubItem(item, ColumnState, session.IsRunning ? "运行中" : "已停止");
+            ApplyOverviewStateStyle(item.SubItems[ColumnState], session.IsRunning);
             SetSubItem(item, ColumnFrames, session.LogRevision.ToString());
+            item.SubItems[ColumnPath].ForeColor = UiTheme.Colors.Muted;
         }
 
-        bool hasAny = _configs.Count > 0;
-        _closeConfigButton.Enabled = hasAny;
-        _startAllButton.Enabled = hasAny && _configs.Exists(static c => !c.IsRunning);
-        _stopAllButton.Enabled = hasAny && _configs.Exists(static c => c.IsRunning);
+        UpdateToolbarState();
 
+        bool hasAny = _configs.Count > 0;
+        _sectionHintLabel.Visible = hasAny;
+        _gettingStartedButton.Visible = !hasAny;
         int running = _configs.Count(static c => c.IsRunning);
         _summaryLabel.Text = hasAny
             ? $"{_configs.Count} 份配置，{running} 份运行中"
             : "未加载配置";
+    }
+
+    private void UpdateToolbarState()
+    {
+        bool hasAny = _configs.Count > 0;
+        bool hasSelection = SelectedSession() is not null;
+        _openWindowButton.Enabled = hasSelection;
+        _closeConfigButton.Enabled = hasSelection;
+        _startAllButton.Enabled = hasAny && _configs.Exists(static c => !c.IsRunning);
+        _stopAllButton.Enabled = hasAny && _configs.Exists(static c => c.IsRunning);
+    }
+
+    private SimulatorSession? SelectedSession()
+        => _overview.SelectedItems.Count > 0 ? _overview.SelectedItems[0].Tag as SimulatorSession : null;
+
+    private void ResizePathColumn()
+    {
+        if (_overview.Columns.Count <= ColumnPath || _overview.ClientSize.Width <= 0)
+        {
+            return;
+        }
+
+        int used = 0;
+        for (int i = 0; i < ColumnPath; i++)
+        {
+            used += _overview.Columns[i].Width;
+        }
+
+        int target = Math.Max(220, _overview.ClientSize.Width - used - 4);
+        if (_overview.Columns[ColumnPath].Width != target)
+        {
+            _overview.Columns[ColumnPath].Width = target;
+        }
+    }
+
+    private static void ApplyOverviewStateStyle(ListViewItem.ListViewSubItem subItem, bool running)
+    {
+        Color back = running ? UiTheme.Colors.Ready.Back : UiTheme.Colors.Panel;
+        Color fore = running ? UiTheme.Colors.Ready.Fore : UiTheme.Colors.Muted;
+
+        if (subItem.BackColor != back)
+        {
+            subItem.BackColor = back;
+        }
+
+        if (subItem.ForeColor != fore)
+        {
+            subItem.ForeColor = fore;
+        }
+    }
+
+    private void BuildAppearanceMenu()
+    {
+        foreach (AppTheme theme in new[] { AppTheme.ClassicBlue, AppTheme.LightGreen, AppTheme.DarkWatch })
+        {
+            var item = new ToolStripMenuItem(UiTheme.DisplayName(theme)) { Tag = theme };
+            item.Click += (_, _) => SelectTheme(theme);
+            _themeMenuItems.Add(item);
+            _appearanceMenu.DropDownItems.Add(item);
+        }
+
+        _settingsButton.DropDownItems.Add(_appearanceMenu);
+    }
+
+    private void SelectTheme(AppTheme theme)
+    {
+        _settings.Theme = theme.ToString();
+        _settings.Save();
+        UiTheme.Select(theme);
+        SetStatus($"已切换外观：{UiTheme.DisplayName(theme)}");
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        if (!IsDisposed)
+        {
+            ApplyTheme();
+        }
+    }
+
+    private void ApplyTheme()
+    {
+        UiTheme.Apply(this);
+        UiTheme.SectionTitle(_sectionTitleLabel);
+        UiTheme.MutedLabel(_sectionHintLabel);
+        UiTheme.AccentButton(_gettingStartedButton);
+        _summaryLabel.ForeColor = UiTheme.Colors.Muted;
+
+        foreach (ToolStripMenuItem item in _themeMenuItems)
+        {
+            item.Checked = item.Tag is AppTheme theme && theme == UiTheme.Current;
+        }
+
+        RefreshOverview();
+        _overview.Invalidate();
     }
 
     private static void SetSubItem(ListViewItem item, int index, string value)
@@ -372,12 +629,69 @@ internal sealed class MainForm : Form
         }
     }
 
-    private void OnOverviewDoubleClick(object? sender, EventArgs e)
+    private void OnOverviewDoubleClick(object? sender, EventArgs e) => OnOpenWindowClick(sender, e);
+
+    private void OnOverviewKeyDown(object? sender, KeyEventArgs e)
     {
-        if (_overview.SelectedItems.Count > 0
-            && _overview.SelectedItems[0].Tag is SimulatorSession session)
+        if (e.KeyCode == Keys.Enter)
+        {
+            e.SuppressKeyPress = true;
+            OnOpenWindowClick(sender, e);
+        }
+        else if (e.KeyCode == Keys.Delete)
+        {
+            e.SuppressKeyPress = true;
+            OnCloseConfigClick(sender, e);
+        }
+    }
+
+    private void OnOpenWindowClick(object? sender, EventArgs e)
+    {
+        if (SelectedSession() is SimulatorSession session)
         {
             OpenSessionWindow(session);
+        }
+    }
+
+    private async void OnToggleSelectedSessionClick(object? sender, EventArgs e)
+    {
+        if (_busy || SelectedSession() is not SimulatorSession session)
+        {
+            return;
+        }
+
+        _busy = true;
+        try
+        {
+            await SessionCommands.ToggleAsync(session, this, SetStatus).ConfigureAwait(true);
+            RefreshOverview();
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private void OnRevealConfigFileClick(object? sender, EventArgs e)
+    {
+        if (SelectedSession() is not SimulatorSession session)
+        {
+            return;
+        }
+
+        string fullPath = Path.GetFullPath(session.Path);
+        if (!File.Exists(fullPath))
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{fullPath}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"无法打开目录：{ex.Message}");
         }
     }
 
@@ -481,14 +795,9 @@ internal sealed class MainForm : Form
             return;
         }
 
-        if (_overview.SelectedItems.Count == 0)
+        if (SelectedSession() is not SimulatorSession session)
         {
             SetStatus("先在列表里选中一份配置");
-            return;
-        }
-
-        if (_overview.SelectedItems[0].Tag is not SimulatorSession session)
-        {
             return;
         }
 
@@ -535,6 +844,21 @@ internal sealed class MainForm : Form
 
         dialog.ConfigGenerated += OnConfigGenerated;
         dialog.ShowDialog(this);
+    }
+
+    private void OnManageProtocolsClick(object? sender, EventArgs e)
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        using var dialog = new ProtocolManagerForm(ProtocolCatalog.GetDefaultLibraryDirectory());
+        dialog.ShowDialog(this);
+        if (dialog.HasChanges && _configs.Count > 0)
+        {
+            SetStatus("协议库已更新；已打开的配置窗口请点击「重新加载」使变更生效");
+        }
     }
 
     private void OnConfigGenerated(object? sender, string configPath)

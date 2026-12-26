@@ -5,20 +5,16 @@ using PlcSimulator.Core.Interactions;
 namespace PlcSimulator.Devices.Srm;
 
 /// <summary>
-/// 堆垛机状态机。设备级一个实例，内部含两个货叉子状态。
-/// <para>
-/// 作业状态字（状态区偏移 6）在 WCS 侧只有一个字节，而货叉有两个，
-/// 因此由 <see cref="ResolveFunctionReport"/> 把两个货叉的状态合成一个值——
-/// 该规则集中在一处，现场确证后可一处修改。
-/// </para>
+/// 堆垛机状态机。设备级一个实例，内部含 1 或 2 个货叉子状态。
+/// 所有指令码、状态回报码、模式位/掩码与货叉位均由 <see cref="SrmSemanticsConfig"/> 驱动。
 /// </summary>
 public sealed class SrmMachine : IDeviceMachine
 {
-    /// <summary>一次 tick 内最多处理几条指令，防止对端灌帧把一帧拖长。</summary>
     private const int MaxCommandsPerTick = 8;
 
     private readonly SrmDeviceRuntime _runtime;
     private readonly SrmOptionsConfig _options;
+    private readonly SrmSemanticsConfig _semantics;
     private readonly SrmFork[] _forks;
     private readonly Random _random;
     private readonly IDeviceInteractionGateway? _interactionGateway;
@@ -28,8 +24,8 @@ public sealed class SrmMachine : IDeviceMachine
     private bool _faulted;
     private bool _manual;
     private bool _fireAlarm;
-    private byte _activeFork;
-    private SrmStatusValues _lastWritten;
+    private int _activeFork;
+    private SrmRuntimeStatus _lastWritten;
     private bool _hasWritten;
 
     public SrmMachine(SrmDeviceRuntime runtime, int? randomSeed = null,
@@ -39,6 +35,7 @@ public sealed class SrmMachine : IDeviceMachine
 
         _runtime = runtime;
         _options = runtime.Options;
+        _semantics = runtime.ProtocolDefinition.SrmSemantics ?? new SrmSemanticsConfig();
         _interactionGateway = interactionGateway;
         _random = randomSeed is int seed ? new Random(seed) : new Random();
 
@@ -62,7 +59,6 @@ public sealed class SrmMachine : IDeviceMachine
 
     public SrmDeviceRuntime Runtime => _runtime;
 
-    /// <summary>手动模式：脱离自动，WCS 会判设备不可用。</summary>
     public bool Manual
     {
         get => _manual;
@@ -80,7 +76,6 @@ public sealed class SrmMachine : IDeviceMachine
         }
     }
 
-    /// <summary>火警：置位后状态区偏移 22 上报，用于造避让场景。</summary>
     public bool FireAlarm
     {
         get => _fireAlarm;
@@ -134,8 +129,9 @@ public sealed class SrmMachine : IDeviceMachine
         Publish();
     }
 
-    /// <summary>投递一条指令（测试、命令行驱动器、界面用；也可由 socket 线程经运行时投递）。</summary>
     public void SubmitCommand(in SrmCommand command) => _runtime.SubmitCommand(command);
+
+    public void SubmitCommand(in SrmRuntimeCommand command) => _runtime.SubmitCommand(command);
 
     public SrmSnapshot Snapshot() => new(
         DeviceId,
@@ -143,7 +139,12 @@ public sealed class SrmMachine : IDeviceMachine
         BuildFunctionMode(),
         _faulted,
         _position,
-        [.. _forks.Select(static f => new SrmForkSnapshot(f.ForkNo, f.State, f.TaskNum, f.Loaded))],
+        [.. _forks.Select(static f => new SrmForkSnapshot(
+            f.ForkNo,
+            f.State,
+            ushort.TryParse(f.TaskCode, out ushort num) ? num : (ushort)0,
+            f.Loaded,
+            f.TaskCode))],
         LastEvent);
 
     // ---- 指令处理 ----
@@ -151,13 +152,13 @@ public sealed class SrmMachine : IDeviceMachine
     private void ApplyPendingCommands()
     {
         int budget = MaxCommandsPerTick;
-        while (budget-- > 0 && _runtime.TryDequeueCommand(out SrmCommand command))
+        while (budget-- > 0 && _runtime.TryDequeueCommand(out SrmRuntimeCommand command))
         {
             ApplyCommand(command);
         }
     }
 
-    private void ApplyCommand(in SrmCommand command)
+    private void ApplyCommand(in SrmRuntimeCommand command)
     {
         if (command.FireFlag != 0)
         {
@@ -165,24 +166,32 @@ public sealed class SrmMachine : IDeviceMachine
             LastEvent = "收到火警标志";
         }
 
-        if (command.IsClear)
+        if (command.IsClear(_semantics))
         {
             ClearForks(command);
             return;
         }
 
-        SrmForkState? target = command.CommandType switch
+        SrmForkState? target = null;
+        if (command.CommandType == _semantics.GetC)
         {
-            SrmCommandType.GetC => SrmForkState.PickLocating,
-            SrmCommandType.PutC => SrmForkState.PutLocating,
-            SrmCommandType.Stock => SrmForkState.StockLocating,
-            SrmCommandType.PosGet => SrmForkState.MoveLocating,
-            _ => null,
-        };
+            target = SrmForkState.PickLocating;
+        }
+        else if (command.CommandType == _semantics.PutC)
+        {
+            target = SrmForkState.PutLocating;
+        }
+        else if (command.CommandType == _semantics.Stock)
+        {
+            target = SrmForkState.StockLocating;
+        }
+        else if (command.CommandType == _semantics.PosGet)
+        {
+            target = SrmForkState.MoveLocating;
+        }
 
         if (target is null)
         {
-            // 不改状态、不断连接：帧仍然落到写区，报文日志里看得到原始字节。
             LastEvent = $"未识别的指令类型 {command.CommandType}，已忽略";
             return;
         }
@@ -190,22 +199,24 @@ public sealed class SrmMachine : IDeviceMachine
         StartForkAction(command.ResolveForkNo(), target.Value, command);
     }
 
-    /// <summary>
-    /// 货叉只在「等这个动作」时才接受新指令：
-    /// 取货/盘点/移动只在空闲时接受，放货只在取货完成后接受。
-    /// 其余情况一律忽略并记日志——这既避免打断进行中的循环，
-    /// 也是观测「WCS 是否在重发同一指令」的手段（日志里数得出重复帧）。
-    /// </summary>
-    private static bool Accepts(SrmForkState state, byte commandType) => commandType switch
+    private bool Accepts(SrmForkState state, int commandType)
     {
-        SrmCommandType.GetC or SrmCommandType.Stock or SrmCommandType.PosGet => state == SrmForkState.Idle,
-        SrmCommandType.PutC => state == SrmForkState.PickDone,
-        _ => false,
-    };
+        if (commandType == _semantics.GetC || commandType == _semantics.Stock || commandType == _semantics.PosGet)
+        {
+            return state == SrmForkState.Idle;
+        }
 
-    private void StartForkAction(byte forkNo, SrmForkState target, in SrmCommand command)
+        if (commandType == _semantics.PutC)
+        {
+            return state == SrmForkState.PickDone;
+        }
+
+        return false;
+    }
+
+    private void StartForkAction(int forkNo, SrmForkState target, in SrmRuntimeCommand command)
     {
-        byte startedForks = 0;
+        int startedForks = 0;
 
         foreach (SrmFork fork in SelectForks(forkNo))
         {
@@ -217,7 +228,7 @@ public sealed class SrmMachine : IDeviceMachine
             }
 
             fork.State = target;
-            fork.TaskNum = ResolveTaskNum(fork, command);
+            fork.TaskCode = ResolveTaskCode(fork, command);
             fork.GoodsType = fork.ForkNo == 1 ? command.Fork1GoodsType : command.Fork2GoodsType;
             fork.Face = fork.ForkNo == 1 ? command.Face1 : command.Face2;
             fork.Target = SrmPoint.FromCommand(command);
@@ -227,7 +238,7 @@ public sealed class SrmMachine : IDeviceMachine
             fork.RetryElapsedMs = 200;
 
             startedForks |= fork.ForkNo;
-            LastEvent = $"货叉{fork.ForkNo} {target.ToChineseText()}，任务号 {fork.TaskNum}";
+            LastEvent = $"货叉{fork.ForkNo} {target.ToChineseText()}，任务号 {(string.IsNullOrEmpty(fork.TaskCode) ? "0" : fork.TaskCode)}";
         }
 
         if (startedForks != 0)
@@ -236,30 +247,30 @@ public sealed class SrmMachine : IDeviceMachine
         }
     }
 
-    /// <summary>
-    /// 取本货叉的任务号。WCS 在双货叉下会把不动的那个工位置 0，
-    /// 因此本货叉为 0 时退回用另一个工位的号，免得状态区里任务号是空的。
-    /// </summary>
-    private static ushort ResolveTaskNum(SrmFork fork, in SrmCommand command)
+    private static string ResolveTaskCode(SrmFork fork, in SrmRuntimeCommand command)
     {
-        ushort own = fork.ForkNo == 1 ? command.Fork1TaskNum : command.Fork2TaskNum;
-        if (own != 0)
+        string own = fork.ForkNo == 1 ? command.Fork1TaskNum : command.Fork2TaskNum;
+        if (SrmRuntimeCommand.HasTask(own))
         {
             return own;
         }
 
-        return command.Fork1TaskNum != 0 ? command.Fork1TaskNum : command.Fork2TaskNum;
+        if (SrmRuntimeCommand.HasTask(command.Fork1TaskNum))
+        {
+            return command.Fork1TaskNum;
+        }
+
+        return SrmRuntimeCommand.HasTask(command.Fork2TaskNum) ? command.Fork2TaskNum : string.Empty;
     }
 
-    private void ClearForks(in SrmCommand command)
+    private void ClearForks(in SrmRuntimeCommand command)
     {
-        byte forkNo = command.ResolveForkNo();
-        // WCS 的 Socket 作业收尾使用默认货叉号 1，并将两个任务号置零。
-        if (forkNo == 1 && command.Fork1TaskNum == 0 && command.Fork2TaskNum == 0
-            && _runtime.Config.Protocol.Equals("Socket", StringComparison.OrdinalIgnoreCase))
-        {
-            forkNo = 0;
-        }
+        // NTI 的 WCS 自动收尾将两个任务号都置零，货叉号沿用默认值 1。
+        bool clearAll = _runtime.ProtocolDefinition.IsBuiltIn
+            && command.ForkNo == 1
+            && !SrmRuntimeCommand.HasTask(command.Fork1TaskNum)
+            && !SrmRuntimeCommand.HasTask(command.Fork2TaskNum);
+        int forkNo = clearAll ? 0 : command.ResolveForkNo();
 
         foreach (SrmFork fork in SelectForks(forkNo))
         {
@@ -279,7 +290,7 @@ public sealed class SrmMachine : IDeviceMachine
         };
     }
 
-    private IEnumerable<SrmFork> SelectForks(byte forkNo)
+    private IEnumerable<SrmFork> SelectForks(int forkNo)
         => forkNo is 0 or 3 ? _forks : _forks.Where(fork => fork.ForkNo == forkNo);
 
     // ---- 动作推进 ----
@@ -321,7 +332,7 @@ public sealed class SrmMachine : IDeviceMachine
 
     private bool TryCompleteHandoff(SrmFork fork)
     {
-        // 指令负载 x8：1 为货架，只有大于 1 的动作点才对应输送机站台；0 保留独立动作行为。
+        // 解析后的动作点为 1 时是货架，大于 1 才对应输送机站台；0 保留独立动作行为。
         if (!_options.Interaction.Enabled || fork.Target.ActionPoint <= 1
             || fork.State is not (SrmForkState.PickLocating or SrmForkState.PutLocating)) { return true; }
         if (_manual || _faulted)
@@ -397,44 +408,40 @@ public sealed class SrmMachine : IDeviceMachine
     /// <summary>
     /// 作业报告与当前动作货叉对应；双叉指令等两叉均完成后才报告完成。
     /// </summary>
-    private byte ResolveFunctionReport()
+    private int ResolveFunctionReport()
     {
         SrmFork? active = _activeFork == 3
             ? Array.Find(_forks, static fork => fork.State.IsInMotion())
             : Array.Find(_forks, fork => fork.ForkNo == _activeFork && fork.State != SrmForkState.Idle);
         if (active is not null)
         {
-            return active.State.ToFunctionReport();
+            return active.State.ToFunctionReport(_semantics);
         }
 
         foreach (SrmFork fork in _forks)
         {
             if (fork.State != SrmForkState.Idle)
             {
-                return fork.State.ToFunctionReport();
+                return fork.State.ToFunctionReport(_semantics);
             }
         }
 
-        return SrmFunctionReport.Idle;
+        return _semantics.Idle;
     }
 
-    /// <summary>
-    /// 工作模式。**就绪位不因作业而清零**：WCS 用 <c>[0]==1 &amp;&amp; [4]==1 &amp;&amp; [7]==0</c>
-    /// 判设备可用，作业中清零会让它把正在干活的堆垛机判成不可用。
-    /// </summary>
-    private byte BuildFunctionMode()
+    private int BuildFunctionMode()
     {
         if (_faulted)
         {
-            return SrmFunctionMode.Fault;
+            return _semantics.ModeFault;
         }
 
-        return _manual ? SrmFunctionMode.Manual : SrmFunctionMode.Standby;
+        return _manual ? _semantics.ModeManual : _semantics.ModeStandby;
     }
 
-    private byte BuildForkStatus()
+    private int BuildForkStatus()
     {
-        byte status = 0;
+        int status = 0;
 
         foreach (SrmFork fork in _forks)
         {
@@ -443,16 +450,15 @@ public sealed class SrmMachine : IDeviceMachine
                 continue;
             }
 
-            status |= fork.ForkNo == 1 ? SrmForkStatusBits.Fork1 : SrmForkStatusBits.Fork2;
+            status |= fork.ForkNo == 1 ? _semantics.Fork1LoadedMask : _semantics.Fork2LoadedMask;
         }
 
         return status;
     }
 
-    /// <summary>把当前状态写进数据区。值没变就不写——省掉每 tick 一次的无谓写入。</summary>
     private void Publish()
     {
-        SrmStatusValues values = BuildStatusValues();
+        SrmRuntimeStatus values = BuildStatusValues();
 
         if (_hasWritten && values == _lastWritten && _lastPublishedEvent == LastEvent)
         {
@@ -467,14 +473,15 @@ public sealed class SrmMachine : IDeviceMachine
         StateChanged?.Invoke(this, Snapshot());
     }
 
-    private SrmStatusValues BuildStatusValues()
+    private SrmRuntimeStatus BuildStatusValues()
     {
         SrmFork? fork1 = Array.Find(_forks, static fork => fork.ForkNo == 1);
         SrmFork? fork2 = Array.Find(_forks, static fork => fork.ForkNo == 2);
+        bool auto = !_manual && !_faulted;
 
-        return new SrmStatusValues(
-            Fork1TaskNum: fork1?.TaskNum ?? 0,
-            Fork2TaskNum: fork2?.TaskNum ?? 0,
+        return new SrmRuntimeStatus(
+            Fork1TaskNum: fork1?.TaskCode ?? string.Empty,
+            Fork2TaskNum: fork2?.TaskCode ?? string.Empty,
             FunctionReport: ResolveFunctionReport(),
             FunctionMode: BuildFunctionMode(),
             ForkStatus: BuildForkStatus(),
@@ -486,10 +493,16 @@ public sealed class SrmMachine : IDeviceMachine
             Cell: _position.Cell,
             Level: _position.Level,
             Depth: _position.Depth,
-            PhotoSensor: (byte)(fork1?.Loaded == true || fork2?.Loaded == true ? 1 : 0),
+            PhotoSensor: fork1?.Loaded == true || fork2?.Loaded == true ? 1 : 0,
             Face1: fork1?.Face ?? 0,
             Face2: fork2?.Face ?? 0,
-            FireAlarm: _fireAlarm ? (byte)1 : (byte)0);
+            FireAlarm: _fireAlarm ? 1 : 0,
+            Auto: auto,
+            Manual: _manual && !_faulted,
+            Ready: auto,
+            Fault: _faulted,
+            Fork1Loaded: fork1?.Loaded ?? false,
+            Fork2Loaded: fork2?.Loaded ?? false);
     }
 }
 
@@ -503,10 +516,11 @@ internal sealed class SrmFork(byte forkNo)
 
     public SrmForkState State { get; set; } = SrmForkState.Idle;
 
-    public ushort TaskNum { get; set; }
+    public string TaskCode { get; set; } = string.Empty;
 
-    public byte GoodsType { get; set; }
-    public byte Face { get; set; }
+    public int GoodsType { get; set; }
+
+    public int Face { get; set; }
 
     public bool Loaded { get; set; }
 
@@ -519,7 +533,7 @@ internal sealed class SrmFork(byte forkNo)
     public void Reset()
     {
         State = SrmForkState.Idle;
-        TaskNum = 0;
+        TaskCode = string.Empty;
         GoodsType = 0;
         Face = 0;
         Loaded = false;

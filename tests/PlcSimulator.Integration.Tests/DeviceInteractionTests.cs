@@ -117,6 +117,64 @@ public class DeviceInteractionTests
         await Wait(() => put.State == StationState.Executing);
     }
 
+    [Fact]
+    public async Task Put_Writes1000ToMappedAsciiFieldAndWaitsForNewDispatch()
+    {
+        const string protocolName = "AsciiHandoff";
+        int port = TestPorts.Next();
+        var config = TestConfigFactory.BuildConveyor(port, "CV-A", "CV-B");
+        config.Devices[0].ProtocolType = protocolName;
+        config.Protocols[protocolName] = new ProtocolDefinition
+        {
+            Name = protocolName,
+            DeviceKind = ProtocolDeviceKind.Conveyor,
+            Areas = new()
+            {
+                ["read"] = new() { MinLengthBytes = 10 },
+                ["write"] = new() { MinLengthBytes = 10, SharedWith = "read" },
+            },
+            Fields =
+            [
+                new() { Area = "read", Name = "loaded", ByteOffset = 0, DataType = FieldKind.Bit, BitIndex = 0, TrueValue = 1 },
+                new() { Area = "read", Name = "order", ByteOffset = 2, DataType = FieldKind.Ascii, Length = 4 },
+                new() { Area = "read", Name = "destination", ByteOffset = 6, DataType = FieldKind.Ascii, Length = 4 },
+            ],
+            ConveyorSemantics = new()
+            {
+                HandshakeField = null, AutoField = null, FaultField = null,
+                TaskNumField = "order", ToField = "destination", FromField = null,
+                GoodsTypeField = null, BarcodeField = null,
+            },
+        };
+        var srmConfig = SrmConfig();
+        var options = srmConfig.Devices[0].Srm!;
+        options.StationPoints = new() { ["CV-A"] = 2 };
+        options.PutStations = ["CV-A"];
+
+        var coordinator = new DeviceInteractionCoordinator();
+        await using var srm = SimulatorHost.Create(srmConfig, coordinator: coordinator);
+        await using var conveyor = SimulatorHost.Create(config, coordinator: coordinator);
+        await srm.StartAsync();
+        await conveyor.StartAsync();
+
+        using var srmClient = new MiniWcsSrmClient(srm.SrmDevices[0].Ports);
+        srmClient.SendCommand(Command(SrmCommandType.GetC, 1));
+        await srmClient.WaitForReportAsync(SrmFunctionReport.GetDone);
+        srmClient.SendCommand(Command(SrmCommandType.PutC));
+        await srmClient.WaitForReportAsync(SrmFunctionReport.PutDone);
+
+        var station = conveyor.Engine.Find("CV-A")!;
+        using var wcs = new MiniWcsClient("127.0.0.1", port);
+        Assert.Equal("1000"u8.ToArray(), wcs.ReadBytes(1, 4));
+        wcs.WriteBytes(3, "CV-A"u8.ToArray());
+        await Task.Delay(250);
+        Assert.Equal(StationState.Loaded, station.State);
+        Assert.Equal("1000", station.Snapshot().TaskDisplay);
+
+        wcs.WriteBytes(1, "A017CV-B"u8.ToArray());
+        await Wait(() => station.State == StationState.Executing);
+        Assert.Equal("A017", station.Snapshot().TaskDisplay);
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

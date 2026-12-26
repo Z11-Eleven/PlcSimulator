@@ -1,3 +1,6 @@
+using System.Text.Json.Serialization;
+using PlcSimulator.Core.Protocols;
+
 namespace PlcSimulator.Core.Configuration;
 
 public sealed class DeviceConfig
@@ -22,7 +25,7 @@ public sealed class DeviceConfig
 
     public string DeviceType { get; set; } = "Conveyor";
 
-    /// <summary>对接协议：NTI / CATL / Robot / SRM，决定各字段的字节偏移。对应数据库 wcs_opcitem.protocolType。</summary>
+    /// <summary>对接协议名称：内置（NTI / CATL / SRM）或自定义协议名。</summary>
     public string ProtocolType { get; set; } = "NTI";
 
     public string? ReadByteOrderPolicy { get; set; }
@@ -37,15 +40,56 @@ public sealed class DeviceConfig
     /// <summary>Socket 传输的三端口与线长；<c>Protocol = "Socket"</c> 时必填。</summary>
     public SocketPortsConfig? SocketPorts { get; set; }
 
-    /// <summary>S7 的监听与 DB 映射；protocol = "S7" 时必填。</summary>
+    /// <summary>堆垛机走 S7 时的监听与 DB 映射；堆垛机且 <c>Protocol = "S7"</c> 时必填。</summary>
     public S7OptionsConfig? S7 { get; set; }
 
-    /// <summary>堆垛机专项参数；<c>Protocol = "Socket"</c> 时必填。</summary>
+    /// <summary>输送机走 S7 时的监听与 DB 映射；输送机且 <c>Protocol = "S7"</c> 时必填。</summary>
+    public S7ConveyorOptionsConfig? S7Conveyor { get; set; }
+
+    /// <summary>堆垛机走 Modbus TCP 时的寄存器区间映射。</summary>
+    public ModbusSrmOptionsConfig? ModbusSrm { get; set; }
+
+    /// <summary>堆垛机专项参数；设备类型为堆垛机时必填。</summary>
     public SrmOptionsConfig? Srm { get; set; }
 
     public List<RegisterBlockConfig> Blocks { get; set; } = [];
 
     public List<StationConfig> Stations { get; set; } = [];
+
+    public ProtocolDeviceKind ResolveDeviceKind(ProtocolDefinition? protocol = null)
+    {
+        if (DeviceType.Equals("Srm", StringComparison.OrdinalIgnoreCase))
+        {
+            return ProtocolDeviceKind.Srm;
+        }
+
+        if (DeviceType.Equals("Conveyor", StringComparison.OrdinalIgnoreCase) && Stations.Count > 0)
+        {
+            return ProtocolDeviceKind.Conveyor;
+        }
+
+        if (Srm is not null && Stations.Count == 0)
+        {
+            return ProtocolDeviceKind.Srm;
+        }
+
+        if (protocol is not null && protocol.DeviceKind != ProtocolDeviceKind.Custom)
+        {
+            return protocol.DeviceKind;
+        }
+
+        if (DeviceType.Equals("Conveyor", StringComparison.OrdinalIgnoreCase))
+        {
+            return ProtocolDeviceKind.Conveyor;
+        }
+
+        if (Protocol.Equals("Socket", StringComparison.OrdinalIgnoreCase) || Srm is not null)
+        {
+            return ProtocolDeviceKind.Srm;
+        }
+
+        return ProtocolDeviceKind.Conveyor;
+    }
 }
 
 public sealed class RegisterBlockConfig
@@ -70,6 +114,9 @@ public sealed class StationConfig
 
     /// <summary>站台数据块长度（字节），对应数据库 wcs_opcitem.signaltype。</summary>
     public int LengthBytes { get; set; }
+
+    /// <summary>可选写入侧起始字节偏移；为空时与 ByteOffset 共用同一段地址。</summary>
+    public int? WriteByteOffset { get; set; }
 
     public int StationType { get; set; }
 
@@ -158,14 +205,38 @@ public sealed class InitialValuesConfig
 
 public sealed class HeartbeatConfig
 {
+    private int _setValue = 1;
+    private int _clearOnValue = 2;
+
+    [JsonIgnore]
+    public bool HasExplicitSetValue { get; private set; }
+
+    [JsonIgnore]
+    public bool HasExplicitClearValue { get; private set; }
+
     /// <summary>
-    /// 模拟器置位值，表示「有事要 WCS 处理」。心跳所在的字节偏移由对接协议决定
-    /// （NTI 为 8，机械手为 10），不在这里配置。
+    /// 模拟器置位值，表示「有事要 WCS 处理」。
     /// </summary>
-    public int SetValue { get; set; } = 1;
+    public int SetValue
+    {
+        get => _setValue;
+        set
+        {
+            _setValue = value;
+            HasExplicitSetValue = true;
+        }
+    }
 
     /// <summary>WCS 清零时写入的值。</summary>
-    public int ClearOnValue { get; set; } = 2;
+    public int ClearOnValue
+    {
+        get => _clearOnValue;
+        set
+        {
+            _clearOnValue = value;
+            HasExplicitClearValue = true;
+        }
+    }
 
     /// <summary>Once = 置位后等 WCS 清零；Toggle = 周期性翻转（仅作连通性探针，会导致心跳风暴）。</summary>
     public string Mode { get; set; } = "Once";

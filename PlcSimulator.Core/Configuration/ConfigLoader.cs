@@ -27,42 +27,57 @@ public static class ConfigLoader
     public static ConfigLoadResult LoadFromFile(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        return LoadFromJson(File.ReadAllText(path));
+        string fullPath = Path.GetFullPath(path);
+        return LoadFromJson(File.ReadAllText(fullPath), Path.GetDirectoryName(fullPath));
     }
 
-    public static ConfigLoadResult LoadFromJson(string json)
+    public static ConfigLoadResult LoadFromJson(string json, string? configBaseDir = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(json);
 
         SimulatorConfig config = JsonSerializer.Deserialize<SimulatorConfig>(json, SerializerOptions)
             ?? throw new InvalidDataException("配置文件内容为空或不是有效的 JSON 对象。");
 
-        return Validate(config);
+        return Validate(config, configBaseDir);
     }
 
     public static string Serialize(SimulatorConfig config)
         => JsonSerializer.Serialize(config, SerializerOptions);
 
     public static ConfigLoadResult Validate(SimulatorConfig config)
+        => Validate(config, configBaseDir: null);
+
+    public static ConfigLoadResult Validate(SimulatorConfig config, string? configBaseDir)
     {
+        ArgumentNullException.ThrowIfNull(config);
+
         List<string> errors = [];
         List<string> warnings = [];
+
+        ValidateInlineProtocols(config, errors, warnings);
 
         HashSet<string> deviceIds = new(StringComparer.OrdinalIgnoreCase);
 
         // 同一个 ip:port 监听两次，要到 Start() 才炸（SocketException），这里先拦下来。
-        HashSet<(string Ip, int Port)> endpoints = [];
+        HashSet<(string Ip, int Port)> modbusEndpoints = [];
+        HashSet<(string Ip, int Port)> dedicatedEndpoints = [];
 
         foreach (ListenEndpointConfig listen in config.Server.Listen)
         {
-            if (listen.Enabled && !endpoints.Add((listen.Ip, listen.Port)))
+            if (listen.Enabled)
             {
-                errors.Add($"监听端点重复：{listen.Ip}:{listen.Port}。");
+                if (!modbusEndpoints.Add((listen.Ip, listen.Port)))
+                {
+                    errors.Add($"监听端点重复：{listen.Ip}:{listen.Port}。");
+                }
+                else
+                {
+                    dedicatedEndpoints.Add((listen.Ip, listen.Port));
+                }
             }
         }
 
-        // 同一端点下站号重复时，解析器按站号查只会命中第一台，后面的设备永远不可达。
-        // 只对 Modbus 设备做这项检查：Socket 设备没有站号，用默认值会把它们两两误报成冲突。
+        // 同一 Modbus 端点下站号重复时，解析器按站号查只会命中第一台，后面的设备永远不可达。
         foreach (IGrouping<(string Ip, int Port), DeviceConfig> group in config.Devices
             .Where(static d => d.Enabled && IsModbusDevice(d))
             .GroupBy(static d => (d.Ip, d.Port)))
@@ -79,6 +94,8 @@ public static class ConfigLoader
                 }
             }
         }
+
+        HashSet<string> validatedExternalProtocols = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (DeviceConfig device in config.Devices)
         {
@@ -98,69 +115,86 @@ public static class ConfigLoader
                 errors.Add($"设备 {label} 的 ip \"{device.Ip}\" 不是合法地址。");
             }
 
-            // Socket 设备是另一套模型：没有站号、没有寄存器块，端口来自 socketPorts 而不是 port，
-            // 因此走单独的校验分支，不落到下面的 Modbus 检查上。
-            if (IsSocketDevice(device) || (IsS7Device(device)
-                && (device.Srm is not null || SrmLayout.ProtocolTypeAliases.Contains(device.ProtocolType, StringComparer.OrdinalIgnoreCase))))
+            if (!ProtocolCatalog.TryResolve(device.ProtocolType, config, configBaseDir, out ProtocolDefinition protocol))
             {
-                ValidateSrmDevice(device, label, errors, warnings, endpoints);
-                continue;
-            }
-
-            if (device.Port is < 1 or > 65535)
-            {
-                errors.Add($"设备 {label} 的端口 {device.Port} 超出范围。");
-            }
-
-            if (string.Equals(device.Protocol, "Modbus", StringComparison.OrdinalIgnoreCase)
-                && device.ProtocolTypeRaw?.Contains("Mobdus", StringComparison.OrdinalIgnoreCase) == true)
-            {
-                // WCS 源码里 RobotPLC 的确写成 Contains("Mobdus")，若数据库真是这个拼写，
-                // 那条分支的实际行为与直觉相反。原样提示，不替用户纠正。
-                warnings.Add(
-                    $"设备 {label} 的 protocolType 含拼写 \"Mobdus\"（疑似 “Modbus” 拼错）。"
-                    + "WCS 源码里该拼写走的是另一条分支，请确认数据库中的原值。");
-            }
-
-            if (!ProtocolRegistry.TryGet(device.ProtocolType, out IProtocolTemplate protocol))
-            {
+                IReadOnlyList<ProtocolDefinition> available = ProtocolCatalog.ListAll(config: config, configBaseDir: configBaseDir);
                 errors.Add(
-                    $"设备 {label} 引用了未知对接协议 \"{device.ProtocolType}\"，可用：{string.Join(", ", ProtocolRegistry.KnownNames)}。");
+                    $"设备 {label} 引用了未知对接协议 \"{device.ProtocolType}\"，可用：{string.Join(", ", available.Select(static p => p.Name))}。");
                 continue;
             }
 
-            ValidateStations(device, protocol, label, errors, warnings);
-            ValidateBlocks(device, label, errors);
-            if (IsS7Device(device))
+            // 外部协议库中的非内联协议在首次被引用时做一次完整校验。
+            if (!protocol.IsBuiltIn && !config.Protocols.ContainsKey(protocol.Name) && validatedExternalProtocols.Add(protocol.Name))
             {
-                ValidateConveyorS7(device, protocol, errors);
+                ProtocolValidationResult protoValidation = ProtocolValidator.Validate(protocol);
+                foreach (string err in protoValidation.Errors)
+                {
+                    errors.Add($"外部协议 \"{protocol.Name}\"：{err}");
+                }
+
+                foreach (string warn in protoValidation.Warnings)
+                {
+                    warnings.Add($"外部协议 \"{protocol.Name}\"：{warn}");
+                }
             }
+
+            ProtocolDeviceKind deviceKind = device.ResolveDeviceKind(protocol);
+
+            if (deviceKind == ProtocolDeviceKind.Srm)
+            {
+                if (protocol.DeviceKind == ProtocolDeviceKind.Conveyor)
+                {
+                    errors.Add($"设备 {label} 是堆垛机，不能使用输送机协议 \"{protocol.Name}\"。");
+                    continue;
+                }
+
+                ValidateSrmDevice(device, protocol, label, errors, warnings, dedicatedEndpoints);
+                continue;
+            }
+
+            if (protocol.DeviceKind == ProtocolDeviceKind.Srm)
+            {
+                errors.Add($"设备 {label} 是输送机，不能使用堆垛机协议 \"{protocol.Name}\"。");
+                continue;
+            }
+
+            ValidateConveyorDevice(device, protocol, label, errors, warnings, dedicatedEndpoints);
         }
 
-        // 一个 PLC 端点可含多组输送线 DB，监听只建立一次。
-        foreach (var group in config.Devices.Where(d => d.Enabled && IsS7Device(d) && d.Srm is null
-            && !SrmLayout.ProtocolTypeAliases.Contains(d.ProtocolType, StringComparer.OrdinalIgnoreCase))
-            .GroupBy(d => (d.Ip, Port: d.S7?.Port ?? 102)))
+        // 一个 PLC 端点可含多组站台级 S7 输送线 DB，监听只建立一次。
+        foreach (var group in config.Devices
+            .Where(static d => d.Enabled && IsStationMappedS7Conveyor(d))
+            .GroupBy(static d => (d.Ip, Port: d.S7?.Port ?? 102)))
         {
-            if (!endpoints.Add(group.Key)) { errors.Add($"S7 输送线端点冲突：{group.Key.Ip}:{group.Key.Port}。"); }
+            if (!dedicatedEndpoints.Add(group.Key))
+            {
+                errors.Add($"S7 输送线端点冲突：{group.Key.Ip}:{group.Key.Port}。");
+            }
+
             var mappings = group.SelectMany(d => d.Stations.Select(s => (Device: d, Station: s)))
-                .Where(x => x.Station.S7 is not null).ToArray();
-            var regions = mappings.SelectMany(x => new[]
+                .Where(static x => x.Station.S7 is not null)
+                .ToArray();
+            var regions = mappings.SelectMany(static x => new[]
             {
                 (x.Device, x.Station, Region: x.Station.S7!.Read, Length: x.Station.LengthBytes),
                 (x.Device, x.Station, Region: x.Station.S7!.Write, Length: x.Station.S7.WriteLength),
                 (x.Device, x.Station, Region: x.Station.S7!.Alarm, Length: x.Station.S7.AlarmLength),
-            }).Where(x => x.Region is not null).ToArray();
+            }).Where(static x => x.Region is not null).ToArray();
+
             for (int i = 0; i < regions.Length; i++)
-            for (int j = 0; j < i; j++)
             {
-                var a = regions[i]; var b = regions[j];
-                bool samePhysicalStation = a.Device == b.Device && a.Station.ByteOffset == b.Station.ByteOffset;
-                if (a.Region!.DbNumber == b.Region!.DbNumber && a.Region.ByteOffset < (long)b.Region.ByteOffset + b.Length
-                    && b.Region.ByteOffset < (long)a.Region.ByteOffset + a.Length
-                    && !(samePhysicalStation && a.Region.ByteOffset == b.Region.ByteOffset))
+                for (int j = 0; j < i; j++)
                 {
-                    errors.Add($"S7 DB 映射重叠：站台 {a.Station.StationNo} 与 {b.Station.StationNo}，DB{a.Region.DbNumber}。");
+                    var a = regions[i];
+                    var b = regions[j];
+                    bool samePhysicalStation = a.Device == b.Device && a.Station.ByteOffset == b.Station.ByteOffset;
+                    if (a.Region!.DbNumber == b.Region!.DbNumber
+                        && a.Region.ByteOffset < (long)b.Region.ByteOffset + b.Length
+                        && b.Region.ByteOffset < (long)a.Region.ByteOffset + a.Length
+                        && !(samePhysicalStation && a.Region.ByteOffset == b.Region.ByteOffset))
+                    {
+                        errors.Add($"S7 DB 映射重叠：站台 {a.Station.StationNo} 与 {b.Station.StationNo}，DB{a.Region.DbNumber}。");
+                    }
                 }
             }
         }
@@ -170,10 +204,119 @@ public static class ConfigLoader
         return new ConfigLoadResult(config, errors, warnings);
     }
 
-    /// <summary>
-    /// 故障规则的 effect 拼错时，运行期会静默按 ExceptionResponse 处理——语义悄悄变了却毫无提示。
-    /// 这里在加载阶段就点出来。
-    /// </summary>
+    private static void ValidateInlineProtocols(SimulatorConfig config, List<string> errors, List<string> warnings)
+    {
+        foreach ((string key, ProtocolDefinition proto) in config.Protocols)
+        {
+            if (string.IsNullOrWhiteSpace(proto.Name))
+            {
+                proto.Name = key;
+            }
+
+            ProtocolValidationResult validation = ProtocolValidator.Validate(proto);
+            foreach (string err in validation.Errors)
+            {
+                errors.Add($"内联协议 \"{key}\"：{err}");
+            }
+
+            foreach (string warn in validation.Warnings)
+            {
+                warnings.Add($"内联协议 \"{key}\"：{warn}");
+            }
+        }
+    }
+
+    private static void ValidateConveyorDevice(
+        DeviceConfig device,
+        ProtocolDefinition protocol,
+        string label,
+        List<string> errors,
+        List<string> warnings,
+        HashSet<(string Ip, int Port)> dedicatedEndpoints)
+    {
+        if (IsModbusDevice(device))
+        {
+            if (device.Port is < 1 or > 65535)
+            {
+                errors.Add($"设备 {label} 的端口 {device.Port} 超出范围。");
+            }
+
+            if (device.ProtocolTypeRaw?.Contains("Mobdus", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                warnings.Add(
+                    $"设备 {label} 的 protocolType 含拼写 \"Mobdus\"（疑似 “Modbus” 拼错）。"
+                    + "WCS 源码里该拼写走的是另一条分支，请确认数据库中的原值。");
+            }
+        }
+        else if (IsS7Device(device))
+        {
+            if (device.S7Conveyor is not null)
+            {
+                ValidateS7ConveyorDevice(device, label, errors, dedicatedEndpoints);
+                ValidateStations(device, protocol, label, errors, warnings);
+                ValidateBlocks(device, label, errors, allowEmptyBlocks: true);
+                return;
+            }
+
+            ValidateStations(device, protocol, label, errors, warnings);
+            ValidateBlocks(device, label, errors);
+            ValidateConveyorS7(device, protocol, errors);
+            return;
+        }
+        else
+        {
+            errors.Add($"输送机设备 {label} 不支持传输协议 \"{device.Protocol}\"（可用 Modbus 或 S7）。");
+            return;
+        }
+
+        ValidateStations(device, protocol, label, errors, warnings);
+        ValidateBlocks(device, label, errors, allowEmptyBlocks: IsS7Device(device));
+    }
+
+    private static void ValidateS7ConveyorDevice(
+        DeviceConfig device,
+        string label,
+        List<string> errors,
+        HashSet<(string Ip, int Port)> dedicatedEndpoints)
+    {
+        S7ConveyorOptionsConfig? s7 = device.S7Conveyor;
+        if (s7 is null)
+        {
+            errors.Add($"设备 {label} 的 protocol 是 S7（输送机），但缺少 s7Conveyor 配置。");
+            return;
+        }
+
+        if (s7.Port is < 1 or > 65535)
+        {
+            errors.Add($"设备 {label} 的 s7Conveyor.port 超出端口范围。");
+        }
+
+        if (!dedicatedEndpoints.Add((device.Ip, s7.Port)))
+        {
+            errors.Add($"S7 端点重复：{device.Ip}:{s7.Port}（设备 {label}）。多台设备请使用不同 IP 或端口。");
+        }
+
+        if (s7.MaxPduLength is < 240 or > 960)
+        {
+            errors.Add($"设备 {label} 的 s7Conveyor.maxPduLength 必须为 240～960。");
+        }
+
+        if (s7.ReadDbNumber is < 1 or > 65535 || s7.ReadDbByteOffset < 0)
+        {
+            errors.Add($"设备 {label} 的 s7Conveyor 读 DB 编号或偏移无效。");
+        }
+
+        if (s7.WriteDbNumber is int writeDb && writeDb is < 1 or > 65535)
+        {
+            errors.Add($"设备 {label} 的 s7Conveyor.writeDbNumber 无效。");
+        }
+
+        if (s7.WriteDbByteOffset < 0)
+        {
+            errors.Add($"设备 {label} 的 s7Conveyor.writeDbByteOffset 不能为负。");
+        }
+    }
+
     private static void ValidateFaultRules(SimulatorConfig config, List<string> warnings)
     {
         string[] known = [.. Enum.GetNames<FaultAction>(), "HeartbeatStop"];
@@ -193,27 +336,56 @@ public static class ConfigLoader
         }
     }
 
-    private static void ValidateConveyorS7(DeviceConfig device, IProtocolTemplate protocol, List<string> errors)
+    private static bool IsStationMappedS7Conveyor(DeviceConfig device)
+        => IsS7Device(device)
+            && device.S7Conveyor is null
+            && (device.S7 is not null || device.Stations.Any(static s => s.S7 is not null))
+            && device.Srm is null
+            && !SrmLayout.ProtocolTypeAliases.Contains(device.ProtocolType, StringComparer.OrdinalIgnoreCase);
+
+    private static void ValidateConveyorS7(DeviceConfig device, ProtocolDefinition protocol, List<string> errors)
     {
         if (device.S7 is not { } options || options.Port is < 1 or > 65535 || options.MaxPduLength is < 240 or > 960)
         {
             errors.Add($"设备 {device.Id} 的输送线 s7 配置、端口或 PDU 长度无效。");
         }
-        foreach (var station in device.Stations)
+
+        IReadOnlyList<ProtocolFieldConfig> writeFields = protocol.GetFields("write");
+        int minWrite = writeFields.Count > 0 ? writeFields.Max(static f => f.MaxEndByteOffset) : 0;
+
+        foreach (StationConfig station in device.Stations)
         {
-            var map = station.S7;
-            if (map is null) { errors.Add($"S7 站台 {station.StationNo} 缺少 DB 映射。"); continue; }
-            int minWrite = protocol.WriteFields.Max(f => f.EndByteOffset);
-            if (map.WriteLength < minWrite) { errors.Add($"S7 站台 {station.StationNo} 的 writeLength 小于 {minWrite}。"); }
-            foreach (var (region, length) in new[] { (map.Read, station.LengthBytes), (map.Write, map.WriteLength), (map.Alarm, map.AlarmLength) })
+            ConveyorS7StationConfig? map = station.S7;
+            if (map is null)
             {
-                if (region is null && length == 0) { continue; }
+                errors.Add($"S7 站台 {station.StationNo} 缺少 DB 映射。");
+                continue;
+            }
+
+            if (map.WriteLength < minWrite)
+            {
+                errors.Add($"S7 站台 {station.StationNo} 的 writeLength 小于 {minWrite}。");
+            }
+
+            foreach ((S7DbRegionConfig? region, int length) in new[]
+            {
+                (map.Read, station.LengthBytes),
+                (map.Write, map.WriteLength),
+                (map.Alarm, map.AlarmLength),
+            })
+            {
+                if (region is null && length == 0)
+                {
+                    continue;
+                }
+
                 if (region is null || region.DbNumber is < 1 or > 65535 || region.ByteOffset < 0
                     || length <= 0 || (long)region.ByteOffset + length > 65536)
                 {
                     errors.Add($"S7 站台 {station.StationNo} 的 DB 编号或字节范围无效。");
                 }
             }
+
             if (!device.Blocks.Any(b => station.ByteOffset >= b.BaseByteOffset
                 && (long)station.ByteOffset + map.WriteLength <= (long)b.BaseByteOffset + b.LengthBytes))
             {
@@ -231,21 +403,31 @@ public static class ConfigLoader
     private static bool IsS7Device(DeviceConfig device)
         => string.Equals(device.Protocol, "S7", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// 堆垛机（Socket 传输）的专项校验。它不查站台与寄存器块，
-    /// 查的是三个端口、协议别名与状态帧容量。
-    /// </summary>
     private static void ValidateSrmDevice(
         DeviceConfig device,
+        ProtocolDefinition protocol,
         string label,
         List<string> errors,
         List<string> warnings,
-        HashSet<(string Ip, int Port)> endpoints)
+        HashSet<(string Ip, int Port)> dedicatedEndpoints)
     {
         if (IsS7Device(device))
         {
-            ValidateS7Device(device, label, errors, endpoints);
+            ValidateS7Device(device, protocol, label, errors, dedicatedEndpoints);
             ValidateSrmOptions(device, label, errors, warnings);
+            return;
+        }
+
+        if (IsModbusDevice(device))
+        {
+            ValidateModbusSrmDevice(device, protocol, label, errors);
+            ValidateSrmOptions(device, label, errors, warnings);
+            return;
+        }
+
+        if (!IsSocketDevice(device))
+        {
+            errors.Add($"堆垛机设备 {label} 不支持传输协议 \"{device.Protocol}\"（可用 Socket、S7 或 Modbus）。");
             return;
         }
 
@@ -280,9 +462,7 @@ public static class ConfigLoader
 
         foreach ((string name, int port) in rolePorts)
         {
-            // 端口被占时 TcpListener.Start() 会抛 SocketException，八台设备全配 127.0.0.1 时
-            // 现场看到的是"启动就崩"，这里在 check 阶段就点明该怎么改。
-            if (!endpoints.Add((device.Ip, port)))
+            if (!dedicatedEndpoints.Add((device.Ip, port)))
             {
                 errors.Add(
                     $"Socket 端点重复：{device.Ip}:{port}（设备 {label} 的 {name} 口）。"
@@ -291,23 +471,29 @@ public static class ConfigLoader
             }
         }
 
-        if (ports.StatusFrameLength < SrmLayout.MinStatusFrameLength)
+        int minStatus = Math.Max(1, protocol.GetAreaRequiredBytes("status"));
+        if (ports.StatusFrameLength < minStatus)
         {
             errors.Add(
                 $"设备 {label} 的 statusFrameLength={ports.StatusFrameLength} 小于 "
-                + $"{SrmLayout.MinStatusFrameLength}，装不下状态字段。");
+                + $"{minStatus}，装不下协议 {protocol.Name} 的状态字段。");
         }
 
-        if (ports.AlarmFrameLength < 1)
+        int minAlarm = Math.Max(1, protocol.GetAreaRequiredBytes("alarm"));
+        if (ports.AlarmFrameLength < minAlarm)
         {
-            errors.Add($"设备 {label} 的 alarmFrameLength 必须为正数。");
+            errors.Add($"设备 {label} 的 alarmFrameLength 必须至少为 {minAlarm}。");
         }
 
         ValidateSrmOptions(device, label, errors, warnings);
     }
 
-    private static void ValidateS7Device(DeviceConfig device, string label, List<string> errors,
-        HashSet<(string Ip, int Port)> endpoints)
+    private static void ValidateS7Device(
+        DeviceConfig device,
+        ProtocolDefinition protocol,
+        string label,
+        List<string> errors,
+        HashSet<(string Ip, int Port)> dedicatedEndpoints)
     {
         S7OptionsConfig? s7 = device.S7;
         if (s7 is null)
@@ -320,30 +506,43 @@ public static class ConfigLoader
         {
             errors.Add($"设备 {label} 的 s7.port 超出端口范围。");
         }
-        if (!endpoints.Add((device.Ip, s7.Port)))
+
+        if (!dedicatedEndpoints.Add((device.Ip, s7.Port)))
         {
             errors.Add($"S7 端点重复：{device.Ip}:{s7.Port}（设备 {label}）。多台堆垛机请使用不同 IP 或端口。");
         }
+
         if (s7.MaxPduLength is < 240 or > 960)
         {
             errors.Add($"设备 {label} 的 s7.maxPduLength 必须为 240～960。");
         }
-        if (s7.CommandPayloadOffset is not (0 or 2))
+
+        if (s7.CommandPayloadOffset < 0 || (protocol.IsBuiltIn && s7.CommandPayloadOffset is not (0 or 2)))
         {
             errors.Add($"设备 {label} 的 s7.commandPayloadOffset 只能为 0 或 2。");
         }
-        if (s7.StatusLength is < SrmLayout.MinStatusFrameLength or > SrmLayout.StatusAreaLength
-            || s7.AlarmLength is < 1 or > SrmLayout.AlarmAreaLength)
+
+        int minStatus = Math.Max(1, protocol.GetAreaRequiredBytes("status"));
+        int? maxStatus = protocol.GetArea("status")?.MaxLengthBytes;
+        int minAlarm = Math.Max(1, protocol.GetAreaRequiredBytes("alarm"));
+        int? maxAlarm = protocol.GetArea("alarm")?.MaxLengthBytes;
+
+        if (s7.StatusLength < minStatus || (maxStatus is int ms && s7.StatusLength > ms)
+            || s7.AlarmLength < minAlarm || (maxAlarm is int ma && s7.AlarmLength > ma))
         {
-            errors.Add($"设备 {label} 的 s7.statusLength 必须为 23～171，alarmLength 必须为 1～100。");
+            string statusRange = maxStatus is int sMax ? $"{minStatus}～{sMax}" : $"≥ {minStatus}";
+            string alarmRange = maxAlarm is int aMax ? $"{minAlarm}～{aMax}" : $"≥ {minAlarm}";
+            errors.Add($"设备 {label} 的 s7.statusLength 必须为 {statusRange}，alarmLength 必须为 {alarmRange}。");
         }
 
+        int commandLength = s7.ResolveCommandLength(protocol);
         (string Name, S7DbRegionConfig? Region, int Length)[] regions =
         [
-            ("command", s7.Command, s7.CommandLength),
+            ("command", s7.Command, commandLength),
             ("status", s7.Status, s7.StatusLength),
             ("alarm", s7.Alarm, s7.AlarmLength),
         ];
+
         for (int i = 0; i < regions.Length; i++)
         {
             var current = regions[i];
@@ -353,6 +552,7 @@ public static class ConfigLoader
                 errors.Add($"设备 {label} 的 s7.{current.Name} DB 编号或字节范围无效。");
                 continue;
             }
+
             for (int j = 0; j < i; j++)
             {
                 var previous = regions[j];
@@ -366,19 +566,92 @@ public static class ConfigLoader
         }
     }
 
-    private static void ValidateSrmOptions(DeviceConfig device, string label, List<string> errors, List<string> warnings)
+    private static void ValidateModbusSrmDevice(
+        DeviceConfig device,
+        ProtocolDefinition protocol,
+        string label,
+        List<string> errors)
     {
-        if (!SrmLayout.ProtocolTypeAliases.Contains(device.ProtocolType, StringComparer.OrdinalIgnoreCase))
+        if (device.Port is < 1 or > 65535)
         {
-            errors.Add(
-                $"设备 {label} 的 protocolType \"{device.ProtocolType}\" 不是已知的堆垛机对接协议，"
-                + $"可用：{string.Join(", ", SrmLayout.ProtocolTypeAliases)}。");
+            errors.Add($"设备 {label} 的端口 {device.Port} 超出范围。");
         }
 
+        ModbusSrmOptionsConfig? modbus = device.ModbusSrm;
+        if (modbus is null)
+        {
+            errors.Add($"设备 {label} 的 protocol 是 Modbus（堆垛机），但缺少 modbusSrm 配置。");
+            return;
+        }
+
+        if (modbus.CommandPayloadOffset < 0)
+        {
+            errors.Add($"设备 {label} 的 modbusSrm.commandPayloadOffset 不能为负。");
+        }
+
+        int commandLen = modbus.CommandPayloadOffset + Math.Max(1, protocol.GetAreaRequiredBytes("command"));
+        int statusLen = modbus.StatusLength ?? Math.Max(1, protocol.GetAreaDefaultBytes("status"));
+        int alarmLen = modbus.AlarmLength ?? Math.Max(1, protocol.GetAreaDefaultBytes("alarm"));
+
+        int minStatus = Math.Max(1, protocol.GetAreaRequiredBytes("status"));
+        int minAlarm = Math.Max(1, protocol.GetAreaRequiredBytes("alarm"));
+
+        if (statusLen < minStatus)
+        {
+            errors.Add($"设备 {label} 的 modbusSrm.statusLength={statusLen} 小于协议 {protocol.Name} 要求的 {minStatus}。");
+        }
+
+        if (alarmLen < minAlarm)
+        {
+            errors.Add($"设备 {label} 的 modbusSrm.alarmLength={alarmLen} 小于协议 {protocol.Name} 要求的 {minAlarm}。");
+        }
+
+        (string Name, int Start, int Length)[] regions =
+        [
+            ("command", modbus.CommandByteOffset, commandLen),
+            ("status", modbus.StatusByteOffset, statusLen),
+            ("alarm", modbus.AlarmByteOffset, alarmLen),
+        ];
+
+        for (int i = 0; i < regions.Length; i++)
+        {
+            var current = regions[i];
+            if (current.Start < 0 || current.Length <= 0)
+            {
+                errors.Add($"设备 {label} 的 modbusSrm.{current.Name} 偏移或长度无效。");
+                continue;
+            }
+
+            for (int j = 0; j < i; j++)
+            {
+                var previous = regions[j];
+                if (current.Start < previous.Start + previous.Length
+                    && previous.Start < current.Start + current.Length)
+                {
+                    errors.Add($"设备 {label} 的 modbusSrm.{previous.Name} 与 modbusSrm.{current.Name} 字节区间重叠。");
+                }
+            }
+
+            if (device.Blocks.Count > 0)
+            {
+                bool covered = device.Blocks.Exists(b =>
+                    current.Start >= b.BaseByteOffset
+                    && current.Start + current.Length <= b.BaseByteOffset + b.LengthBytes);
+                if (!covered)
+                {
+                    errors.Add(
+                        $"设备 {label} 的 modbusSrm.{current.Name} 区间 [{current.Start},{current.Start + current.Length}) 没有被任何寄存器块覆盖。");
+                }
+            }
+        }
+    }
+
+    private static void ValidateSrmOptions(DeviceConfig device, string label, List<string> errors, List<string> warnings)
+    {
         SrmOptionsConfig? srm = device.Srm;
         if (srm is null)
         {
-            errors.Add($"设备 {label} 的 protocol 是 {device.Protocol}，但缺少 srm 配置。");
+            errors.Add($"设备 {label} 缺少 srm 配置。");
             return;
         }
 
@@ -410,11 +683,15 @@ public static class ConfigLoader
 
     private static void ValidateStations(
         DeviceConfig device,
-        IProtocolTemplate protocol,
+        ProtocolDefinition protocol,
         string label,
         List<string> errors,
         List<string> warnings)
     {
+        int readMin = protocol.GetAreaRequiredBytes("read");
+        int writeMin = protocol.IsWriteSharedWithRead() ? protocol.GetAreaRequiredBytes("write") : 0;
+        int minBlockBytes = Math.Max(readMin, writeMin);
+
         List<(int Start, int End, string StationNo)> ranges = [];
 
         foreach (StationConfig station in device.Stations)
@@ -426,18 +703,23 @@ public static class ConfigLoader
                 errors.Add($"设备 {label} 存在 stationNo 为空的站台。");
             }
 
-            if (station.LengthBytes < protocol.MinBlockBytes)
+            if (station.LengthBytes < minBlockBytes)
             {
                 errors.Add(
                     $"设备 {label} 站台 {stationLabel} 的 lengthBytes={station.LengthBytes} 小于 "
-                    + $"对接协议 {protocol.Name} 要求的 {protocol.MinBlockBytes} 字节，WCS 解析时会越界。");
+                    + $"对接协议 {protocol.Name} 要求的 {minBlockBytes} 字节，WCS 解析时会越界。");
             }
 
-            if (station.ByteOffset % 2 != 0)
+            if (IsModbusDevice(device) && station.ByteOffset % 2 != 0)
             {
                 warnings.Add(
                     $"设备 {label} 站台 {stationLabel} 的 byteOffset={station.ByteOffset} 是奇数，"
                     + "换算成寄存器地址会取整丢失，请核对数据库 value 字段。");
+            }
+
+            if (station.WriteByteOffset is int writeOffset && writeOffset < 0)
+            {
+                errors.Add($"设备 {label} 站台 {stationLabel} 的 writeByteOffset={writeOffset} 不能为负。");
             }
 
             ranges.Add((station.ByteOffset, station.ByteOffset + station.LengthBytes, stationLabel));
@@ -457,8 +739,6 @@ public static class ConfigLoader
             bool identical = ranges[i].Start == ranges[i - 1].Start && ranges[i].End == ranges[i - 1].End;
             if (identical)
             {
-                // 成对站台共用同一段寄存器是现场的正常用法（同一工位的两个方向/货叉），
-                // 它们会读到相同的数据，WCS 本身也是这样解析的。
                 sharedRangeCount++;
                 continue;
             }
@@ -478,8 +758,17 @@ public static class ConfigLoader
         }
     }
 
-    private static void ValidateBlocks(DeviceConfig device, string label, List<string> errors)
+    private static void ValidateBlocks(
+        DeviceConfig device,
+        string label,
+        List<string> errors,
+        bool allowEmptyBlocks = false)
     {
+        if (allowEmptyBlocks && device.Blocks.Count == 0)
+        {
+            return;
+        }
+
         foreach (RegisterBlockConfig block in device.Blocks)
         {
             if (block.LengthBytes <= 0)
@@ -499,6 +788,20 @@ public static class ConfigLoader
                 errors.Add(
                     $"设备 {label} 站台 {station.StationNo} 的地址区间 "
                     + $"[{station.ByteOffset},{station.ByteOffset + station.LengthBytes}) 没有被任何寄存器块覆盖。");
+            }
+
+            if (station.WriteByteOffset is int writeOffset)
+            {
+                bool writeCovered = device.Blocks.Exists(
+                    b => writeOffset >= b.BaseByteOffset
+                        && writeOffset + station.LengthBytes <= b.BaseByteOffset + b.LengthBytes);
+
+                if (!writeCovered)
+                {
+                    errors.Add(
+                        $"设备 {label} 站台 {station.StationNo} 的写入地址区间 "
+                        + $"[{writeOffset},{writeOffset + station.LengthBytes}) 没有被任何寄存器块覆盖。");
+                }
             }
         }
     }

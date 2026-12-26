@@ -42,7 +42,7 @@ public sealed class ConveyorS7Session : IS7DeviceSession
             int start = Math.Max(byteOffset, region.Address.ByteOffset);
             int end = Math.Min(byteOffset + destination.Length, region.Address.ByteOffset + region.Length);
             if (end <= start || region.Alarm) { continue; }
-            var space = region.Writable ? region.Station.Device.IncomingSpace : region.Station.Device.Space;
+            var space = region.Writable ? region.Station.Device.WriteSpace : region.Station.Device.Space;
             space.TryReadBytes(region.Station.ByteOffset + start - region.Address.ByteOffset,
                 destination.Slice(start - byteOffset, end - start));
         }
@@ -71,11 +71,16 @@ public sealed class ConveyorS7Session : IS7DeviceSession
             int end = Math.Min(byteOffset + source.Length, region.Address.ByteOffset + region.Length);
             int offset = start - region.Address.ByteOffset;
             var station = region.Station;
-            station.Device.IncomingSpace.TryWriteBytes(station.ByteOffset + offset, source.Slice(start - byteOffset, end - start));
+            station.Device.WriteSpace.TryWriteBytes(station.ByteOffset + offset, source.Slice(start - byteOffset, end - start));
             station.PublishIncomingFields(offset, end - start);
-            if (station.Device.ProtocolTemplate.TryGetWriteField("tasknum", out var task)
-                && offset <= task.ByteOffset && offset + end - start >= task.EndByteOffset
-                && station.ReadIncomingU16("tasknum") == 0) { _clear(station); }
+            string? taskFieldName = station.Device.ProtocolDefinition.ConveyorSemantics?.TaskNumField;
+            if (!string.IsNullOrWhiteSpace(taskFieldName)
+                && station.Device.ProtocolDefinition.TryGetField("write", taskFieldName, out var task)
+                && offset <= task.ByteOffset && offset + end - start >= task.MaxEndByteOffset
+                && string.IsNullOrEmpty(station.ReadIncomingCode(taskFieldName)))
+            {
+                _clear(station);
+            }
         }
         return S7AccessResult.Success;
     }

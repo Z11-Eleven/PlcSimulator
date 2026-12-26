@@ -86,17 +86,33 @@ public sealed class SrmInteractionConfig
 /// <summary>堆垛机的一个位置（动作点 + 巷道排层深）。</summary>
 public sealed class SrmPointConfig
 {
-    public byte ActionPoint { get; set; }
+    public int ActionPoint { get; set; }
 
-    public byte Aisle { get; set; } = 1;
+    public int Aisle { get; set; } = 1;
 
-    public byte Row { get; set; }
+    public int Row { get; set; }
 
-    public byte Column { get; set; }
+    public int Column { get; set; }
 
-    public byte Cell { get; set; }
+    public int Cell { get; set; }
 
-    public byte Level { get; set; }
+    public int Level { get; set; }
 
-    public byte Depth { get; set; } = 1;
+    public int Depth { get; set; } = 1;
+}
+
+/// <summary>堆垛机使用 Modbus TCP 通信时的寄存器字节区间映射。</summary>
+public sealed class ModbusSrmOptionsConfig
+{
+    public int CommandByteOffset { get; set; }
+
+    public int CommandPayloadOffset { get; set; }
+
+    public int StatusByteOffset { get; set; } = 100;
+
+    public int AlarmByteOffset { get; set; } = 300;
+
+    public int? StatusLength { get; set; }
+
+    public int? AlarmLength { get; set; }
 }

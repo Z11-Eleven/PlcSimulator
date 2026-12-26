@@ -26,12 +26,31 @@ for (int i = 0; i < args.Length; i++)
                 _ => throw new ArgumentException("--device-kind 只能为 conveyor 或 srm。"),
             };
             break;
+        case "--conveyor-transport" when i + 1 < args.Length:
+            options.ConveyorTransport = args[++i].Equals("S7", StringComparison.OrdinalIgnoreCase) ? "S7"
+                : args[i].Equals("Modbus", StringComparison.OrdinalIgnoreCase) ? "Modbus"
+                : throw new ArgumentException("--conveyor-transport 只能为 Modbus 或 S7。");
+            break;
         case "--transport" when i + 1 < args.Length:
             string transport = args[++i];
-            options.ConveyorTransport = transport.Equals("S7", StringComparison.OrdinalIgnoreCase) ? "S7"
-                : transport.Equals("Modbus", StringComparison.OrdinalIgnoreCase) ? "Modbus" : transport;
-            options.SrmTransport = transport.Equals("S7", StringComparison.OrdinalIgnoreCase) ? "S7"
-                : transport.Equals("Socket", StringComparison.OrdinalIgnoreCase) ? "Socket" : transport;
+            if (transport.Equals("S7", StringComparison.OrdinalIgnoreCase))
+            {
+                options.ConveyorTransport = "S7";
+                options.SrmTransport = "S7";
+            }
+            else if (transport.Equals("Modbus", StringComparison.OrdinalIgnoreCase))
+            {
+                options.ConveyorTransport = "Modbus";
+                options.SrmTransport = "Modbus";
+            }
+            else if (transport.Equals("Socket", StringComparison.OrdinalIgnoreCase))
+            {
+                options.SrmTransport = "Socket";
+            }
+            else
+            {
+                throw new ArgumentException("--transport 只能为 Socket、S7 或 Modbus。");
+            }
             break;
         case "--loopback-ips": options.UseLoopbackIps = true; break;
         case "--enable-device-interaction": options.EnableDeviceInteraction = true; break;
@@ -48,9 +67,14 @@ for (int i = 0; i < args.Length; i++)
             options.S7.Status.DbNumber = options.SrmStatusDbOverride.Value;
             break;
         case "--alarm-db" when i + 1 < args.Length: options.S7.Alarm.DbNumber = int.Parse(args[++i]); break;
+        case "--read-db" when i + 1 < args.Length: options.S7Conveyor.ReadDbNumber = int.Parse(args[++i]); break;
+        case "--write-db" when i + 1 < args.Length: options.S7Conveyor.WriteDbNumber = int.Parse(args[++i]); break;
         case "--status-length" when i + 1 < args.Length: options.S7.StatusLength = int.Parse(args[++i]); break;
         case "--alarm-length" when i + 1 < args.Length: options.S7.AlarmLength = int.Parse(args[++i]); break;
         case "--command-payload-offset" when i + 1 < args.Length: options.S7.CommandPayloadOffset = int.Parse(args[++i]); break;
+        case "--srm-protocol" when i + 1 < args.Length: options.SrmProtocolType = args[++i]; break;
+        case "--protocol-dir" when i + 1 < args.Length: options.ProtocolDirectory = args[++i]; break;
+        case "--no-embed-protocol": options.EmbedCustomProtocol = false; break;
         case "--output" or "-o" when i + 1 < args.Length:
             options.OutputPath = args[++i];
             break;
@@ -62,6 +86,7 @@ for (int i = 0; i < args.Length; i++)
         case "--port" when i + 1 < args.Length:
             options.Port = int.Parse(args[++i]);
             options.S7.Port = options.Port;
+            options.S7Conveyor.Port = options.Port;
             break;
 
         case "--protocol-type" when i + 1 < args.Length:
@@ -119,7 +144,7 @@ try
     Console.WriteLine($"已读取 {Path.GetFullPath(options.InputPath)}，{table.Rows.Count} 行。");
 
     SimulatorConfig config = ConfigBuilder.Build(table, options, out List<string> notes);
-    ConfigLoadResult validation = ConfigLoader.Validate(config);
+    ConfigLoadResult validation = ConfigLoader.Validate(config, options.ProtocolDirectory);
     if (!validation.IsValid)
     {
         throw new InvalidDataException(string.Join("；", validation.Errors));
@@ -191,13 +216,18 @@ static void PrintUsage()
     Console.WriteLine();
     Console.WriteLine("选项：");
     Console.WriteLine("      --device-kind <conveyor|srm>  设备类型，默认 conveyor");
-    Console.WriteLine("      --transport <Modbus|Socket|S7> 输送机默认 Modbus，堆垛机默认 Socket");
+    Console.WriteLine("      --conveyor-transport <Modbus|S7>  输送机通讯方式，默认 Modbus");
+    Console.WriteLine("      --transport <Socket|S7|Modbus>   通讯方式（堆垛机默认 Socket；输送机支持 Modbus/S7）");
+    Console.WriteLine("      --srm-protocol <协议>            堆垛机对接协议，默认 SRM");
     Console.WriteLine("      --loopback-ips               每台堆垛机分配独立回环 IP");
     Console.WriteLine("      --loopback-start-ip <IP>     回环起始地址，默认 127.0.0.1，需配合 --loopback-ips");
     Console.WriteLine("      --travel-delay <ms>          堆垛机行走延时，默认 1000");
-    Console.WriteLine("      --command-db / --status-db / --alarm-db <编号>  S7 映射，默认 60/61/70");
+    Console.WriteLine("      --command-db / --status-db / --alarm-db <编号>  堆垛机 S7 映射，默认 60/61/70");
+    Console.WriteLine("      --read-db / --write-db <编号>                   输送机 S7 映射，默认 100");
     Console.WriteLine("      --status-length / --alarm-length <字节数>  默认 74/100");
     Console.WriteLine("      --command-payload-offset <0|2>  指令布局，默认 2（26 字节）");
+    Console.WriteLine("      --protocol-dir <目录>        外部协议库搜索目录");
+    Console.WriteLine("      --no-embed-protocol          不把自定义协议内嵌进生成配置");
     Console.WriteLine("  -o, --output <路径>      输出配置路径，默认 config/simulator.generated.json");
     Console.WriteLine("      --ip <IP>            覆盖设备 IP（默认用数据库 userid 字段）");
     Console.WriteLine("      --port <端口>        设备端口，默认 502");
