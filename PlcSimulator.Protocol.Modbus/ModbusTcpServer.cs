@@ -42,6 +42,7 @@ public sealed class ModbusTcpServer : IProtocolServer
     private readonly IFaultInjector _faultInjector;
     private readonly List<ListenerContext> _listeners = [];
     private readonly ConcurrentDictionary<string, int> _connectionsPerIp = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<long, ActiveConnection> _activeClients = new();
     private readonly List<Task> _backgroundTasks = [];
     private CancellationTokenSource? _cts;
     private long _connectionCounter;
@@ -130,6 +131,11 @@ public sealed class ModbusTcpServer : IProtocolServer
             }
         }
 
+        foreach (ActiveConnection active in _activeClients.Values)
+        {
+            active.CloseSilently();
+        }
+
         try
         {
             await Task.WhenAll(_backgroundTasks).ConfigureAwait(false);
@@ -139,10 +145,47 @@ public sealed class ModbusTcpServer : IProtocolServer
             // 预期的取消。
         }
 
+        Task[] remainingClients = [.. _activeClients.Values.Select(static c => c.Task).Where(static t => t is not null)!];
+        if (remainingClients.Length > 0)
+        {
+            await Task.WhenAny(Task.WhenAll(remainingClients), Task.Delay(500)).ConfigureAwait(false);
+        }
+
         _backgroundTasks.Clear();
         _listeners.Clear();
+        _activeClients.Clear();
         _connectionsPerIp.Clear();
         cts.Dispose();
+    }
+
+    public async Task<int> DisconnectClientsAsync(string? deviceId = null)
+    {
+        List<Task> closingTasks = [];
+        int disconnected = 0;
+
+        foreach (ActiveConnection active in _activeClients.Values)
+        {
+            if (!active.MatchesDevice(deviceId))
+            {
+                continue;
+            }
+
+            if (active.TryForceDisconnect())
+            {
+                disconnected++;
+                if (active.Task is { } task)
+                {
+                    closingTasks.Add(task);
+                }
+            }
+        }
+
+        if (closingTasks.Count > 0)
+        {
+            await Task.WhenAny(Task.WhenAll(closingTasks), Task.Delay(500)).ConfigureAwait(false);
+        }
+
+        return disconnected;
     }
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
@@ -182,23 +225,33 @@ public sealed class ModbusTcpServer : IProtocolServer
                 continue;
             }
 
-            string connectionId = $"#{Interlocked.Increment(ref _connectionCounter)}";
+            long sequence = Interlocked.Increment(ref _connectionCounter);
+            string connectionId = $"#{sequence}";
             Interlocked.Increment(ref _activeConnections);
-            _ = Task.Run(
-                () => HandleConnectionAsync(client, context, connectionId, remoteIp, cancellationToken),
+            var connectionState = new ConnectionState();
+            var disconnectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var activeConnection = new ActiveConnection(client, context, connectionId, connectionState, disconnectCts);
+            _activeClients[sequence] = activeConnection;
+            activeConnection.Task = Task.Run(
+                () => HandleConnectionAsync(sequence, activeConnection, remoteIp, cancellationToken),
                 CancellationToken.None);
         }
     }
 
     private async Task HandleConnectionAsync(
-        TcpClient client,
-        ListenerContext context,
-        string connectionId,
+        long sequence,
+        ActiveConnection activeConnection,
         string remoteIp,
-        CancellationToken cancellationToken)
+        CancellationToken serverToken)
     {
+        TcpClient client = activeConnection.Client;
+        ListenerContext context = activeConnection.Context;
+        string connectionId = activeConnection.ConnectionId;
+        ConnectionState connectionState = activeConnection.State;
+        CancellationToken connectionToken = activeConnection.DisconnectCts.Token;
+
         // 每条连接自己的空闲令牌：每收到一帧就重置，卡死不发的连接会自己让出配额。
-        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(connectionToken);
         ResetIdleTimeout(idleCts);
 
         try
@@ -212,7 +265,6 @@ public sealed class ModbusTcpServer : IProtocolServer
             {
                 NetworkStream stream = client.GetStream();
                 byte[] header = new byte[ModbusFrames.MbapHeaderLength];
-                var connectionState = new ConnectionState();
 
                 while (!idleCts.IsCancellationRequested)
                 {
@@ -243,7 +295,7 @@ public sealed class ModbusTcpServer : IProtocolServer
                         transactionId,
                         unitId,
                         pdu,
-                        cancellationToken).ConfigureAwait(false);
+                        connectionToken).ConfigureAwait(false);
 
                     if (outcome.CloseConnection)
                     {
@@ -264,29 +316,47 @@ public sealed class ModbusTcpServer : IProtocolServer
         {
             // 对端正常关闭。
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (activeConnection.IsForceDisconnected)
         {
-            LogControl(context, connectionId, $"空闲超过 {_options.IdleTimeoutMs / 1000} 秒，关闭连接");
+            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", connectionState.LastDeviceId);
+        }
+        catch (OperationCanceledException) when (!serverToken.IsCancellationRequested)
+        {
+            LogControl(context, connectionId, $"空闲超过 {_options.IdleTimeoutMs / 1000} 秒，关闭连接", connectionState.LastDeviceId);
         }
         catch (OperationCanceledException)
         {
             // 服务停止。
         }
+        catch (IOException) when (activeConnection.IsForceDisconnected)
+        {
+            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", connectionState.LastDeviceId);
+        }
         catch (IOException)
         {
             // 连接被重置。
+        }
+        catch (SocketException) when (activeConnection.IsForceDisconnected)
+        {
+            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", connectionState.LastDeviceId);
         }
         catch (SocketException)
         {
             // 连接被重置。
         }
+        catch (ObjectDisposedException) when (activeConnection.IsForceDisconnected)
+        {
+            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", connectionState.LastDeviceId);
+        }
         catch (Exception ex)
         {
             // 兜底：寄存器层或故障注入器抛出的意外异常不能让连接无声消失、无人知晓。
-            LogControl(context, connectionId, $"连接处理异常：{ex.Message}");
+            LogControl(context, connectionId, $"连接处理异常：{ex.Message}", connectionState.LastDeviceId);
         }
         finally
         {
+            _activeClients.TryRemove(sequence, out _);
+            activeConnection.DisconnectCts.Dispose();
             Interlocked.Decrement(ref _activeConnections);
             _connectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
         }
@@ -328,7 +398,7 @@ public sealed class ModbusTcpServer : IProtocolServer
         }
 
         ModbusDeviceBinding? device = context.Resolver.Find(unitId);
-        connectionState.Observe(request);
+        connectionState.Observe(request, device?.DeviceId);
 
         // 故障门位于「解码之后、访问数据区之前」：既能做精细匹配，
         // 又保证故障永远不会污染寄存器状态。
@@ -499,11 +569,11 @@ public sealed class ModbusTcpServer : IProtocolServer
             latencyMs));
     }
 
-    private void LogControl(ListenerContext context, string? connectionId, string message)
+    private void LogControl(ListenerContext context, string? connectionId, string message, string? deviceId = null)
         => _frameLog.Add(new FrameLogEntry(
             DateTime.Now,
             $"{context.EndPoint.Address}:{context.EndPoint.Port} {connectionId}",
-            context.EndPoint.Address.ToString(),
+            deviceId ?? context.EndPoint.Address.ToString(),
             FrameDirection.Received,
             message,
             null,
@@ -517,16 +587,110 @@ public sealed class ModbusTcpServer : IProtocolServer
 
     private readonly record struct FrameOutcome(byte[]? Response, bool CloseConnection);
 
+    private sealed class ActiveConnection(
+        TcpClient client,
+        ListenerContext context,
+        string connectionId,
+        ConnectionState state,
+        CancellationTokenSource disconnectCts)
+    {
+        private int _forceDisconnected;
+
+        public TcpClient Client { get; } = client;
+
+        public ListenerContext Context { get; } = context;
+
+        public string ConnectionId { get; } = connectionId;
+
+        public ConnectionState State { get; } = state;
+
+        public CancellationTokenSource DisconnectCts { get; } = disconnectCts;
+
+        public Task? Task { get; set; }
+
+        public bool IsForceDisconnected => Volatile.Read(ref _forceDisconnected) != 0;
+
+        public bool MatchesDevice(string? deviceId)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId))
+            {
+                return true;
+            }
+
+            if (string.Equals(State.LastDeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            foreach (ModbusDeviceBinding binding in Context.Resolver.Devices)
+            {
+                if (string.Equals(binding.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public bool TryForceDisconnect()
+        {
+            if (Interlocked.Exchange(ref _forceDisconnected, 1) != 0)
+            {
+                return false;
+            }
+
+            CloseSilently();
+            return true;
+        }
+
+        public void CloseSilently()
+        {
+            try
+            {
+                DisconnectCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                Client.Client.Shutdown(SocketShutdown.Both);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                Client.Close();
+            }
+            catch
+            {
+            }
+        }
+    }
+
     /// <summary>
     /// 连接级的可变状态。读/写角色无法从报文内容区分（DLL 对两条连接发同样的 PDU），
     /// 但 WCS 的读连接只发读、写连接只发写，因此用首个请求判定即可。
     /// </summary>
     private sealed class ConnectionState
     {
+        private string? _lastDeviceId;
+
         public ConnectionRole Role { get; private set; } = ConnectionRole.Unknown;
 
-        public void Observe(ModbusRequest request)
+        public string? LastDeviceId => Volatile.Read(ref _lastDeviceId);
+
+        public void Observe(ModbusRequest request, string? deviceId)
         {
+            if (!string.IsNullOrWhiteSpace(deviceId))
+            {
+                Volatile.Write(ref _lastDeviceId, deviceId);
+            }
+
             if (Role != ConnectionRole.Unknown)
             {
                 return;

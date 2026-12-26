@@ -12,12 +12,14 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
 {
     private readonly SrmStateView _stateView = new();
     private readonly SrmPointMonitorView _pointView = new();
+    private readonly FaultInjectionView _faultView = new();
 
     public SrmSimulatorForm(SimulatorSession session)
         : base(session)
     {
         AddTab("堆垛机面板", _stateView, HelpTopic.SrmState);
         AddTab("点位监视", _pointView, HelpTopic.SrmPoints);
+        AddTab("故障注入", _faultView, HelpTopic.FaultInjection);
 
         if (session.Composition == DeviceComposition.Empty)
         {
@@ -31,6 +33,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
     {
         _stateView.Bind(Session.Host);
         _pointView.Bind(Session.Host);
+        _faultView.Bind(Session, supportsHeartbeatStop: false, notifyStatus: SetStatus);
         SelectTab("堆垛机面板");
     }
 
@@ -38,6 +41,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
     {
         _stateView.UpdateMachines();
         _pointView.RefreshDirty();
+        _faultView.RefreshHits();
     }
 
     protected override void ApplyTheme()
@@ -45,5 +49,6 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         base.ApplyTheme();
         _stateView.ApplyTheme();
         _pointView.ApplyTheme();
+        _faultView.ApplyTheme();
     }
 }

@@ -1,4 +1,8 @@
 using System.Net;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using PlcSimulator.Core.ByteOrder;
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Faults;
@@ -242,7 +246,8 @@ public sealed class SimulatorHost : IAsyncDisposable
                 MaxConnectionsPerIp = _config.Server.MaxConnectionsPerIp,
                 RecordRawFrames = _config.Server.RecordRawFrames,
             },
-            _frameLog);
+            _frameLog,
+            FaultInjector);
 
         try
         {
@@ -331,7 +336,8 @@ public sealed class SimulatorHost : IAsyncDisposable
             endpoints,
             _config.Server.MaxConnectionsPerIp,
             _config.Server.RecordRawFrames,
-            _frameLog);
+            _frameLog,
+            FaultInjector);
 
         await server.StartAsync(cancellationToken).ConfigureAwait(false);
         _servers.Add(server);
@@ -348,6 +354,84 @@ public sealed class SimulatorHost : IAsyncDisposable
         {
             Engine.Enqueue(machine.Reset);
         }
+    }
+
+    /// <summary>主动断开所有协议服务端上匹配的活跃客户端连接，返回实际断开数。</summary>
+    public async Task<int> DisconnectClientsAsync(string? deviceId = null)
+    {
+        IProtocolServer[] servers = [.. _servers];
+        int total = 0;
+
+        foreach (IProtocolServer server in servers)
+        {
+            total += await server.DisconnectClientsAsync(deviceId).ConfigureAwait(false);
+        }
+
+        if (total > 0)
+        {
+            Log?.Invoke(string.IsNullOrWhiteSpace(deviceId)
+                ? $"已主动断开 {total} 条活跃客户端连接。"
+                : $"已主动断开设备 {deviceId} 的 {total} 条活跃客户端连接。");
+        }
+
+        return total;
+    }
+
+    /// <summary>
+    /// 仅无损替换目标 JSON 配置文件中的 <c>faultInjection</c> 节点，保留其余配置字段与结构。
+    /// </summary>
+    public void SaveFaultConfigToFile(string configPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(configPath);
+
+        string fullPath = Path.GetFullPath(configPath);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"找不到配置文件：{fullPath}", fullPath);
+        }
+
+        string rawJson = File.ReadAllText(fullPath, Encoding.UTF8);
+        JsonNode? rootNode = JsonNode.Parse(
+            rawJson,
+            new JsonNodeOptions { PropertyNameCaseInsensitive = true },
+            new JsonDocumentOptions
+            {
+                CommentHandling = JsonCommentHandling.Skip,
+                AllowTrailingCommas = true,
+            });
+
+        if (rootNode is not JsonObject rootObject)
+        {
+            throw new InvalidDataException("配置文件根节点不是有效的 JSON 对象，无法写入 faultInjection 节点。");
+        }
+
+        FaultInjectionConfig snapshot = FaultInjector.GetConfigSnapshot();
+        JsonNode? faultNode = JsonSerializer.SerializeToNode(snapshot, ConfigLoader.SerializerOptions);
+
+        string targetKey = "faultInjection";
+        foreach (KeyValuePair<string, JsonNode?> kvp in rootObject)
+        {
+            if (string.Equals(kvp.Key, "faultInjection", StringComparison.OrdinalIgnoreCase))
+            {
+                targetKey = kvp.Key;
+                break;
+            }
+        }
+
+        rootObject[targetKey] = faultNode;
+
+        var writeOptions = new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        };
+        string outputJson = rootObject.ToJsonString(writeOptions) + Environment.NewLine;
+
+        File.WriteAllText(fullPath, outputJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        _config.FaultInjection = snapshot;
+
+        Log?.Invoke(
+            $"已将故障注入配置保存至 {Path.GetFileName(fullPath)}（总开关：{(snapshot.Enabled ? "开" : "关")}，共 {snapshot.Rules.Count} 条规则）。");
     }
 
     private List<string> BuildConfiguredEndpoints()
@@ -527,16 +611,14 @@ public sealed class SimulatorHost : IAsyncDisposable
 
     private void BuildFaultInjector()
     {
-        FaultInjectionConfig faultConfig = _config.FaultInjection;
-
-        if (!faultConfig.Enabled || !faultConfig.Rules.Any(static r => r.Enabled))
-        {
-            FaultInjector = PassThroughFaultInjector.Instance;
-            return;
-        }
-
+        FaultInjectionConfig faultConfig = _config.FaultInjection ?? new FaultInjectionConfig();
         FaultInjector = new ConfiguredFaultInjector(faultConfig);
-        Log?.Invoke($"故障注入已启用，共 {FaultInjector.Rules.Count} 条规则。");
+
+        if (FaultInjector.GlobalEnabled)
+        {
+            int enabledCount = FaultInjector.Rules.Count(static r => r.RuntimeEnabled);
+            Log?.Invoke($"故障注入已启用，共 {FaultInjector.Rules.Count} 条规则（当前启用 {enabledCount} 条）。");
+        }
     }
 
     private void BuildPolicies()
