@@ -34,6 +34,7 @@ public sealed class PathDiagnosticView : UserControl
     private readonly Label _toLabel = new() { Text = "目标站台", AutoSize = true };
     private readonly TextBox _to = new() { PlaceholderText = "如 9004" };
     private readonly Button _diagnose = new() { Text = "诊断" };
+    private readonly Button _locateInTopology = new() { Text = "在 2D 拓扑中定位高亮", Enabled = false };
     private readonly Button _clear = new() { Text = "清空" };
 
     private readonly Label _hint = new()
@@ -43,6 +44,7 @@ public sealed class PathDiagnosticView : UserControl
     };
 
     private SimulatorHost? _host;
+    private TopologyHighlightOverlay? _lastHighlight;
     private bool _layingOut;
 
     public PathDiagnosticView()
@@ -61,9 +63,21 @@ public sealed class PathDiagnosticView : UserControl
         _from.KeyDown += OnInputKeyDown;
         _to.KeyDown += OnInputKeyDown;
         _diagnose.Click += (_, _) => Diagnose();
-        _clear.Click += (_, _) => _output.Clear();
+        _locateInTopology.Click += (_, _) =>
+        {
+            if (_lastHighlight is { IsEmpty: false } overlay)
+            {
+                LocateInTopologyRequested?.Invoke(this, overlay);
+            }
+        };
+        _clear.Click += (_, _) =>
+        {
+            _output.Clear();
+            _lastHighlight = null;
+            _locateInTopology.Enabled = false;
+        };
 
-        foreach (Control control in new Control[] { _fromLabel, _from, _toLabel, _to, _diagnose, _clear, _hint })
+        foreach (Control control in new Control[] { _fromLabel, _from, _toLabel, _to, _diagnose, _locateInTopology, _clear, _hint })
         {
             _form.Controls.Add(control);
         }
@@ -80,10 +94,15 @@ public sealed class PathDiagnosticView : UserControl
         LayoutForm();
     }
 
+    /// <summary>用户点击「在 2D 拓扑中定位高亮」时触发，携带路径诊断高亮模型。</summary>
+    public event EventHandler<TopologyHighlightOverlay>? LocateInTopologyRequested;
+
     /// <summary>换配置后由主窗体重新调用；诊断本身不再依赖旧的 host。</summary>
     public void Bind(SimulatorHost host)
     {
         _host = host;
+        _lastHighlight = null;
+        _locateInTopology.Enabled = false;
         _output.Clear();
     }
 
@@ -123,6 +142,9 @@ public sealed class PathDiagnosticView : UserControl
 
             _diagnose.SetBounds(x, y, ButtonWidth, 28);
             x += _diagnose.Width + Gap;
+
+            _locateInTopology.SetBounds(x, y, 168, 28);
+            x += _locateInTopology.Width + Gap;
 
             _clear.SetBounds(x, y, 72, 28);
 
@@ -176,6 +198,7 @@ public sealed class PathDiagnosticView : UserControl
         }
 
         IReadOnlyList<StationSnapshot> snapshots = _host.Engine.Snapshots();
+        TopologyHighlightOverlay? bestOverlay = null;
 
         foreach (DeviceRuntime device in _host.Devices)
         {
@@ -191,7 +214,19 @@ public sealed class PathDiagnosticView : UserControl
                 _host.Engine.TickInterval);
 
             text.Append(report.ToText());
+
+            TopologyHighlightOverlay overlay = TopologyHighlightOverlay.FromReport(report);
+            if (!overlay.IsEmpty
+                && (bestOverlay is null
+                    || report.Outcome == PathDiagnosticOutcome.Found
+                    || (bestOverlay.ExpectedPathEdges.Count == 0 && overlay.BrokenEdges.Count > 0)))
+            {
+                bestOverlay = overlay;
+            }
         }
+
+        _lastHighlight = bestOverlay;
+        _locateInTopology.Enabled = bestOverlay is { IsEmpty: false };
 
         if (_host.Devices.Count == 0)
         {

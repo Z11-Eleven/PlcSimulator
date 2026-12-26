@@ -1,5 +1,7 @@
+using PlcSimulator.App.Conveyor.Topology;
 using PlcSimulator.App.Shared;
 using PlcSimulator.App.Shared.Help;
+using PlcSimulator.Devices.Stations;
 
 namespace PlcSimulator.App.Conveyor;
 
@@ -11,6 +13,7 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
 {
     private readonly PointMonitorView _pointView = new();
     private readonly StationStateView _stateView = new();
+    private readonly TopologyMapView _topologyView = new();
     private readonly PathDiagnosticView _pathView = new();
     private readonly FaultInjectionView _faultView = new();
 
@@ -18,9 +21,15 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
         : base(session)
     {
         _stateView.FaultKpiClicked += (_, _) => SelectTab("故障注入");
+        _pathView.LocateInTopologyRequested += (_, overlay) =>
+        {
+            SelectTab("产线拓扑");
+            _topologyView.ShowPathHighlight(overlay);
+        };
 
         AddTab("点位监视", _pointView, HelpTopic.ConveyorPoints);
         AddTab("流程状态机", _stateView, HelpTopic.ConveyorState);
+        AddTab("产线拓扑", _topologyView, HelpTopic.PathDiagnostic);
         AddTab("路径诊断", _pathView, HelpTopic.PathDiagnostic);
         AddTab("故障注入", _faultView, HelpTopic.FaultInjection);
 
@@ -34,6 +43,7 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
         _pointView.Bind(Session.Host);
         _pointView.Reset();
         _stateView.Bind(Session.Host);
+        _topologyView.Bind(Session.Host);
         _pathView.Bind(Session.Host);
         _faultView.Bind(Session.Host.FaultInjector);
 
@@ -43,7 +53,12 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
     protected override void RefreshSession()
     {
         _pointView.RefreshDirty();
-        _stateView.Update(Session.Host.Engine.Snapshots());
+        IReadOnlyList<StationSnapshot> snapshots = Session.Host.Engine.Snapshots();
+        _stateView.Update(snapshots);
+        if (_topologyView.Visible)
+        {
+            _topologyView.UpdateSnapshots(snapshots);
+        }
         _faultView.RefreshHits();
     }
 
@@ -52,6 +67,7 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
         base.ApplyTheme();
         _pointView.ApplyTheme();
         _stateView.ApplyTheme();
+        _topologyView.ApplyTheme();
         _pathView.ApplyTheme();
         _faultView.ApplyTheme();
     }
