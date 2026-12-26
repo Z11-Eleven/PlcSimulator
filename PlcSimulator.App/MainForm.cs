@@ -24,8 +24,11 @@ internal sealed class MainForm : Form
     private const int ColumnConfig = 0;
     private const int ColumnComposition = 1;
     private const int ColumnState = 2;
-    private const int ColumnFrames = 3;
-    private const int ColumnPath = 4;
+    private const int ColumnEndpoints = 3;
+    private const int ColumnConnections = 4;
+    private const int ColumnRate = 5;
+    private const int ColumnInteraction = 6;
+    private const int ColumnPath = 7;
 
     private readonly AppSettings _settings = AppSettings.Load();
     private readonly DeviceInteractionCoordinator _interactionCoordinator = new();
@@ -46,15 +49,18 @@ internal sealed class MainForm : Form
 
     private readonly Panel _contentHost = new() { Dock = DockStyle.Fill, Padding = new Padding(12, 10, 12, 10) };
     private readonly Label _sectionTitleLabel = new() { Text = "会话总览", AutoSize = true };
-    private readonly Label _sectionHintLabel = new() { Text = "双击或按 Enter 打开模拟器窗口 · 右键可执行单项启停", AutoSize = true };
+    private readonly Label _sectionHintLabel = new() { Text = "双击或按 Enter 打开窗口 · 右键快捷操作 · 支持拖入 .json / .csv / .xlsx", AutoSize = true };
     private readonly Button _gettingStartedButton = new() { Text = "查看上手指引", Dock = DockStyle.Right, Width = 140 };
     private readonly CardPanel _overviewCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
     private readonly ThemedListView _overview = new();
 
     private readonly ContextMenuStrip _overviewMenu = new();
-    private readonly ToolStripMenuItem _menuOpenWindow = new("打开模拟器窗口");
+    private readonly ToolStripMenuItem _menuOpenWindow = new("打开窗口");
     private readonly ToolStripMenuItem _menuToggleRun = new("启动");
-    private readonly ToolStripMenuItem _menuRevealFile = new("在资源管理器中显示");
+    private readonly ToolStripMenuItem _menuReloadConfig = new("重新加载");
+    private readonly ToolStripMenuItem _menuEditJson = new("打开 JSON 编辑");
+    private readonly ToolStripMenuItem _menuRevealFile = new("打开所在目录");
+    private readonly ToolStripMenuItem _menuCopyEndpoints = new("复制监听地址");
     private readonly ToolStripMenuItem _menuCloseConfig = new("卸载配置");
 
     private readonly StatusStrip _statusStrip = new();
@@ -79,10 +85,11 @@ internal sealed class MainForm : Form
     {
         Text = "PLC 模拟器";
         Font = UiTheme.UiFont;
-        MinimumSize = new Size(940, 520);
-        Size = new Size(1220, 640);
+        MinimumSize = new Size(1060, 540);
+        Size = new Size(1360, 660);
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = true;
+        AllowDrop = true;
 
         UiTheme.Select(UiTheme.ParseOrDefault(_settings.Theme));
         BuildLayout();
@@ -228,19 +235,28 @@ internal sealed class MainForm : Form
         _overview.FullRowSelect = true;
         _overview.MultiSelect = false;
         _overview.HideSelection = false;
+        _overview.ShowItemToolTips = true;
+        _overview.AllowDrop = true;
         _overview.RowHeight = 32;
         _overview.ContextMenuStrip = _overviewMenu;
 
-        _overview.Columns.Add("配置", 230);
-        _overview.Columns.Add("构成", 210);
-        _overview.Columns.Add("状态", 104, HorizontalAlignment.Center);
-        _overview.Columns.Add("报文", 88, HorizontalAlignment.Right);
-        _overview.Columns.Add("路径", 520);
+        _overview.Columns.Add("配置", 190);
+        _overview.Columns.Add("构成", 145);
+        _overview.Columns.Add("状态", 110, HorizontalAlignment.Center);
+        _overview.Columns.Add("监听地址", 185);
+        _overview.Columns.Add("连接", 58, HorizontalAlignment.Right);
+        _overview.Columns.Add("速率(msg/s)", 92, HorizontalAlignment.Right);
+        _overview.Columns.Add("联动", 114, HorizontalAlignment.Center);
+        _overview.Columns.Add("路径", 320);
 
         _overview.DoubleClick += OnOverviewDoubleClick;
-        _overview.SelectedIndexChanged += (_, _) => UpdateToolbarState();
+        _overview.SelectedIndexChanged += OnOverviewSelectionChanged;
         _overview.KeyDown += OnOverviewKeyDown;
         _overview.Resize += (_, _) => ResizePathColumn();
+        _overview.DragEnter += OnFileDragEnter;
+        _overview.DragDrop += OnFileDragDrop;
+        DragEnter += OnFileDragEnter;
+        DragDrop += OnFileDragDrop;
 
         _overviewCard.Controls.Add(_overview);
         _contentHost.Controls.Add(_overviewCard);
@@ -260,13 +276,20 @@ internal sealed class MainForm : Form
         _menuOpenWindow.Font = UiTheme.UiFontBold;
         _menuOpenWindow.Click += OnOpenWindowClick;
         _menuToggleRun.Click += OnToggleSelectedSessionClick;
+        _menuReloadConfig.Click += OnReloadSelectedSessionClick;
+        _menuEditJson.Click += OnEditConfigJsonClick;
         _menuRevealFile.Click += OnRevealConfigFileClick;
+        _menuCopyEndpoints.Click += OnCopyEndpointsClick;
         _menuCloseConfig.Click += OnCloseConfigClick;
 
         _overviewMenu.Items.Add(_menuOpenWindow);
         _overviewMenu.Items.Add(_menuToggleRun);
+        _overviewMenu.Items.Add(_menuReloadConfig);
         _overviewMenu.Items.Add(new ToolStripSeparator());
+        _overviewMenu.Items.Add(_menuEditJson);
         _overviewMenu.Items.Add(_menuRevealFile);
+        _overviewMenu.Items.Add(_menuCopyEndpoints);
+        _overviewMenu.Items.Add(new ToolStripSeparator());
         _overviewMenu.Items.Add(_menuCloseConfig);
         _overviewMenu.Opening += (_, e) =>
         {
@@ -277,10 +300,14 @@ internal sealed class MainForm : Form
                 return;
             }
 
+            bool exists = File.Exists(selected.Path);
             _menuToggleRun.Text = selected.IsRunning ? "停止" : "启动";
             _menuToggleRun.Enabled = !_busy;
+            _menuReloadConfig.Enabled = !_busy && exists;
+            _menuEditJson.Enabled = exists;
+            _menuRevealFile.Enabled = exists;
+            _menuCopyEndpoints.Enabled = selected.ConfiguredEndpoints.Count > 0;
             _menuCloseConfig.Enabled = !_busy;
-            _menuRevealFile.Enabled = File.Exists(selected.Path);
         };
     }
 
@@ -478,8 +505,14 @@ internal sealed class MainForm : Form
                 UseItemStyleForSubItems = false,
             };
             item.SubItems.Add(session.DeviceSummary);
-            item.SubItems.Add(session.IsRunning ? "运行中" : "已停止");
-            item.SubItems.Add(session.LogRevision.ToString());
+            item.SubItems.Add(FormatSessionState(session));
+            var endpointsSub = item.SubItems.Add(session.ConfiguredEndpointSummary);
+            endpointsSub.Font = UiTheme.MonoFont;
+            var connectionsSub = item.SubItems.Add(session.ActiveConnectionCount.ToString());
+            connectionsSub.Font = UiTheme.MonoFont;
+            var rateSub = item.SubItems.Add("0.0");
+            rateSub.Font = UiTheme.MonoFont;
+            item.SubItems.Add(session.InteractionStatus.Text);
             item.SubItems.Add(Path.GetFullPath(session.Path));
 
             _overview.Items.Add(item);
@@ -499,9 +532,11 @@ internal sealed class MainForm : Form
         ResizePathColumn();
     }
 
-    /// <summary>只更新会变的两列，不重建——重建会丢选中项。</summary>
+    /// <summary>只更新会变的列，不重建——重建会丢选中项。</summary>
     private void RefreshOverview()
     {
+        int totalConnections = 0;
+
         foreach (ListViewItem item in _overview.Items)
         {
             if (item.Tag is not SimulatorSession session)
@@ -509,10 +544,29 @@ internal sealed class MainForm : Form
                 continue;
             }
 
-            SetSubItem(item, ColumnState, session.IsRunning ? "运行中" : "已停止");
-            ApplyOverviewStateStyle(item.SubItems[ColumnState], session.IsRunning);
-            SetSubItem(item, ColumnFrames, session.LogRevision.ToString());
+            double rate = session.SampleFramesPerSecond();
+            int connections = session.ActiveConnectionCount;
+            totalConnections += connections;
+            InteractionStatusSummary interaction = session.InteractionStatus;
+
+            SetSubItem(item, ColumnComposition, session.DeviceSummary);
+            SetSubItem(item, ColumnState, FormatSessionState(session));
+            ApplyOverviewStateStyle(item.SubItems[ColumnState], session);
+            SetSubItem(item, ColumnEndpoints, session.ConfiguredEndpointSummary);
+            item.SubItems[ColumnEndpoints].ForeColor = UiTheme.Colors.Text;
+            SetSubItem(item, ColumnConnections, connections.ToString());
+            item.SubItems[ColumnConnections].ForeColor = connections > 0 ? UiTheme.Colors.Active.Fore : UiTheme.Colors.Muted;
+            SetSubItem(item, ColumnRate, rate >= 100 ? rate.ToString("F0") : rate.ToString("F1"));
+            item.SubItems[ColumnRate].ForeColor = rate > 0.05 ? UiTheme.Colors.Ready.Fore : UiTheme.Colors.Muted;
+            SetSubItem(item, ColumnInteraction, interaction.Text);
+            ApplyInteractionStyle(item.SubItems[ColumnInteraction], interaction.State);
             item.SubItems[ColumnPath].ForeColor = UiTheme.Colors.Muted;
+
+            string tooltip = BuildSessionToolTip(session, interaction, rate);
+            if (!string.Equals(item.ToolTipText, tooltip, StringComparison.Ordinal))
+            {
+                item.ToolTipText = tooltip;
+            }
         }
 
         UpdateToolbarState();
@@ -521,8 +575,11 @@ internal sealed class MainForm : Form
         _sectionHintLabel.Visible = hasAny;
         _gettingStartedButton.Visible = !hasAny;
         int running = _configs.Count(static c => c.IsRunning);
+        int failed = _configs.Count(static c => !c.IsRunning && !string.IsNullOrWhiteSpace(c.LastStartError));
         _summaryLabel.Text = hasAny
-            ? $"{_configs.Count} 份配置，{running} 份运行中"
+            ? failed > 0
+                ? $"{_configs.Count} 份配置，{running} 运行中，{failed} 异常 · 活跃连接 {totalConnections}"
+                : $"{_configs.Count} 份配置，{running} 份运行中 · 活跃连接 {totalConnections}"
             : "未加载配置";
     }
 
@@ -552,17 +609,45 @@ internal sealed class MainForm : Form
             used += _overview.Columns[i].Width;
         }
 
-        int target = Math.Max(220, _overview.ClientSize.Width - used - 4);
+        int target = Math.Max(180, _overview.ClientSize.Width - used - 4);
         if (_overview.Columns[ColumnPath].Width != target)
         {
             _overview.Columns[ColumnPath].Width = target;
         }
     }
 
-    private static void ApplyOverviewStateStyle(ListViewItem.ListViewSubItem subItem, bool running)
+    private static string FormatSessionState(SimulatorSession session)
     {
-        Color back = running ? UiTheme.Colors.Ready.Back : UiTheme.Colors.Panel;
-        Color fore = running ? UiTheme.Colors.Ready.Fore : UiTheme.Colors.Muted;
+        if (session.IsRunning)
+        {
+            return "● 运行中";
+        }
+
+        return string.IsNullOrWhiteSpace(session.LastStartError)
+            ? "● 已停止"
+            : "● 端口异常";
+    }
+
+    private static void ApplyOverviewStateStyle(ListViewItem.ListViewSubItem subItem, SimulatorSession session)
+    {
+        Color back;
+        Color fore;
+
+        if (session.IsRunning)
+        {
+            back = UiTheme.Colors.Ready.Back;
+            fore = UiTheme.Colors.Ready.Fore;
+        }
+        else if (!string.IsNullOrWhiteSpace(session.LastStartError))
+        {
+            back = UiTheme.Colors.Error.Back;
+            fore = UiTheme.Colors.Error.Fore;
+        }
+        else
+        {
+            back = UiTheme.Colors.Panel;
+            fore = UiTheme.Colors.Muted;
+        }
 
         if (subItem.BackColor != back)
         {
@@ -573,6 +658,62 @@ internal sealed class MainForm : Form
         {
             subItem.ForeColor = fore;
         }
+    }
+
+    private static void ApplyInteractionStyle(ListViewItem.ListViewSubItem subItem, InteractionLinkState state)
+    {
+        Color back;
+        Color fore;
+
+        switch (state)
+        {
+            case InteractionLinkState.Linked:
+                back = UiTheme.Colors.Ready.Back;
+                fore = UiTheme.Colors.Ready.Fore;
+                break;
+            case InteractionLinkState.WaitingPeer:
+                back = UiTheme.Colors.Warning.Back;
+                fore = UiTheme.Colors.Warning.Fore;
+                break;
+            default:
+                back = Color.Empty;
+                fore = UiTheme.Colors.Muted;
+                break;
+        }
+
+        if (subItem.BackColor != back)
+        {
+            subItem.BackColor = back;
+        }
+
+        if (subItem.ForeColor != fore)
+        {
+            subItem.ForeColor = fore;
+        }
+    }
+
+    private static string BuildSessionToolTip(SimulatorSession session, InteractionStatusSummary interaction, double rate)
+    {
+        var lines = new List<string>
+        {
+            $"{session.DisplayName}（{session.DeviceSummary}）",
+            $"路径：{Path.GetFullPath(session.Path)}",
+        };
+
+        if (session.ConfiguredEndpoints.Count > 0)
+        {
+            lines.Add($"监听：{string.Join(", ", session.ConfiguredEndpoints)}");
+        }
+
+        lines.Add($"连接：{session.ActiveConnectionCount} · 速率：{rate:F1} msg/s · 累计报文：{session.LogRevision}");
+        lines.Add($"联动：{interaction.Text}（{interaction.Detail}）");
+
+        if (!session.IsRunning && !string.IsNullOrWhiteSpace(session.LastStartError))
+        {
+            lines.Add($"端口异常：{session.LastStartError}");
+        }
+
+        return string.Join(Environment.NewLine, lines);
     }
 
     private void BuildAppearanceMenu()
@@ -629,6 +770,17 @@ internal sealed class MainForm : Form
         }
     }
 
+    private void OnOverviewSelectionChanged(object? sender, EventArgs e)
+    {
+        UpdateToolbarState();
+
+        if (SelectedSession() is { IsRunning: false, LastStartError: { Length: > 0 } error } selected)
+        {
+            string firstLine = error.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? error;
+            SetStatus($"端口异常 [{selected.DisplayName}]：{firstLine}");
+        }
+    }
+
     private void OnOverviewDoubleClick(object? sender, EventArgs e) => OnOpenWindowClick(sender, e);
 
     private void OnOverviewKeyDown(object? sender, KeyEventArgs e)
@@ -669,6 +821,86 @@ internal sealed class MainForm : Form
         finally
         {
             _busy = false;
+        }
+    }
+
+    private async void OnReloadSelectedSessionClick(object? sender, EventArgs e)
+    {
+        if (_busy || SelectedSession() is not SimulatorSession session)
+        {
+            return;
+        }
+
+        _busy = true;
+        try
+        {
+            SetStatus($"正在重新加载：{session.DisplayName} …");
+            ReloadResult result = await session.ReloadAsync().ConfigureAwait(true);
+            RefreshOverview();
+
+            if (!result.Success)
+            {
+                MessageBox.Show(this, result.Failure, "重新加载失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                SetStatus($"重新加载失败：{session.DisplayName}");
+                return;
+            }
+
+            SetStatus($"已重新加载：{session.DisplayName}");
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private void OnEditConfigJsonClick(object? sender, EventArgs e)
+    {
+        if (SelectedSession() is not SimulatorSession session)
+        {
+            return;
+        }
+
+        string fullPath = Path.GetFullPath(session.Path);
+        if (!File.Exists(fullPath))
+        {
+            SetStatus($"配置文件不存在：{fullPath}");
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(fullPath) { UseShellExecute = true });
+            SetStatus($"已打开配置编辑：{session.DisplayName}");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"无法打开配置文件：{ex.Message}");
+        }
+    }
+
+    private void OnCopyEndpointsClick(object? sender, EventArgs e)
+    {
+        if (SelectedSession() is not SimulatorSession session)
+        {
+            return;
+        }
+
+        IReadOnlyList<string> endpoints = session.ConfiguredEndpoints;
+        if (endpoints.Count == 0)
+        {
+            SetStatus("当前配置没有可复制的监听地址");
+            return;
+        }
+
+        string text = string.Join(", ", endpoints);
+        try
+        {
+            Clipboard.SetText(text);
+            SetStatus($"已复制监听地址：{text}");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"复制监听地址失败：{ex.Message}");
         }
     }
 
@@ -840,11 +1072,94 @@ internal sealed class MainForm : Form
             ? _settings.LastOutputPath!
             : Path.Combine("config", "simulator.generated.json");
 
-        using var dialog = new ConfigGeneratorForm(initialCsv, initialOutput);
+        OpenConfigGenerator(initialCsv, initialOutput, autoPreview: false);
+    }
+
+    private void OpenConfigGenerator(string initialCsv, string initialOutput, bool autoPreview)
+    {
+        using var dialog = new ConfigGeneratorForm(initialCsv, initialOutput, autoPreview);
 
         dialog.ConfigGenerated += OnConfigGenerated;
         dialog.ShowDialog(this);
     }
+
+    private void OnFileDragEnter(object? sender, DragEventArgs e)
+    {
+        if (_busy || e.Data is null || !e.Data.GetDataPresent(DataFormats.FileDrop))
+        {
+            e.Effect = DragDropEffects.None;
+            return;
+        }
+
+        string[]? files = e.Data.GetData(DataFormats.FileDrop) as string[];
+        bool supported = files is { Length: > 0 } && files.Any(IsSupportedDropFile);
+        e.Effect = supported ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
+    private void OnFileDragDrop(object? sender, DragEventArgs e)
+    {
+        if (_busy || e.Data is null || e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0)
+        {
+            return;
+        }
+
+        string[] jsonFiles = files
+            .Where(static path => File.Exists(path) && path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        string[] tableFiles = files
+            .Where(static path => File.Exists(path)
+                && (path.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)
+                    || path.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase)))
+            .ToArray();
+
+        if (jsonFiles.Length > 0)
+        {
+            List<SimulatorSession> newlyAdded = [];
+            foreach (string path in jsonFiles)
+            {
+                if (TryAddConfiguration(path, out SimulatorSession? added) && added is not null)
+                {
+                    newlyAdded.Add(added);
+                }
+            }
+
+            if (newlyAdded.Count > 0)
+            {
+                SaveOpenConfigs();
+                RebuildOverview();
+                foreach (SimulatorSession session in newlyAdded)
+                {
+                    WarnIfUnbindableAddresses(session.Result.Config, session.DisplayName);
+                }
+
+                if (newlyAdded.Count == 1)
+                {
+                    OpenSessionWindow(newlyAdded[0]);
+                }
+                else
+                {
+                    SetStatus($"已拖入并加载 {newlyAdded.Count} 份配置");
+                }
+            }
+
+            return;
+        }
+
+        if (tableFiles.Length > 0)
+        {
+            string sourcePath = tableFiles[0];
+            string defaultOutput = Path.Combine(
+                Path.GetDirectoryName(Path.GetFullPath(sourcePath)) ?? "config",
+                Path.GetFileNameWithoutExtension(sourcePath) + ".simulator.json");
+            OpenConfigGenerator(sourcePath, defaultOutput, autoPreview: true);
+        }
+    }
+
+    private static bool IsSupportedDropFile(string path)
+        => File.Exists(path)
+            && (path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase));
 
     private void OnManageProtocolsClick(object? sender, EventArgs e)
     {

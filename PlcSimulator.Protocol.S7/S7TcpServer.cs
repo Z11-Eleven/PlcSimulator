@@ -23,6 +23,7 @@ public sealed class S7TcpServer : IProtocolServer
     private readonly ConcurrentDictionary<string, int> _connections = new();
     private CancellationTokenSource? _cts;
     private long _sequence;
+    private int _activeConnections;
 
     public S7TcpServer(IEnumerable<S7DeviceEndpoint> endpoints, int maxConnectionsPerIp = 8,
         bool recordRawFrames = true, IFrameLog? frameLog = null)
@@ -35,6 +36,7 @@ public sealed class S7TcpServer : IProtocolServer
 
     public string ProtocolName => "S7";
     public bool IsRunning => _cts is not null;
+    public int ActiveConnectionCount => Math.Max(0, Volatile.Read(ref _activeConnections));
     public IReadOnlyList<IPEndPoint> Endpoints => _listeners.Select(l => (IPEndPoint)l.LocalEndpoint).ToArray();
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
@@ -121,6 +123,7 @@ public sealed class S7TcpServer : IProtocolServer
                 continue;
             }
             long id = Interlocked.Increment(ref _sequence);
+            Interlocked.Increment(ref _activeConnections);
             Task task = ServeAsync(client, endpoint, ip, id, token);
             _clientTasks[id] = task;
             _ = task.ContinueWith(_ => _clientTasks.TryRemove(id, out Task? removed),
@@ -198,7 +201,8 @@ public sealed class S7TcpServer : IProtocolServer
             }
             finally
             {
-                _connections.AddOrUpdate(ip, 0, (_, value) => value - 1);
+                Interlocked.Decrement(ref _activeConnections);
+                _connections.AddOrUpdate(ip, 0, (_, value) => Math.Max(0, value - 1));
             }
         }
     }

@@ -93,15 +93,24 @@ public static class ConfigBuilder
         ConveyorS7StationConfig? S7);
 
     public static SimulatorConfig Build(ImportTable table, ImportOptions options, out List<string> notes)
+        => BuildInternal(table, options, out notes, out _);
+
+    internal static SimulatorConfig BuildInternal(
+        ImportTable table,
+        ImportOptions options,
+        out List<string> notes,
+        out ImportSkippedSummary skipped)
     {
         if (options.DeviceKind == ImportDeviceKind.Srm)
         {
-            return SrmConfigBuilder.Build(table, options, out notes);
+            return SrmConfigBuilder.BuildInternal(table, options, out notes, out skipped);
         }
         if (options.ConveyorTransport is not ("Modbus" or "S7"))
         { throw new InvalidDataException("输送机通讯方式只能为 Modbus 或 S7。"); }
         bool s7 = options.ConveyorTransport == "S7";
         notes = [];
+        List<string> skippedReasons = [];
+        int skippedCount = 0;
 
         int iStationNo = table.IndexOf("stationno");
         int iName = table.IndexOf("itemname");
@@ -131,6 +140,7 @@ public static class ConfigBuilder
         }
 
         List<Row> rows = [];
+        int skippedBlank = 0;
         int skippedBelongZero = 0;
         int skippedNoStationNo = 0;
         Dictionary<string, int> skippedNonConveyor = new(StringComparer.OrdinalIgnoreCase);
@@ -139,6 +149,7 @@ public static class ConfigBuilder
         {
             if (raw.Length == 0 || raw.All(string.IsNullOrWhiteSpace))
             {
+                skippedBlank++;
                 continue;
             }
 
@@ -196,6 +207,12 @@ public static class ConfigBuilder
                 parseAsStationS7 ? ParseS7(stationNo, objectsRaw, valueRaw, signalRaw) : null));
         }
 
+        if (skippedBlank > 0)
+        {
+            skippedCount += skippedBlank;
+            skippedReasons.Add($"空白行 {skippedBlank} 条");
+        }
+
         if (skippedNonConveyor.Count > 0)
         {
             int totalSkipped = skippedNonConveyor.Values.Sum();
@@ -204,18 +221,29 @@ public static class ConfigBuilder
                 skippedNonConveyor
                     .OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
                     .Select(static kv => $"{kv.Key} {kv.Value} 条"));
-            notes.Add($"跳过非输送机设备行 {totalSkipped} 条（{breakdown}；输送机配置仅导入 Convery/Conveyor）。");
+            string reason = $"跳过非输送机设备行 {totalSkipped} 条（{breakdown}；输送机配置仅导入 Convery/Conveyor）。";
+            notes.Add(reason);
+            skippedCount += totalSkipped;
+            skippedReasons.Add(reason);
         }
 
         if (skippedBelongZero > 0)
         {
-            notes.Add($"跳过 belong=0 的行 {skippedBelongZero} 条（WCS 不仿真这些站台）。");
+            string reason = $"跳过 belong=0 的行 {skippedBelongZero} 条（WCS 不仿真这些站台）。";
+            notes.Add(reason);
+            skippedCount += skippedBelongZero;
+            skippedReasons.Add(reason);
         }
 
         if (skippedNoStationNo > 0)
         {
-            notes.Add($"跳过 stationno 为空的行 {skippedNoStationNo} 条。");
+            string reason = $"跳过 stationno 为空的行 {skippedNoStationNo} 条。";
+            notes.Add(reason);
+            skippedCount += skippedNoStationNo;
+            skippedReasons.Add(reason);
         }
+
+        skipped = new ImportSkippedSummary(skippedCount, skippedReasons);
 
         if (rows.Count == 0 && skippedNonConveyor.Count > 0)
         {

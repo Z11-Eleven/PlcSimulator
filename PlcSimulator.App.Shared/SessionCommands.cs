@@ -38,6 +38,7 @@ public static class SessionCommands
         try
         {
             await session.StopAsync().ConfigureAwait(true);
+            session.ClearStartError();
             report($"已停止：{session.DisplayName}");
             return true;
         }

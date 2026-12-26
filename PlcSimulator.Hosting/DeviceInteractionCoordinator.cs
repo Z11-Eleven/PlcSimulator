@@ -1,8 +1,23 @@
 using System.Collections.Concurrent;
 using PlcSimulator.Core.Interactions;
+using PlcSimulator.Devices.Srm;
 using PlcSimulator.Devices.Stations;
 
 namespace PlcSimulator.Hosting;
+
+/// <summary>宿主的跨配置设备联动状态。</summary>
+public enum InteractionLinkState
+{
+    Disabled,
+    WaitingPeer,
+    Linked,
+}
+
+/// <summary>供主窗口与状态栏展示的只读联动状态摘要。</summary>
+public readonly record struct InteractionStatusSummary(
+    InteractionLinkState State,
+    string Text,
+    string Detail);
 
 /// <summary>同一进程内各宿主共享的交接路由，不持有协议或窗口依赖。</summary>
 public sealed class DeviceInteractionCoordinator
@@ -16,12 +31,179 @@ public sealed class DeviceInteractionCoordinator
         return endpoint;
     }
 
+    internal InteractionStatusSummary EvaluateStatus(SimulatorHost host)
+    {
+        List<SrmDeviceRuntime> interactiveSrms = host.SrmDevices
+            .Where(static d => d.Options.Interaction.Enabled)
+            .ToList();
+
+        if (interactiveSrms.Count > 0)
+        {
+            return EvaluateSrmHostStatus(host, interactiveSrms);
+        }
+
+        if (host.Devices.Count > 0)
+        {
+            return EvaluateConveyorHostStatus(host);
+        }
+
+        return new InteractionStatusSummary(InteractionLinkState.Disabled, "未启用", "当前配置未启用设备联动");
+    }
+
+    private InteractionStatusSummary EvaluateSrmHostStatus(SimulatorHost host, List<SrmDeviceRuntime> interactiveSrms)
+    {
+        HashSet<string> expectedStations = CollectExpectedStations(interactiveSrms);
+        if (expectedStations.Count == 0)
+        {
+            return new InteractionStatusSummary(
+                InteractionLinkState.WaitingPeer,
+                "已启用(待匹配)",
+                "已启用联动，但未配置有效交接站台（需动作点 > 1）");
+        }
+
+        Endpoint[] runningHosts = _hosts.Values
+            .Where(static e => e.Host.IsRunning && e.Host.Engine.IsRunning)
+            .ToArray();
+
+        if (!host.IsRunning || !host.Engine.IsRunning)
+        {
+            return new InteractionStatusSummary(
+                InteractionLinkState.WaitingPeer,
+                "已启用(待匹配)",
+                $"当前堆垛机未运行，等待启动并匹配 {expectedStations.Count} 个交接站台");
+        }
+
+        int matched = 0;
+        int duplicate = 0;
+        foreach (string stationNo in expectedStations)
+        {
+            int hits = runningHosts.Count(e => e.Host.Engine.Find(stationNo) is not null);
+            if (hits == 1)
+            {
+                matched++;
+            }
+            else if (hits > 1)
+            {
+                duplicate++;
+            }
+        }
+
+        if (duplicate > 0)
+        {
+            return new InteractionStatusSummary(
+                InteractionLinkState.WaitingPeer,
+                "已启用(待匹配)",
+                $"存在 {duplicate} 个交接站台在多个运行中的输送机配置里重复");
+        }
+
+        if (matched > 0)
+        {
+            return new InteractionStatusSummary(
+                InteractionLinkState.Linked,
+                "已联动",
+                $"已匹配运行中输送机站台 {matched}/{expectedStations.Count} 个");
+        }
+
+        return new InteractionStatusSummary(
+            InteractionLinkState.WaitingPeer,
+            "已启用(待匹配)",
+            $"等待对应的输送机配置启动（需匹配 {expectedStations.Count} 个交接站台）");
+    }
+
+    private InteractionStatusSummary EvaluateConveyorHostStatus(SimulatorHost host)
+    {
+        List<Endpoint> peerSrmEndpoints = _hosts.Values
+            .Where(e => e.Host.SrmDevices.Any(static d => d.Options.Interaction.Enabled))
+            .ToList();
+
+        if (peerSrmEndpoints.Count == 0)
+        {
+            return new InteractionStatusSummary(InteractionLinkState.Disabled, "未启用", "当前没有启用联动的堆垛机配置");
+        }
+
+        HashSet<string> referencedStations = new(StringComparer.Ordinal);
+        bool anyRunningPeer = false;
+
+        foreach (Endpoint peer in peerSrmEndpoints)
+        {
+            HashSet<string> peerStations = CollectExpectedStations(
+                peer.Host.SrmDevices.Where(static d => d.Options.Interaction.Enabled));
+
+            bool intersects = false;
+            foreach (string stationNo in peerStations)
+            {
+                if (host.Engine.Find(stationNo) is not null)
+                {
+                    referencedStations.Add(stationNo);
+                    intersects = true;
+                }
+            }
+
+            if (intersects && peer.Host.IsRunning && peer.Host.Engine.IsRunning)
+            {
+                anyRunningPeer = true;
+            }
+        }
+
+        if (referencedStations.Count == 0)
+        {
+            return new InteractionStatusSummary(InteractionLinkState.Disabled, "未启用", "堆垛机未映射本输送机的站台");
+        }
+
+        if (!host.IsRunning || !host.Engine.IsRunning || !anyRunningPeer)
+        {
+            return new InteractionStatusSummary(
+                InteractionLinkState.WaitingPeer,
+                "已启用(待匹配)",
+                $"已关联 {referencedStations.Count} 个堆垛机交接站台，等待双方均启动");
+        }
+
+        Endpoint[] runningHosts = _hosts.Values
+            .Where(static e => e.Host.IsRunning && e.Host.Engine.IsRunning)
+            .ToArray();
+
+        int duplicate = referencedStations.Count(stationNo =>
+            runningHosts.Count(e => e.Host.Engine.Find(stationNo) is not null) > 1);
+
+        if (duplicate > 0)
+        {
+            return new InteractionStatusSummary(
+                InteractionLinkState.WaitingPeer,
+                "已启用(待匹配)",
+                $"有 {duplicate} 个交接站台在多个运行配置中重复");
+        }
+
+        return new InteractionStatusSummary(
+            InteractionLinkState.Linked,
+            "已联动",
+            $"已与运行中的堆垛机联动（{referencedStations.Count} 个交接站台）");
+    }
+
+    private static HashSet<string> CollectExpectedStations(IEnumerable<SrmDeviceRuntime> srms)
+    {
+        HashSet<string> result = new(StringComparer.Ordinal);
+        foreach (SrmDeviceRuntime srm in srms)
+        {
+            foreach (string stationNo in srm.Options.PickStations.Concat(srm.Options.PutStations))
+            {
+                if (srm.Options.StationPoints.TryGetValue(stationNo, out int point) && point > 1)
+                {
+                    result.Add(stationNo);
+                }
+            }
+        }
+
+        return result;
+    }
+
     internal sealed class Endpoint(DeviceInteractionCoordinator owner, SimulatorHost host)
         : IDeviceInteractionGateway, IDisposable
     {
         private readonly ConcurrentDictionary<Guid, HandoffTicket> _tickets = new();
         public Guid Id { get; } = Guid.NewGuid();
         public SimulatorHost Host { get; } = host;
+
+        public InteractionStatusSummary GetStatus() => owner.EvaluateStatus(Host);
 
         public HandoffTicket Request(DeviceHandoffRequest request)
             => _tickets.GetOrAdd(request.ActionId, _ => new HandoffTicket(request));

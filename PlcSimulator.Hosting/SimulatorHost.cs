@@ -61,6 +61,18 @@ public sealed class SimulatorHost : IAsyncDisposable
 
     public bool IsRunning => _servers.Count > 0;
 
+    /// <summary>当前所有协议服务端上的活跃客户端连接总数。</summary>
+    public int ActiveConnectionCount => _servers.Sum(static s => s.ActiveConnectionCount);
+
+    /// <summary>配置推导出的监听地址列表（即使未启动也可查看）。</summary>
+    public IReadOnlyList<string> ConfiguredEndpoints => BuildConfiguredEndpoints();
+
+    /// <summary>供主窗口总览显示的简洁监听地址摘要。</summary>
+    public string ConfiguredEndpointSummary => FormatEndpointSummary(ConfiguredEndpoints);
+
+    /// <summary>当前宿主与同进程其他宿主的设备联动状态摘要。</summary>
+    public InteractionStatusSummary GetInteractionStatus() => _interaction.GetStatus();
+
     public static SimulatorHost Create(SimulatorConfig config, IFrameLog? frameLog = null, string? configBaseDir = null,
         DeviceInteractionCoordinator? coordinator = null)
     {
@@ -336,6 +348,116 @@ public sealed class SimulatorHost : IAsyncDisposable
         {
             Engine.Enqueue(machine.Reset);
         }
+    }
+
+    private List<string> BuildConfiguredEndpoints()
+    {
+        if (_servers.Count > 0)
+        {
+            return [.. Endpoints.Select(static ep => $"{ep.Address}:{ep.Port}").Distinct(StringComparer.Ordinal)];
+        }
+
+        List<string> endpoints = [];
+        HashSet<string> seen = new(StringComparer.Ordinal);
+
+        void Add(string ip, int port)
+        {
+            string entry = $"{ip}:{port}";
+            if (seen.Add(entry))
+            {
+                endpoints.Add(entry);
+            }
+        }
+
+        foreach (ListenEndpointConfig listen in _config.Server.Listen)
+        {
+            if (!listen.Enabled || string.IsNullOrWhiteSpace(listen.Ip))
+            {
+                continue;
+            }
+
+            bool anyAddress = string.Equals(listen.Ip.Trim(), "0.0.0.0", StringComparison.Ordinal);
+            bool hasModbusDevice = _devices.Any(d =>
+                    d.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase)
+                    && (anyAddress || string.Equals(d.Config.Ip, listen.Ip, StringComparison.OrdinalIgnoreCase)))
+                || _srmDevices.Any(d =>
+                    d.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase)
+                    && (anyAddress || string.Equals(d.Config.Ip, listen.Ip, StringComparison.OrdinalIgnoreCase)));
+
+            if (hasModbusDevice)
+            {
+                Add(listen.Ip.Trim(), listen.Port);
+            }
+        }
+
+        foreach (SrmDeviceRuntime device in _srmDevices)
+        {
+            if (device.Config.Protocol.Equals("Socket", StringComparison.OrdinalIgnoreCase))
+            {
+                Add(device.Config.Ip, device.Ports.Command);
+                Add(device.Config.Ip, device.Ports.Status);
+                Add(device.Config.Ip, device.Ports.Alarm);
+            }
+            else if (device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && device.Config.S7 is { } s7)
+            {
+                Add(device.Config.Ip, s7.Port);
+            }
+        }
+
+        foreach (DeviceRuntime device in _devices)
+        {
+            if (!device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (device.Config.S7Conveyor is { } s7Conveyor)
+            {
+                Add(device.Config.Ip, s7Conveyor.Port);
+            }
+            else if (device.Config.S7 is { } s7)
+            {
+                Add(device.Config.Ip, s7.Port);
+            }
+        }
+
+        return endpoints;
+    }
+
+    private static string FormatEndpointSummary(IReadOnlyList<string> endpoints)
+    {
+        if (endpoints.Count == 0)
+        {
+            return "—";
+        }
+
+        // 同一 IP 下多个端口（如 Socket 2000/4000/6000）紧凑合并为 ip:p1/p2/p3。
+        List<string> grouped = [];
+        foreach (IGrouping<string, string> group in endpoints.GroupBy(static ep =>
+        {
+            int idx = ep.LastIndexOf(':');
+            return idx > 0 ? ep[..idx] : ep;
+        }, StringComparer.Ordinal))
+        {
+            string[] ports = group
+                .Select(static ep =>
+                {
+                    int idx = ep.LastIndexOf(':');
+                    return idx > 0 ? ep[(idx + 1)..] : string.Empty;
+                })
+                .Where(static p => p.Length > 0)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+
+            grouped.Add(ports.Length > 0 ? $"{group.Key}:{string.Join('/', ports)}" : group.Key);
+        }
+
+        if (grouped.Count <= 2)
+        {
+            return string.Join(", ", grouped);
+        }
+
+        return $"{grouped[0]}, {grouped[1]} 等 {grouped.Count} 处";
     }
 
     private void Build()

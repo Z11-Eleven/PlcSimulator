@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Frames;
 using PlcSimulator.Hosting;
@@ -44,7 +45,9 @@ public sealed class SimulatorSession : IAsyncDisposable
 
     private readonly Lock _gate = new();
     private readonly Lock _logLock = new();
+    private readonly Lock _rateLock = new();
     private readonly Queue<string> _logHistory = new();
+    private readonly Queue<(long Timestamp, long TotalWritten)> _rateSamples = new();
 
     /// <summary>启停与重载的串行链：并发调用依次排队。</summary>
     private Task _transition = Task.CompletedTask;
@@ -54,6 +57,7 @@ public sealed class SimulatorSession : IAsyncDisposable
 
     private SimulatorHost _host;
     private readonly DeviceInteractionCoordinator? _coordinator;
+    private string? _lastStartError;
 
     public SimulatorSession(string path, ConfigLoadResult result, DeviceInteractionCoordinator? coordinator = null)
     {
@@ -78,8 +82,60 @@ public sealed class SimulatorSession : IAsyncDisposable
 
     public bool IsRunning => _host.IsRunning;
 
+    /// <summary>最近一次启动失败的原因；启动成功、主动停止或重载成功后清零。</summary>
+    public string? LastStartError
+    {
+        get => Volatile.Read(ref _lastStartError);
+        private set => Volatile.Write(ref _lastStartError, value);
+    }
+
+    public int ActiveConnectionCount => _host.ActiveConnectionCount;
+
+    public IReadOnlyList<string> ConfiguredEndpoints => _host.ConfiguredEndpoints;
+
+    public string ConfiguredEndpointSummary => _host.ConfiguredEndpointSummary;
+
+    public InteractionStatusSummary InteractionStatus => _host.GetInteractionStatus();
+
     /// <summary>报文计数，主窗口总览列用。</summary>
     public long LogRevision => FrameLog.TotalWritten;
+
+    /// <summary>按 2 秒滑动窗口采样当前报文速率（msg/s）。</summary>
+    public double SampleFramesPerSecond()
+    {
+        long now = Stopwatch.GetTimestamp();
+        long total = FrameLog.TotalWritten;
+
+        lock (_rateLock)
+        {
+            _rateSamples.Enqueue((now, total));
+
+            double windowSeconds = 2.0;
+            while (_rateSamples.Count > 2
+                && Stopwatch.GetElapsedTime(_rateSamples.Peek().Timestamp, now).TotalSeconds > windowSeconds)
+            {
+                _rateSamples.Dequeue();
+            }
+
+            if (_rateSamples.Count < 2)
+            {
+                return 0.0;
+            }
+
+            (long oldestTs, long oldestTotal) = _rateSamples.Peek();
+            double elapsed = Stopwatch.GetElapsedTime(oldestTs, now).TotalSeconds;
+            if (elapsed <= 0.05)
+            {
+                return 0.0;
+            }
+
+            long delta = Math.Max(0, total - oldestTotal);
+            return delta / elapsed;
+        }
+    }
+
+    /// <summary>清除最近一次启动失败状态（用户主动停止时调用）。</summary>
+    public void ClearStartError() => LastStartError = null;
 
     /// <summary>宿主换新之后触发（重载）。窗口据此重新绑定视图。</summary>
     public event EventHandler? Reloaded;
@@ -124,7 +180,27 @@ public sealed class SimulatorSession : IAsyncDisposable
     /// <summary>悬停提示：完整路径 + 这份配置里有几台什么设备。</summary>
     public string ToolTip => $"{System.IO.Path.GetFullPath(Path)}\n{DeviceSummary}";
 
-    public Task StartAsync() => RunExclusive(() => _host.IsRunning ? Task.CompletedTask : _host.StartAsync());
+    public Task StartAsync() => RunExclusive(StartCoreAsync);
+
+    private async Task StartCoreAsync()
+    {
+        if (_host.IsRunning)
+        {
+            LastStartError = null;
+            return;
+        }
+
+        try
+        {
+            await _host.StartAsync().ConfigureAwait(false);
+            LastStartError = null;
+        }
+        catch (Exception ex)
+        {
+            LastStartError = ex.Message;
+            throw;
+        }
+    }
 
     /// <summary>
     /// 停止。幂等：主窗口关闭与子窗口关闭都会走到这里，同一时刻只会有一次真正在停。
@@ -193,10 +269,22 @@ public sealed class SimulatorSession : IAsyncDisposable
 
         Result = result;
         _host = CreateHost(result);
+        LastStartError = null;
 
         if (wasRunning)
         {
-            await _host.StartAsync().ConfigureAwait(false);
+            try
+            {
+                await _host.StartAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                LastStartError = ex.Message;
+                await _host.StopAsync().ConfigureAwait(false);
+                AppendLog($"配置已重新加载但重启失败：{ex.Message}");
+                Reloaded?.Invoke(this, EventArgs.Empty);
+                return ReloadResult.Fail($"配置已重新加载，但重启服务失败：\n{ex.Message}");
+            }
         }
 
         AppendLog($"配置已重新加载：{DisplayName}");

@@ -10,8 +10,18 @@ namespace PlcSimulator.Import;
 public static class SrmConfigBuilder
 {
     public static SimulatorConfig Build(ImportTable table, ImportOptions options, out List<string> notes)
+        => BuildInternal(table, options, out notes, out _);
+
+    internal static SimulatorConfig BuildInternal(
+        ImportTable table,
+        ImportOptions options,
+        out List<string> notes,
+        out ImportSkippedSummary skipped)
     {
         notes = [];
+        List<string> skippedReasons = [];
+        int skippedCount = 0;
+        skipped = new ImportSkippedSummary(0, skippedReasons);
         if (options.SrmTransport is not ("Socket" or "S7" or "Modbus"))
         {
             throw new InvalidDataException("堆垛机通讯方式只能选择 Socket、S7 或 Modbus。");
@@ -37,8 +47,15 @@ public static class SrmConfigBuilder
 
         string Cell(string[] row, string column) => Normalize(ImportTable.Cell(row, table.IndexOf(column)));
         List<string[]> rows = [];
-        foreach (string[] row in table.Rows.Where(r => r.Any(v => !string.IsNullOrWhiteSpace(v))))
+        int skippedBlank = 0;
+        foreach (string[] row in table.Rows)
         {
+            if (row.Length == 0 || row.All(string.IsNullOrWhiteSpace))
+            {
+                skippedBlank++;
+                continue;
+            }
+
             string protocol = Cell(row, "protocoltype");
             if (protocol.Equals("SRM", StringComparison.OrdinalIgnoreCase)
                 || (protocol.Contains("NTI", StringComparison.OrdinalIgnoreCase)
@@ -52,9 +69,18 @@ public static class SrmConfigBuilder
             }
             else
             {
-                notes.Add($"跳过设备 {Cell(row, "equipmentnum")}：协议 {protocol} 不属于已支持的 NTI Socket / S7 堆垛机。");
+                string reason = $"跳过设备 {Cell(row, "equipmentnum")}：协议 {protocol} 不属于已支持的 NTI Socket / S7 堆垛机。";
+                notes.Add(reason);
+                skippedCount++;
+                skippedReasons.Add(reason);
             }
         }
+        if (skippedBlank > 0)
+        {
+            skippedCount += skippedBlank;
+            skippedReasons.Add($"空白行 {skippedBlank} 条");
+        }
+        skipped = new ImportSkippedSummary(skippedCount, skippedReasons);
         if (rows.Count == 0)
         {
             throw new InvalidDataException("导出文件中没有可生成的 NTI Socket / S7 堆垛机。");

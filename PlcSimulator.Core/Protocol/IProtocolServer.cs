@@ -14,6 +14,9 @@ public interface IProtocolServer : IAsyncDisposable
 
     bool IsRunning { get; }
 
+    /// <summary>当前活跃的客户端连接数。</summary>
+    int ActiveConnectionCount => 0;
+
     Task StartAsync(CancellationToken cancellationToken = default);
 
     Task StopAsync();

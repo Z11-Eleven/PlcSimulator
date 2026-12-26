@@ -29,6 +29,7 @@ public sealed class SocketTcpServer : IProtocolServer
     private readonly List<Task> _backgroundTasks = [];
     private CancellationTokenSource? _cts;
     private long _connectionCounter;
+    private int _activeConnections;
 
     public SocketTcpServer(
         IEnumerable<SocketDeviceEndpoint> endpoints,
@@ -50,6 +51,8 @@ public sealed class SocketTcpServer : IProtocolServer
     public IReadOnlyList<IPEndPoint> Endpoints { get; }
 
     public bool IsRunning => _cts is not null;
+
+    public int ActiveConnectionCount => Math.Max(0, Volatile.Read(ref _activeConnections));
 
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -166,6 +169,7 @@ public sealed class SocketTcpServer : IProtocolServer
             }
 
             string connectionId = $"#{Interlocked.Increment(ref _connectionCounter)}";
+            Interlocked.Increment(ref _activeConnections);
             _ = Task.Run(
                 () => HandleConnectionAsync(client, context, connectionId, remoteIp, cancellationToken),
                 CancellationToken.None);
@@ -237,6 +241,7 @@ public sealed class SocketTcpServer : IProtocolServer
         }
         finally
         {
+            Interlocked.Decrement(ref _activeConnections);
             context.ConnectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
         }
     }

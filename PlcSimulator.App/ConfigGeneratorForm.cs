@@ -16,21 +16,26 @@ internal sealed class ConfigGeneratorForm : Form
 {
     private readonly ConfigImportView _view = new();
 
-    public ConfigGeneratorForm(string csvPath, string outputPath)
+    public ConfigGeneratorForm(string csvPath, string outputPath, bool autoPreview = false)
     {
         Text = "配置生成";
         Font = UiTheme.UiFont;
-        MinimumSize = new Size(780, 560);
-        Size = new Size(940, 700);
+        MinimumSize = new Size(860, 620);
+        Size = new Size(1000, 760);
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
 
         _view.Dock = DockStyle.Fill;
-        _view.PrefillPaths(csvPath, outputPath);
+        _view.PrefillPaths(csvPath, outputPath, autoDetectDeviceKind: autoPreview);
 
         Controls.Add(_view);
         ApplyTheme();
         UiTheme.Changed += OnThemeChanged;
+
+        if (autoPreview || (!string.IsNullOrWhiteSpace(csvPath) && File.Exists(csvPath)))
+        {
+            Shown += (_, _) => _view.TriggerPreviewNow();
+        }
     }
 
     protected override void OnHandleCreated(EventArgs e)

@@ -45,6 +45,7 @@ public sealed class ModbusTcpServer : IProtocolServer
     private readonly List<Task> _backgroundTasks = [];
     private CancellationTokenSource? _cts;
     private long _connectionCounter;
+    private int _activeConnections;
 
     public ModbusTcpServer(
         IEnumerable<ModbusEndpointOptions> endpoints,
@@ -64,6 +65,8 @@ public sealed class ModbusTcpServer : IProtocolServer
     public IReadOnlyList<IPEndPoint> Endpoints { get; }
 
     public bool IsRunning => _cts is not null;
+
+    public int ActiveConnectionCount => Math.Max(0, Volatile.Read(ref _activeConnections));
 
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -180,6 +183,7 @@ public sealed class ModbusTcpServer : IProtocolServer
             }
 
             string connectionId = $"#{Interlocked.Increment(ref _connectionCounter)}";
+            Interlocked.Increment(ref _activeConnections);
             _ = Task.Run(
                 () => HandleConnectionAsync(client, context, connectionId, remoteIp, cancellationToken),
                 CancellationToken.None);
@@ -283,6 +287,7 @@ public sealed class ModbusTcpServer : IProtocolServer
         }
         finally
         {
+            Interlocked.Decrement(ref _activeConnections);
             _connectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
         }
     }

@@ -124,7 +124,10 @@ public sealed class ThemedListView : ListView
         }
         else
         {
-            DrawText(e.Graphics, e.SubItem.Text, cellBounds, Font, foreColor, e.Header?.TextAlign);
+            Font cellFont = !e.Item.UseItemStyleForSubItems && e.SubItem.Font is not null
+                ? e.SubItem.Font
+                : Font;
+            DrawText(e.Graphics, e.SubItem.Text, cellBounds, cellFont, foreColor, e.Header?.TextAlign);
         }
 
         if (e.ColumnIndex == 0 && e.Item.Focused && Focused && ShowFocusCues)
