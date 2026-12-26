@@ -21,6 +21,8 @@ internal sealed class ConfigImportView : UserControl
     private const int BrowseWidth = 84;
     private const int Gap = 8;
     private const int RowHeight = 32;
+    private const int ValueUnitByteIndex = 0;
+    private const int ValueUnitRegisterIndex = 1;
 
     private readonly Panel _form = new() { Dock = DockStyle.Top };
     private readonly TextBox _log = new();
@@ -28,16 +30,16 @@ internal sealed class ConfigImportView : UserControl
     private readonly ComboBox _kind = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly Label _transportLabel = new() { Text = "通讯方式", AutoSize = true };
     private readonly ComboBox _transport = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly CheckBox _loopback = new() { Text = "每台使用独立回环 IP", AutoSize = true, Checked = true };
+    private readonly CheckBox _loopback = new() { Text = "每台使用独立回环 IP", AutoSize = true, Checked = false };
     private readonly CheckBox _interaction = new() { Text = "启用设备交互（等待输送机交接）", AutoSize = true };
     private readonly Label _loopbackStartLabel = new() { Text = "起始回环 IP", AutoSize = true };
     private readonly TextBox _loopbackStart = new() { Text = "127.0.0.1" };
     private readonly Label _travelLabel = new() { Text = "行走延时 (ms)", AutoSize = true };
     private readonly NumericUpDown _travel = new() { Minimum = 0, Maximum = 600_000, Value = 1000 };
     private readonly Label _commandDbLabel = new() { Text = "指令 DB", AutoSize = true };
-    private readonly NumericUpDown _commandDb = new() { Minimum = 1, Maximum = 65535, Value = 60 };
+    private readonly TextBox _commandDb = new() { PlaceholderText = "留空取表/60" };
     private readonly Label _statusDbLabel = new() { Text = "状态 DB", AutoSize = true };
-    private readonly NumericUpDown _statusDb = new() { Minimum = 1, Maximum = 65535, Value = 61 };
+    private readonly TextBox _statusDb = new() { PlaceholderText = "留空取表/61" };
     private readonly Label _alarmDbLabel = new() { Text = "报警 DB", AutoSize = true };
     private readonly NumericUpDown _alarmDb = new() { Minimum = 1, Maximum = 65535, Value = 70 };
     private readonly Label _payloadLabel = new() { Text = "指令布局", AutoSize = true };
@@ -83,17 +85,18 @@ internal sealed class ConfigImportView : UserControl
 
     private bool _layingOut;
     private bool _previousSrm;
-    private string _previousTransport = "Socket";
+    private string _previousTransport = string.Empty;
 
     public ConfigImportView()
     {
         Dock = DockStyle.Fill;
         _kind.Items.AddRange(["输送机", "堆垛机"]);
         _kind.SelectedIndex = 0;
-        _transport.Items.AddRange(["Socket", "S7"]);
+        _transport.Items.AddRange(["S7", "Modbus"]);
         _transport.SelectedIndex = 0;
         _payload.Items.AddRange(["26 字节（负载偏移 2）", "23 字节（负载偏移 0）"]);
         _payload.SelectedIndex = 0;
+        _ipOverride.PlaceholderText = "留空使用导出表地址";
 
         _log.Multiline = true;
         _log.ReadOnly = true;
@@ -105,8 +108,8 @@ internal sealed class ConfigImportView : UserControl
         _protocolType.Items.AddRange(["NTI", "CATL"]);
         _protocolType.SelectedIndex = 0;
 
-        _valueUnit.Items.AddRange(["寄存器（默认）", "字节"]);
-        _valueUnit.SelectedIndex = 0;
+        _valueUnit.Items.AddRange(["字节（默认）", "寄存器"]);
+        _valueUnit.SelectedIndex = ValueUnitByteIndex;
 
         _browseCsv.Click += OnBrowseCsvClick;
         _browseOutput.Click += OnBrowseOutputClick;
@@ -164,33 +167,46 @@ internal sealed class ConfigImportView : UserControl
 
     private void UpdateDeviceKind()
     {
+        bool kindChanged = IsSrm != _previousSrm;
+        if (kindChanged)
+        {
+            _previousSrm = IsSrm;
+            _transport.Items.Clear();
+            _transport.Items.AddRange(IsSrm ? ["S7", "Socket"] : ["S7", "Modbus"]);
+            _transport.SelectedIndex = 0;
+        }
         _interaction.Visible = IsSrm;
-        bool s7 = IsSrm && _transport.SelectedItem?.ToString() == "S7";
-        foreach (Control control in new Control[] { _transportLabel, _transport, _loopback, _travelLabel, _travel })
+        string transport = _transport.SelectedItem?.ToString() ?? "S7";
+        bool s7 = transport == "S7";
+        _transportLabel.Visible = _transport.Visible = true;
+        foreach (Control control in new Control[] { _loopback, _travelLabel, _travel })
         {
             control.Visible = IsSrm;
         }
         foreach (Control control in new Control[] { _commandDbLabel, _commandDb, _statusDbLabel, _statusDb,
             _alarmDbLabel, _alarmDb, _payloadLabel, _payload, _statusLengthLabel, _statusLength, _alarmLengthLabel, _alarmLength })
         {
-            control.Visible = s7;
+            control.Visible = IsSrm && s7;
         }
         _protocolTypeLabel.Visible = _protocolType.Visible = !IsSrm;
         _unitLabel.Visible = _valueUnit.Visible = !IsSrm;
+        _valueUnit.Enabled = !s7;
+        if (!IsSrm && s7) { _valueUnit.SelectedIndex = ValueUnitByteIndex; }
         _portLabel.Visible = _port.Visible = !IsSrm || s7;
         _ipOverride.Enabled = !IsSrm || !_loopback.Checked;
         _ipLabel.Visible = _ipOverride.Visible = !IsSrm || !_loopback.Checked;
         _loopbackStartLabel.Visible = _loopbackStart.Visible = IsSrm && _loopback.Checked;
-        string transport = _transport.SelectedItem?.ToString() ?? "Socket";
-        if (IsSrm != _previousSrm || transport != _previousTransport)
+        if (kindChanged || transport != _previousTransport)
         {
-            _port.Value = IsSrm ? 102 : 502;
+            _port.Value = s7 || IsSrm ? 102 : 502;
         }
         _previousSrm = IsSrm;
         _previousTransport = transport;
         _hint.Text = IsSrm
-            ? "导入 wcs_equipmentinfo；S7 原数据沿用指令/状态 DB 和长度，报警 DB 使用填写值。"
-            : "导入 wcs_opcitem；设备 IP 覆盖留空时使用 userid。";
+            ? (s7 ? "导入 wcs_equipmentinfo；设备 IP 与指令/状态 DB 留空时默认从导入表读取，勾选回环 IP 可自动分配。"
+                : "NTI Socket：设备 IP 留空时使用 RIPADDR；同一设备的 2000/4000/6000 三行合并为一台堆垛机。")
+            : s7 ? "S7 输送机：按字节解析 objects/value/signaltype 中读、写、扫码、报警四组数据（兼容五项）；留空 IP 默认用 userid。"
+                : "导入 wcs_opcitem；设备 IP 覆盖留空时使用 userid。";
         LayoutForm();
     }
 
@@ -280,9 +296,9 @@ internal sealed class ConfigImportView : UserControl
             {
                 x = Pad;
                 MoveLabel(_commandDbLabel, ref x, y);
-                _commandDb.SetBounds(x, y, 70, 24); x += 88;
+                _commandDb.SetBounds(x, y, 96, 24); x += 112;
                 MoveLabel(_statusDbLabel, ref x, y);
-                _statusDb.SetBounds(x, y, 70, 24); x += 88;
+                _statusDb.SetBounds(x, y, 96, 24); x += 112;
                 MoveLabel(_alarmDbLabel, ref x, y);
                 _alarmDb.SetBounds(x, y, 70, 24);
                 y += RowHeight;
@@ -404,6 +420,13 @@ internal sealed class ConfigImportView : UserControl
             return;
         }
 
+        if (!TryParseOptionalDb(_commandDb.Text, "指令 DB", out int? commandDbOverride)
+            || !TryParseOptionalDb(_statusDb.Text, "状态 DB", out int? statusDbOverride))
+        {
+            return;
+        }
+
+        string transport = _transport.SelectedItem?.ToString() ?? "S7";
         var options = new ImportOptions
         {
             InputPath = csvPath,
@@ -413,18 +436,21 @@ internal sealed class ConfigImportView : UserControl
             ProtocolType = _protocolType.SelectedItem?.ToString() ?? "NTI",
             ActionDelayMs = (int)_delay.Value,
             JitterMs = (int)_jitter.Value,
-            ValueIsRegister = _valueUnit.SelectedIndex == 0,
+            ValueIsRegister = _valueUnit.SelectedIndex == ValueUnitRegisterIndex,
             DeviceKind = IsSrm ? ImportDeviceKind.Srm : ImportDeviceKind.Conveyor,
-            SrmTransport = _transport.SelectedItem?.ToString() ?? "Socket",
+            SrmTransport = IsSrm ? transport : "S7",
+            ConveyorTransport = IsSrm ? "S7" : transport,
             UseLoopbackIps = IsSrm && _loopback.Checked,
             LoopbackStartIp = _loopbackStart.Text.Trim(),
             TravelDelayMs = (int)_travel.Value,
             EnableDeviceInteraction = IsSrm && _interaction.Checked,
+            SrmCommandDbOverride = commandDbOverride,
+            SrmStatusDbOverride = statusDbOverride,
             S7 = new()
             {
                 Port = (int)_port.Value, CommandPayloadOffset = _payload.SelectedIndex == 0 ? 2 : 0,
-                Command = new() { DbNumber = (int)_commandDb.Value },
-                Status = new() { DbNumber = (int)_statusDb.Value },
+                Command = new() { DbNumber = commandDbOverride ?? 60 },
+                Status = new() { DbNumber = statusDbOverride ?? 61 },
                 Alarm = new() { DbNumber = (int)_alarmDb.Value },
                 StatusLength = (int)_statusLength.Value, AlarmLength = (int)_alarmLength.Value,
             },
@@ -449,6 +475,43 @@ internal sealed class ConfigImportView : UserControl
                 throw new InvalidDataException(string.Join("；", validation.Errors));
             }
 
+            IReadOnlyList<UnbindableAddressInfo> unbindable = LocalNetworkChecker.FindUnbindableAddresses(config);
+            IReadOnlyList<LoopbackRewriteInfo> loopbackRewrites = [];
+            if (unbindable.Count > 0)
+            {
+                string prompt =
+                    LocalNetworkChecker.FormatUnbindableWarning(unbindable)
+                    + "\n\n是否自动将这些地址改为本机回环 IP（127.0.0.1、127.0.0.2 …）后再保存配置？\n"
+                    + "· 是：自动改为独立回环 IP 并保存（WCS 连接 IP 也需同步改为对应回环地址）\n"
+                    + "· 否：保留原 IP 直接保存\n"
+                    + "· 取消：取消本次生成";
+
+                DialogResult choice = MessageBox.Show(
+                    this,
+                    prompt,
+                    "检测到本机网卡无法绑定的 IP",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Warning);
+
+                if (choice == DialogResult.Cancel)
+                {
+                    Log("已取消生成配置。");
+                    return;
+                }
+
+                if (choice == DialogResult.Yes)
+                {
+                    loopbackRewrites = LocalNetworkChecker.ReplaceUnbindableWithLoopback(config);
+                    validation = ConfigLoader.Validate(config);
+                    if (!validation.IsValid)
+                    {
+                        throw new InvalidDataException(string.Join("；", validation.Errors));
+                    }
+
+                    unbindable = LocalNetworkChecker.FindUnbindableAddresses(config);
+                }
+            }
+
             string json = JsonSerializer.Serialize(config, ConfigLoader.SerializerOptions);
 
             // 不带 BOM：ConfigLoader 能读，但别的 JSON 工具对 BOM 支持不一。
@@ -460,11 +523,22 @@ internal sealed class ConfigImportView : UserControl
                 Log("  " + note);
             }
 
+            if (loopbackRewrites.Count > 0)
+            {
+                Log("");
+                Log("已自动将无法绑定的 IP 替换为本机回环地址（WCS 连接 IP 也需同步修改）：");
+                foreach (LoopbackRewriteInfo rewrite in loopbackRewrites)
+                {
+                    string devices = rewrite.DeviceIds.Count > 0 ? $"（{string.Join("、", rewrite.DeviceIds)}）" : string.Empty;
+                    Log($"  {rewrite.OriginalIp} -> {rewrite.LoopbackIp}{devices}");
+                }
+            }
+
             Log("");
             Log($"已生成 {Path.GetFullPath(outputPath)}");
             if (!IsSrm)
             {
-                Log($"value/signaltype 单位：{(options.ValueIsRegister ? "寄存器（字节偏移 = value × 2）" : "字节")}");
+                Log($"value/signaltype 单位：{(options.ConveyorTransport != "S7" && options.ValueIsRegister ? "寄存器（字节偏移 = value × 2）" : "字节")}");
             }
 
             foreach (DeviceConfig device in config.Devices)
@@ -483,6 +557,15 @@ internal sealed class ConfigImportView : UserControl
                     + $"块 [0, {device.Blocks[0].LengthBytes}) 字节（站台最大到 {maxEnd}）");
             }
 
+            if (unbindable.Count > 0)
+            {
+                Log("");
+                foreach (string line in LocalNetworkChecker.FormatUnbindableWarning(unbindable).Split('\n'))
+                {
+                    Log($"[警告] {line}");
+                }
+            }
+
             Log("");
             ConfigGenerated?.Invoke(this, outputPath);
         }
@@ -494,6 +577,25 @@ internal sealed class ConfigImportView : UserControl
         {
             _generate.Enabled = true;
         }
+    }
+
+    private bool TryParseOptionalDb(string raw, string fieldName, out int? value)
+    {
+        value = null;
+        string text = raw.Trim();
+        if (text.Length == 0)
+        {
+            return true;
+        }
+
+        if (!int.TryParse(text, out int parsed) || parsed < 1 || parsed > 65535)
+        {
+            Log($"{fieldName} 必须是 1～65535 之间的整数，或留空以从导入文件读取。");
+            return false;
+        }
+
+        value = parsed;
+        return true;
     }
 
     private void Log(string message)

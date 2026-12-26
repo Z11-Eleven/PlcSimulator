@@ -1,6 +1,7 @@
 using PlcSimulator.App.Conveyor;
 using PlcSimulator.App.Shared;
 using PlcSimulator.App.Srm;
+using PlcSimulator.Core.Configuration;
 using PlcSimulator.Hosting;
 
 namespace PlcSimulator.App;
@@ -166,13 +167,38 @@ internal sealed class MainForm : Form
 
     private void LoadInitialConfigurations(IReadOnlyList<string> commandLinePaths)
     {
-        List<string> paths = commandLinePaths.Count > 0
-            ? [.. commandLinePaths]
-            : [.. _settings.OpenConfigPaths.Where(File.Exists)];
+        List<string> paths;
+        int missingCached = 0;
 
-        if (paths.Count == 0)
+        if (commandLinePaths.Count > 0)
         {
-            paths = [Path.Combine("config", "simulator.json")];
+            paths = [.. commandLinePaths];
+        }
+        else
+        {
+            paths = [.. _settings.OpenConfigPaths.Where(SafeFileExists)];
+            missingCached = _settings.OpenConfigPaths.Count - paths.Count;
+
+            if (missingCached > 0)
+            {
+                _settings.OpenConfigPaths = [.. paths];
+                _settings.Save();
+            }
+
+            if (paths.Count == 0)
+            {
+                string defaultConfig = Path.Combine("config", "simulator.json");
+                string appDirConfig = Path.Combine(AppContext.BaseDirectory, "config", "simulator.json");
+
+                if (SafeFileExists(defaultConfig))
+                {
+                    paths = [defaultConfig];
+                }
+                else if (SafeFileExists(appDirConfig))
+                {
+                    paths = [appDirConfig];
+                }
+            }
         }
 
         int failures = 0;
@@ -196,8 +222,10 @@ internal sealed class MainForm : Form
 
         SetStatus(_configs.Count switch
         {
-            0 => "没有加载任何配置，请用「打开配置…」选一份",
+            0 when missingCached > 0 => $"上次缓存的 {missingCached} 份配置已不存在，请用「打开配置…」或「配置生成…」重新选择",
+            0 => "没有加载任何配置，请用「打开配置…」选一份或点击「配置生成…」",
             _ when failures > 0 => $"已加载 {_configs.Count} 份配置，另有 {failures} 份没加载成功",
+            _ when missingCached > 0 => $"已加载 {_configs.Count} 份配置（已自动跳过 {missingCached} 份不存在的缓存路径）",
             _ => $"已加载 {_configs.Count} 份配置，双击一行打开它的模拟器窗口",
         });
     }
@@ -417,13 +445,11 @@ internal sealed class MainForm : Form
             "配置文件 (*.json)|*.json|所有文件 (*.*)|*.*");
 
         string startFrom = _configs.FirstOrDefault()?.Path
-            ?? _settings.OpenConfigPaths.FirstOrDefault()
+            ?? _settings.OpenConfigPaths.FirstOrDefault(SafeFileExists)
             ?? Path.Combine("config", "simulator.json");
 
-        string fullPath = Path.GetFullPath(startFrom);
-        string? directory = Path.GetDirectoryName(fullPath);
-
-        if (!string.IsNullOrEmpty(directory) && Directory.Exists(directory))
+        string? directory = TryGetExistingDirectory(startFrom);
+        if (!string.IsNullOrEmpty(directory))
         {
             dialog.InitialDirectory = directory;
         }
@@ -440,6 +466,7 @@ internal sealed class MainForm : Form
 
         SaveOpenConfigs();
         RebuildOverview();
+        WarnIfUnbindableAddresses(added.Result.Config, added.DisplayName);
         OpenSessionWindow(added);
     }
 
@@ -497,9 +524,14 @@ internal sealed class MainForm : Form
             return;
         }
 
-        using var dialog = new ConfigGeneratorForm(
-            _settings.LastCsvPath ?? string.Empty,
-            _settings.LastOutputPath ?? Path.Combine("config", "simulator.generated.json"));
+        string initialCsv = SafeFileExists(_settings.LastCsvPath)
+            ? _settings.LastCsvPath!
+            : string.Empty;
+        string initialOutput = TryGetExistingDirectory(_settings.LastOutputPath) is not null
+            ? _settings.LastOutputPath!
+            : Path.Combine("config", "simulator.generated.json");
+
+        using var dialog = new ConfigGeneratorForm(initialCsv, initialOutput);
 
         dialog.ConfigGenerated += OnConfigGenerated;
         dialog.ShowDialog(this);
@@ -516,12 +548,27 @@ internal sealed class MainForm : Form
             _settings.Save();
         }
 
+        string bindWarning = string.Empty;
+        try
+        {
+            ConfigLoadResult loaded = ConfigLoader.LoadFromFile(configPath);
+            IReadOnlyList<UnbindableAddressInfo> unbindable = LocalNetworkChecker.FindUnbindableAddresses(loaded.Config);
+            if (unbindable.Count > 0)
+            {
+                bindWarning = "\n\n注意：" + LocalNetworkChecker.FormatUnbindableWarning(unbindable);
+            }
+        }
+        catch (Exception)
+        {
+            // 仅作前置提示，读取异常交由后续加载流程处理。
+        }
+
         DialogResult answer = MessageBox.Show(
             this,
-            $"配置已生成：\n{Path.GetFullPath(configPath)}\n\n是否立即加载这份配置？",
+            $"配置已生成：\n{Path.GetFullPath(configPath)}{bindWarning}\n\n是否立即加载这份配置？",
             "配置生成完成",
             MessageBoxButtons.YesNo,
-            MessageBoxIcon.Question);
+            bindWarning.Length > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Question);
 
         if (answer != DialogResult.Yes)
         {
@@ -536,6 +583,22 @@ internal sealed class MainForm : Form
         SaveOpenConfigs();
         RebuildOverview();
         OpenSessionWindow(added);
+    }
+
+    private void WarnIfUnbindableAddresses(SimulatorConfig config, string displayName)
+    {
+        IReadOnlyList<UnbindableAddressInfo> unbindable = LocalNetworkChecker.FindUnbindableAddresses(config);
+        if (unbindable.Count == 0)
+        {
+            return;
+        }
+
+        MessageBox.Show(
+            this,
+            $"已导入配置「{displayName}」，但{LocalNetworkChecker.FormatUnbindableWarning(unbindable)}",
+            "本机网卡地址提示",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Warning);
     }
 
     private void SaveOpenConfigs()
@@ -561,4 +624,39 @@ internal sealed class MainForm : Form
     }
 
     private void SetStatus(string message) => _statusLabel.Text = message;
+
+    private static bool SafeFileExists(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            return File.Exists(path);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static string? TryGetExistingDirectory(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            string? directory = Path.GetDirectoryName(Path.GetFullPath(filePath));
+            return !string.IsNullOrEmpty(directory) && Directory.Exists(directory) ? directory : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
 }

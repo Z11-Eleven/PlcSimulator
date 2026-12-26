@@ -14,7 +14,7 @@ public sealed class DeviceConfig
 
     public byte SlaveId { get; set; } = 1;
 
-    /// <summary>通信协议：Modbus、Socket，或堆垛机的 S7。</summary>
+    /// <summary>通信协议：Modbus、Socket 或 S7。</summary>
     public string Protocol { get; set; } = "Modbus";
 
     /// <summary>数据库 protocolType 原值，仅用于导入核对，例如 "NTI_Modbus"。</summary>
@@ -94,6 +94,9 @@ public sealed class StationConfig
 
     /// <summary>数据库 field5。值为 "1" 时该站台不参与输送拓扑。</summary>
     public string Field5 { get; set; } = string.Empty;
+
+    /// <summary>S7 输送线站台的外部 DB 映射；ByteOffset 仍为内部状态机地址。</summary>
+    public ConveyorS7StationConfig? S7 { get; set; }
 
     public SimulationConfig Simulation { get; set; } = new();
 

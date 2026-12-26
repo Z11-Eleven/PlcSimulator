@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "server": {
+    "listen": []
+  },
+  "devices": [
+    {
+      "id": "SC01",
+      "name": "NTI Socket 堆垛机示例",
+      "ip": "127.0.0.20",
+      "deviceType": "Srm",
+      "protocol": "Socket",
+      "protocolType": "Socket_NTI",
+      "socketPorts": {
+        "command": 2000,
+        "status": 4000,
+        "alarm": 6000,
+        "statusFrameLength": 74,
+        "alarmFrameLength": 100
+      },
+      "srm": {
+        "forkType": "3;3",
+        "forkCount": 2,
+        "travelDelayMs": 500,
+        "actionDelayMs": 500,
+        "jitterMs": 0,
+        "stationPoints": {
+          "1001": 2,
+          "1002": 3
+        },
+        "pickStations": [
+          "1001"
+        ],
+        "putStations": [
+          "1002"
+        ]
+      }
+    }
+  ]
+}

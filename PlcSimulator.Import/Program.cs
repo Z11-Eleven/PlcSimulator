@@ -27,9 +27,11 @@ for (int i = 0; i < args.Length; i++)
             };
             break;
         case "--transport" when i + 1 < args.Length:
-            options.SrmTransport = args[++i].Equals("S7", StringComparison.OrdinalIgnoreCase) ? "S7"
-                : args[i].Equals("Socket", StringComparison.OrdinalIgnoreCase) ? "Socket"
-                : throw new ArgumentException("--transport 只能为 Socket 或 S7。");
+            string transport = args[++i];
+            options.ConveyorTransport = transport.Equals("S7", StringComparison.OrdinalIgnoreCase) ? "S7"
+                : transport.Equals("Modbus", StringComparison.OrdinalIgnoreCase) ? "Modbus" : transport;
+            options.SrmTransport = transport.Equals("S7", StringComparison.OrdinalIgnoreCase) ? "S7"
+                : transport.Equals("Socket", StringComparison.OrdinalIgnoreCase) ? "Socket" : transport;
             break;
         case "--loopback-ips": options.UseLoopbackIps = true; break;
         case "--enable-device-interaction": options.EnableDeviceInteraction = true; break;
@@ -37,8 +39,14 @@ for (int i = 0; i < args.Length; i++)
             options.LoopbackStartIp = args[++i];
             break;
         case "--travel-delay" when i + 1 < args.Length: options.TravelDelayMs = int.Parse(args[++i]); break;
-        case "--command-db" when i + 1 < args.Length: options.S7.Command.DbNumber = int.Parse(args[++i]); break;
-        case "--status-db" when i + 1 < args.Length: options.S7.Status.DbNumber = int.Parse(args[++i]); break;
+        case "--command-db" when i + 1 < args.Length:
+            options.SrmCommandDbOverride = int.Parse(args[++i]);
+            options.S7.Command.DbNumber = options.SrmCommandDbOverride.Value;
+            break;
+        case "--status-db" when i + 1 < args.Length:
+            options.SrmStatusDbOverride = int.Parse(args[++i]);
+            options.S7.Status.DbNumber = options.SrmStatusDbOverride.Value;
+            break;
         case "--alarm-db" when i + 1 < args.Length: options.S7.Alarm.DbNumber = int.Parse(args[++i]); break;
         case "--status-length" when i + 1 < args.Length: options.S7.StatusLength = int.Parse(args[++i]); break;
         case "--alarm-length" when i + 1 < args.Length: options.S7.AlarmLength = int.Parse(args[++i]); break;
@@ -136,7 +144,7 @@ try
     Console.WriteLine($"已生成 {Path.GetFullPath(options.OutputPath)}");
     if (options.DeviceKind == ImportDeviceKind.Conveyor)
     {
-        Console.WriteLine($"value/signaltype 单位：{(options.ValueIsRegister ? "寄存器（字节偏移 = value × 2）" : "字节")}");
+        Console.WriteLine($"value/signaltype 单位：{(options.ConveyorTransport != "S7" && options.ValueIsRegister ? "寄存器（字节偏移 = value × 2）" : "字节")}");
     }
 
     foreach (DeviceConfig device in config.Devices)
@@ -153,6 +161,13 @@ try
         Console.WriteLine(
             $"  {device.Id}  IP {device.Ip}  站台 {device.Stations.Count} 个  "
             + $"块 [0, {device.Blocks[0].LengthBytes}) 字节（站台最大到 {maxEnd}）");
+    }
+
+    IReadOnlyList<UnbindableAddressInfo> unbindable = LocalNetworkChecker.FindUnbindableAddresses(config);
+    if (unbindable.Count > 0)
+    {
+        Console.WriteLine();
+        Console.WriteLine("[警告] " + LocalNetworkChecker.FormatUnbindableWarning(unbindable));
     }
 
     Console.WriteLine();
@@ -176,7 +191,7 @@ static void PrintUsage()
     Console.WriteLine();
     Console.WriteLine("选项：");
     Console.WriteLine("      --device-kind <conveyor|srm>  设备类型，默认 conveyor");
-    Console.WriteLine("      --transport <Socket|S7>      堆垛机通讯方式，默认 Socket");
+    Console.WriteLine("      --transport <Modbus|Socket|S7> 输送机默认 Modbus，堆垛机默认 Socket");
     Console.WriteLine("      --loopback-ips               每台堆垛机分配独立回环 IP");
     Console.WriteLine("      --loopback-start-ip <IP>     回环起始地址，默认 127.0.0.1，需配合 --loopback-ips");
     Console.WriteLine("      --travel-delay <ms>          堆垛机行走延时，默认 1000");
@@ -196,6 +211,7 @@ static void PrintUsage()
     Console.WriteLine("输入格式：");
     Console.WriteLine("  数据库表 wcs_opcitem 的导出：.xlsx 工作簿或 CSV（逗号分隔）都可以，读第一个工作表。");
     Console.WriteLine("  至少需要 stationno、userid、value、signaltype 四列。");
+    Console.WriteLine("  S7 输送机还需 objects；objects/value/signaltype 按读、写、扫码、报警四组解析，地址单位为字节。");
     Console.WriteLine("  堆垛机使用 wcs_equipmentinfo 导出，至少需要 equipmentnum、RIPADDR、protocoltype、stationpoint。");
     Console.WriteLine("  Socket 同一设备需包含 rport=2000/4000/6000；原 S7 需有 wdbaddr/rdbaddr。");
 }

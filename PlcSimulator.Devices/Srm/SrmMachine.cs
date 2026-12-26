@@ -43,10 +43,11 @@ public sealed class SrmMachine : IDeviceMachine
         _random = randomSeed is int seed ? new Random(seed) : new Random();
 
         int forkCount = Math.Clamp(_options.ForkCount, 1, 2);
+        byte firstForkNo = _options.FirstEnabledForkNo();
         _forks = new SrmFork[forkCount];
         for (int i = 0; i < forkCount; i++)
         {
-            _forks[i] = new SrmFork((byte)(i + 1));
+            _forks[i] = new SrmFork((byte)(firstForkNo + i));
         }
 
         Reset();
@@ -204,7 +205,7 @@ public sealed class SrmMachine : IDeviceMachine
 
     private void StartForkAction(byte forkNo, SrmForkState target, in SrmCommand command)
     {
-        bool anyStarted = false;
+        byte startedForks = 0;
 
         foreach (SrmFork fork in SelectForks(forkNo))
         {
@@ -218,20 +219,20 @@ public sealed class SrmMachine : IDeviceMachine
             fork.State = target;
             fork.TaskNum = ResolveTaskNum(fork, command);
             fork.GoodsType = fork.ForkNo == 1 ? command.Fork1GoodsType : command.Fork2GoodsType;
+            fork.Face = fork.ForkNo == 1 ? command.Face1 : command.Face2;
             fork.Target = SrmPoint.FromCommand(command);
             fork.ElapsedMs = 0;
             fork.RequiredMs = RequiredMsFor(target);
             fork.ActionId = Guid.NewGuid();
             fork.RetryElapsedMs = 200;
 
-            _activeFork = fork.ForkNo;
-            anyStarted = true;
+            startedForks |= fork.ForkNo;
             LastEvent = $"货叉{fork.ForkNo} {target.ToChineseText()}，任务号 {fork.TaskNum}";
         }
 
-        if (!anyStarted)
+        if (startedForks != 0)
         {
-            return;
+            _activeFork = startedForks;
         }
     }
 
@@ -253,6 +254,12 @@ public sealed class SrmMachine : IDeviceMachine
     private void ClearForks(in SrmCommand command)
     {
         byte forkNo = command.ResolveForkNo();
+        // WCS 的 Socket 作业收尾使用默认货叉号 1，并将两个任务号置零。
+        if (forkNo == 1 && command.Fork1TaskNum == 0 && command.Fork2TaskNum == 0
+            && _runtime.Config.Protocol.Equals("Socket", StringComparison.OrdinalIgnoreCase))
+        {
+            forkNo = 0;
+        }
 
         foreach (SrmFork fork in SelectForks(forkNo))
         {
@@ -260,9 +267,9 @@ public sealed class SrmMachine : IDeviceMachine
             fork.Reset();
         }
 
-        if (forkNo is 0 or 3)
+        if (forkNo is 0 or 3 || (_activeFork & forkNo) != 0)
         {
-            _activeFork = 0;
+            _activeFork = _forks.FirstOrDefault(f => f.State != SrmForkState.Idle)?.ForkNo ?? 0;
         }
 
         LastEvent = forkNo switch
@@ -272,13 +279,8 @@ public sealed class SrmMachine : IDeviceMachine
         };
     }
 
-    private IEnumerable<SrmFork> SelectForks(byte forkNo) => forkNo switch
-    {
-        1 => [_forks[0]],
-        2 when _forks.Length > 1 => [_forks[1]],
-        0 or 3 => _forks,
-        _ => [],
-    };
+    private IEnumerable<SrmFork> SelectForks(byte forkNo)
+        => forkNo is 0 or 3 ? _forks : _forks.Where(fork => fork.ForkNo == forkNo);
 
     // ---- 动作推进 ----
 
@@ -393,11 +395,18 @@ public sealed class SrmMachine : IDeviceMachine
     // ---- 状态上报 ----
 
     /// <summary>
-    /// 两个货叉的状态合成一个作业状态字：任一货叉非空闲时上报它的状态，
-    /// 两个都非空闲时货叉 1 优先（数组顺序即优先级）。
+    /// 作业报告与当前动作货叉对应；双叉指令等两叉均完成后才报告完成。
     /// </summary>
     private byte ResolveFunctionReport()
     {
+        SrmFork? active = _activeFork == 3
+            ? Array.Find(_forks, static fork => fork.State.IsInMotion())
+            : Array.Find(_forks, fork => fork.ForkNo == _activeFork && fork.State != SrmForkState.Idle);
+        if (active is not null)
+        {
+            return active.State.ToFunctionReport();
+        }
+
         foreach (SrmFork fork in _forks)
         {
             if (fork.State != SrmForkState.Idle)
@@ -460,11 +469,11 @@ public sealed class SrmMachine : IDeviceMachine
 
     private SrmStatusValues BuildStatusValues()
     {
-        SrmFork fork1 = _forks[0];
-        SrmFork? fork2 = _forks.Length > 1 ? _forks[1] : null;
+        SrmFork? fork1 = Array.Find(_forks, static fork => fork.ForkNo == 1);
+        SrmFork? fork2 = Array.Find(_forks, static fork => fork.ForkNo == 2);
 
         return new SrmStatusValues(
-            Fork1TaskNum: fork1.TaskNum,
+            Fork1TaskNum: fork1?.TaskNum ?? 0,
             Fork2TaskNum: fork2?.TaskNum ?? 0,
             FunctionReport: ResolveFunctionReport(),
             FunctionMode: BuildFunctionMode(),
@@ -477,9 +486,9 @@ public sealed class SrmMachine : IDeviceMachine
             Cell: _position.Cell,
             Level: _position.Level,
             Depth: _position.Depth,
-            PhotoSensor: (byte)(fork1.Loaded || (fork2?.Loaded ?? false) ? 1 : 0),
-            Face1: 0,
-            Face2: 0,
+            PhotoSensor: (byte)(fork1?.Loaded == true || fork2?.Loaded == true ? 1 : 0),
+            Face1: fork1?.Face ?? 0,
+            Face2: fork2?.Face ?? 0,
             FireAlarm: _fireAlarm ? (byte)1 : (byte)0);
     }
 }
@@ -497,6 +506,7 @@ internal sealed class SrmFork(byte forkNo)
     public ushort TaskNum { get; set; }
 
     public byte GoodsType { get; set; }
+    public byte Face { get; set; }
 
     public bool Loaded { get; set; }
 
@@ -511,6 +521,7 @@ internal sealed class SrmFork(byte forkNo)
         State = SrmForkState.Idle;
         TaskNum = 0;
         GoodsType = 0;
+        Face = 0;
         Loaded = false;
         ElapsedMs = 0;
         RequiredMs = 0;

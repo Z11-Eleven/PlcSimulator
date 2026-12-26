@@ -43,7 +43,7 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- serve --config PlcSimulato
 ### 输送机
 
 选择“输送机”，设置监听 IP、端口、字段协议、动作延时和输入地址单位。
-支持 NTI、CATL 字段协议，通信使用 Modbus TCP，默认端口 502。
+支持 NTI、CATL 字段协议，通信可选 Modbus TCP（默认端口 502）或西门子 S7（默认端口 102）。
 
 | 输入列 | 用途 |
 |---|---|
@@ -104,9 +104,37 @@ dotnet run --project PlcSimulator/PlcSimulator.Import -- stacker.csv --device-ki
 ```
 
 公共选项：`--ip`、`--port`、`--delay`、`--jitter`。
-输送机选项：`--protocol-type`、`--value-is-byte`、`--value-is-register`。
+输送机选项：`--transport Modbus|S7`、`--protocol-type`、`--value-is-byte`、`--value-is-register`；S7 固定使用字节地址。
 堆垛机选项：`--travel-delay`、`--status-length`、`--alarm-length`、`--command-payload-offset 0|2`。
 完整选项使用 `dotnet run --project PlcSimulator/PlcSimulator.Import -- --help` 查看。
+
+### 输送机 S7 配置
+
+生成页选择“输送机 → S7”，地址单位自动切换为字节。独立导入程序使用：
+
+```powershell
+PlcSimulator.Import.exe conveyor.csv --device-kind conveyor --transport S7 --port 102 -o conveyor.s7.json
+```
+
+输入仍为点位表导出，其中三列均包含四个逗号分隔整数，CSV 中须用双引号包住这些值：
+
+| 列 | 第 1 组 | 第 2 组 | 第 3 组 | 第 4 组 |
+|---|---|---|---|---|
+| `objects` | 读取 DB | 写入 DB | 扫码 DB | 报警 DB |
+| `value` | 读取字节偏移 | 写入字节偏移 | 扫码字节偏移 | 报警字节偏移 |
+| `signaltype` | 读取长度 | 写入长度 | 扫码长度 | 报警长度 |
+
+S7 中 `value`、`signaltype` 按字节使用，不乘 2；NTI 条码按原始 ASCII 字节传输。同一 IP 的多个 DB 使用一个 S7 监听端点。
+读写 DB 可以不同，也可在同一 DB 中共享对应站台地址。整块写入只更新指令字段，保留自动、故障、载货状态。
+
+示例见 `examples/conveyor.s7.json`。手工配置时，设备设置 `protocol: "S7"` 和 `s7.port`；
+每个站台配置 `s7.read`、`s7.write` 的 DB 编号及字节偏移，以及 `s7.writeLength`。
+`station.byteOffset` 是内部数据区地址，同一 PLC 不同 DB 的站台应使用不同内部区间；完全相同映射的镜像站台可共用。
+点位监视显示读取区的 DB 地址；命令行 `check` 同时列出读取与写入映射。
+
+站台的人工操作、任务搬运、完成握手、WCS 写零清空及堆垛机交接复用原有状态机。
+CATL S7 在写入区偏移 2 写入命令字 1 才执行，上报回执后写命令字 0 清除回执。
+报警区按配置提供只读零位图；独立扫码 DB 尚未模拟，站台条码通过读写区传输。
 
 ## 输送机模拟
 
@@ -366,9 +394,10 @@ WCS 后续提供非零任务号、非零目标，且任务号或目标与交接�
 只启动堆垛机时，货架取放可正常完成；需要独立模拟站台取放时请关闭交互。启用后站台取放不会自动跳过输送机。清除、复位或卸载取消尚未执行的交接；已完成交接不回滚。
 停止和重新加载配置后旧队列不能修改新的运行周期。功能不提供跨进程通信，也不改变 Socket/S7 的报文布局。
 
-### Socket
+### NTI 三端口 Socket
 
-示例配置：`config/simulator.srm.json`。
+在配置生成页选择“堆垛机 → Socket”；命令行导入使用 `--device-kind srm --transport Socket`。
+可以直接打开示例配置 `examples/srm.nti-socket.json`。
 
 | 端口 | 功能 |
 |---|---|
@@ -378,9 +407,12 @@ WCS 后续提供非零任务号、非零目标，且任务号或目标与交接�
 
 状态帧默认 74 字节，报警帧默认 100 字节，可通过 `socketPorts` 配置。
 Socket 指令块前两字节为前导，业务负载从偏移 2 开始。
+指令口在空闲时保持连接；连接上限按监听端口和客户端 IP 分别计算，同一个客户端可轮询多台堆垛机。
+状态帧按货叉分别上报任务号、载货位和任务面号；单独启用 2 号货叉时仍使用编号 2。
+双叉同时动作时上报动作货叉 3，按两叉的动作进度决定完成状态。Socket 作业收尾的零任务号清除帧可复位全机。
 
 ```powershell
-dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimulator/config/simulator.srm.json
+dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimulator/examples/srm.nti-socket.json
 ```
 
 `srm cycle` 使用 Socket 进行取货、放货和清除闭环验证。
@@ -442,6 +474,6 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimu
 ## 当前限制
 
 模拟器验证通信与设备状态流转，不模拟机械运动、实际生产或外部业务系统。
-输送机与堆垛机之间暂未实现自动交接，堆垛机的 Modbus/CATL 形态暂不支持。
+输送机与堆垛机的交接需显式启用设备交互；堆垛机的 Modbus/CATL 形态暂不支持。
 报警区目前以默认零位图提供读取。堆垛机输入生成仅支持已列出的 NTI 协议数据。
 生成后应核对监听地址、动作点与数据长度，并使用 `check` 校验。

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Frames;
 using PlcSimulator.Core.Protocol;
 
@@ -25,7 +26,6 @@ public sealed class SocketTcpServer : IProtocolServer
     private readonly SocketServerOptions _options;
     private readonly IFrameLog _frameLog;
     private readonly List<ListenerContext> _listeners = [];
-    private readonly ConcurrentDictionary<string, int> _connectionsPerIp = new(StringComparer.Ordinal);
     private readonly List<Task> _backgroundTasks = [];
     private CancellationTokenSource? _cts;
     private long _connectionCounter;
@@ -60,6 +60,7 @@ public sealed class SocketTcpServer : IProtocolServer
 
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
+        CancellationToken token = _cts.Token;
         foreach (SocketDeviceEndpoint endpoint in _endpoints)
         {
             foreach ((SocketPortRole role, int port) in endpoint.Ports())
@@ -67,7 +68,15 @@ public sealed class SocketTcpServer : IProtocolServer
                 // 独占绑定，不设 SO_REUSEADDR：端口被占时让 Start() 直接抛 SocketException，
                 // 比两个实例分摊流量、表现为"改了配置却不生效"好查得多。
                 var listener = new TcpListener(endpoint.Address, port);
-                listener.Start();
+                try
+                {
+                    listener.Start();
+                }
+                catch (SocketException ex)
+                {
+                    throw new InvalidOperationException(
+                        LocalNetworkChecker.FormatBindError(ProtocolName, endpoint.Address, port, ex), ex);
+                }
 
                 var context = new ListenerContext(
                     listener,
@@ -76,7 +85,7 @@ public sealed class SocketTcpServer : IProtocolServer
                     (IPEndPoint)listener.LocalEndpoint);
 
                 _listeners.Add(context);
-                _backgroundTasks.Add(Task.Run(() => AcceptLoopAsync(context, _cts.Token), CancellationToken.None));
+                _backgroundTasks.Add(Task.Run(() => AcceptLoopAsync(context, token), CancellationToken.None));
             }
         }
 
@@ -118,7 +127,6 @@ public sealed class SocketTcpServer : IProtocolServer
 
         _backgroundTasks.Clear();
         _listeners.Clear();
-        _connectionsPerIp.Clear();
         cts.Dispose();
     }
 
@@ -147,12 +155,12 @@ public sealed class SocketTcpServer : IProtocolServer
             }
 
             string remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown";
-            int active = _connectionsPerIp.AddOrUpdate(remoteIp, 1, static (_, current) => current + 1);
+            int active = context.ConnectionsPerIp.AddOrUpdate(remoteIp, 1, static (_, current) => current + 1);
 
             if (active > _options.MaxConnectionsPerIp)
             {
                 LogControl(context, null, $"{remoteIp} 的连接数已达上限 {_options.MaxConnectionsPerIp}，关闭新连接");
-                _connectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
+                context.ConnectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
                 client.Dispose();
                 continue;
             }
@@ -173,7 +181,11 @@ public sealed class SocketTcpServer : IProtocolServer
     {
         // 每条连接自己的空闲令牌：每处理一次就重置，卡死不发数据的一端会自己让出配额。
         using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        ResetIdleTimeout(idleCts);
+        // 指令口没有定时轮询，设备空闲时也要保留 WCS 的连接。
+        if (context.Role != SocketPortRole.Command)
+        {
+            ResetIdleTimeout(idleCts);
+        }
 
         string deviceId = context.Endpoint.Session.DeviceId;
 
@@ -225,7 +237,7 @@ public sealed class SocketTcpServer : IProtocolServer
         }
         finally
         {
-            _connectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
+            context.ConnectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
         }
     }
 
@@ -245,7 +257,6 @@ public sealed class SocketTcpServer : IProtocolServer
         while (!idleCts.IsCancellationRequested)
         {
             await stream.ReadExactlyAsync(frame, idleCts.Token).ConfigureAwait(false);
-            ResetIdleTimeout(idleCts);
 
             long startedAt = Stopwatch.GetTimestamp();
             LogFrame(context, connectionId, deviceId, FrameDirection.Received, $"指令帧 {frame.Length} 字节", frame, startedAt);
@@ -324,7 +335,7 @@ public sealed class SocketTcpServer : IProtocolServer
             deviceId,
             direction,
             summary,
-            _options.RecordRawFrames ? (length is int l ? raw[..l] : raw) : null,
+            _options.RecordRawFrames ? raw.AsSpan(0, length ?? raw.Length).ToArray() : null,
             latencyMs));
     }
 
@@ -342,5 +353,8 @@ public sealed class SocketTcpServer : IProtocolServer
         TcpListener Listener,
         SocketDeviceEndpoint Endpoint,
         SocketPortRole Role,
-        IPEndPoint LocalEndPoint);
+        IPEndPoint LocalEndPoint)
+    {
+        public ConcurrentDictionary<string, int> ConnectionsPerIp { get; } = new(StringComparer.Ordinal);
+    }
 }

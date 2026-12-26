@@ -171,7 +171,7 @@ public sealed class PointMonitorView : UserControl
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "站台", FillWeight = 60 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字段", FillWeight = 150 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字节偏移", FillWeight = 70 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "寄存器", FillWeight = 60 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "寄存器 / DB 地址", FillWeight = 110 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", FillWeight = 60 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前值（WCS 读到）", FillWeight = 150 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
@@ -209,8 +209,10 @@ public sealed class PointMonitorView : UserControl
                 ? $"{row.Station.StationNo}（共用 {row.Station.PrimaryStationNo}）"
                 : row.Station.StationNo,
             ColumnField => DisplayName(row.Field),
-            ColumnOffset => row.Station.ByteOffset + row.Field.ByteOffset,
-            ColumnRegister => (row.Station.ByteOffset + row.Field.ByteOffset) / 2,
+            ColumnOffset => (row.Station.Config.S7?.Read.ByteOffset ?? row.Station.ByteOffset) + row.Field.ByteOffset,
+            ColumnRegister => row.Station.Config.S7 is { } map
+                ? $"DB{map.Read.DbNumber}.{map.Read.ByteOffset + row.Field.ByteOffset}"
+                : (object)((row.Station.ByteOffset + row.Field.ByteOffset) / 2),
             ColumnKind => row.Field.Kind.ToString(),
             ColumnValue => FormatValue(row),
             ColumnIncoming => FormatIncomingValue(row),

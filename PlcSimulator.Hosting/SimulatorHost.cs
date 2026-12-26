@@ -238,8 +238,18 @@ public sealed class SimulatorHost : IAsyncDisposable
         var endpoints = _srmDevices
             .Where(d => d.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase))
             .Select(d => new S7DeviceEndpoint(IPAddress.Parse(d.Config.Ip), d.Config.S7!.Port, d, d.Config.S7.MaxPduLength))
-            .ToArray();
-        if (endpoints.Length == 0)
+            .ToList();
+        foreach (var group in _devices.Where(d => d.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(d => (d.Config.Ip, d.Config.S7!.Port)))
+        {
+            var session = new ConveyorS7Session(group, station => Engine.Enqueue(() =>
+            {
+                if (station.ReadIncomingU16("tasknum") == 0) { Engine.Find(station.StationNo)?.ClearFromWcs(); }
+            }));
+            endpoints.Add(new S7DeviceEndpoint(IPAddress.Parse(group.Key.Ip), group.Key.Port, session,
+                group.Min(d => d.Config.S7!.MaxPduLength)));
+        }
+        if (endpoints.Count == 0)
         {
             return;
         }
@@ -291,7 +301,8 @@ public sealed class SimulatorHost : IAsyncDisposable
             }
 
             if (string.Equals(deviceConfig.Protocol, "Socket", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(deviceConfig.Protocol, "S7", StringComparison.OrdinalIgnoreCase))
+                || (string.Equals(deviceConfig.Protocol, "S7", StringComparison.OrdinalIgnoreCase)
+                    && (deviceConfig.Srm is not null || SrmLayout.ProtocolTypeAliases.Contains(deviceConfig.ProtocolType, StringComparer.OrdinalIgnoreCase))))
             {
                 SrmDeviceRuntime srmRuntime = SrmDeviceRuntime.Create(deviceConfig);
                 var machine = new SrmMachine(srmRuntime, interactionGateway: _interaction);
@@ -304,7 +315,8 @@ public sealed class SimulatorHost : IAsyncDisposable
                 continue;
             }
 
-            if (!string.Equals(deviceConfig.Protocol, "Modbus", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(deviceConfig.Protocol, "Modbus", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(deviceConfig.Protocol, "S7", StringComparison.OrdinalIgnoreCase))
             {
                 Log?.Invoke($"设备 {deviceConfig.Id} 的协议 {deviceConfig.Protocol} 本期未实现，跳过。");
                 continue;
@@ -484,7 +496,7 @@ public sealed class SimulatorHost : IAsyncDisposable
 
             foreach (DeviceRuntime device in _devices)
             {
-                if (anyAddress || device.Config.Ip == listen.Ip)
+                if (device.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase) && (anyAddress || device.Config.Ip == listen.Ip))
                 {
                     bindings.Add(new ModbusDeviceBinding(
                         device.Config.Id,

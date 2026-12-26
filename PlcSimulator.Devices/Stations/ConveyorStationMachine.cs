@@ -374,6 +374,7 @@ public sealed class ConveyorStationMachine
     private void TryAcceptTask()
     {
         ushort taskNum = _station.ReadIncomingU16("tasknum");
+        if (_usesAckHandshake && _station.Config.S7 is not null && _station.ReadS7Command() != 1) { return; }
 
         if (_awaitingSrmDispatch)
         {
@@ -661,7 +662,7 @@ public sealed class ConveyorStationMachine
     {
         ushort heartbeat = ReadHandshake();
 
-        if (heartbeat == (ushort)_simulation.Heartbeat.ClearOnValue)
+        if (heartbeat == (_usesAckHandshake && _station.Config.S7 is not null ? 0 : (ushort)_simulation.Heartbeat.ClearOnValue))
         {
             WriteHandshake(0);
             _clearWaitMs = 0;
@@ -706,7 +707,9 @@ public sealed class ConveyorStationMachine
     }
 
     private ushort ReadHandshake()
-        => _usesAckHandshake ? _station.ReadIncomingU8("ack") : _station.ReadIncomingU16("heartbeat");
+        => _usesAckHandshake
+            ? _station.Config.S7 is not null ? _station.ReadS7Command() : _station.ReadIncomingU8("ack")
+            : _station.ReadIncomingU16("heartbeat");
 
     private int NextJitter()
         => _simulation.JitterMs <= 0 ? 0 : _random.Next(-_simulation.JitterMs, _simulation.JitterMs + 1);

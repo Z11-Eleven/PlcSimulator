@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using PlcSimulator.Core;
+using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Faults;
 using PlcSimulator.Core.Frames;
 using PlcSimulator.Core.Protocol;
@@ -79,7 +80,15 @@ public sealed class ModbusTcpServer : IProtocolServer
             // 两个实例会分摊 TCP 流量，表象是"改了配置/代码却不生效、报文时有时无"。
             // 端口被占时让 Start() 直接抛 SocketException，比默默双绑好查得多。
             var listener = new TcpListener(endpoint.Address, endpoint.Port);
-            listener.Start();
+            try
+            {
+                listener.Start();
+            }
+            catch (SocketException ex)
+            {
+                throw new InvalidOperationException(
+                    LocalNetworkChecker.FormatBindError(ProtocolName, endpoint.Address, endpoint.Port, ex), ex);
+            }
 
             var context = new ListenerContext(
                 listener,

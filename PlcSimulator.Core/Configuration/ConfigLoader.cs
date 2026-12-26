@@ -100,7 +100,8 @@ public static class ConfigLoader
 
             // Socket 设备是另一套模型：没有站号、没有寄存器块，端口来自 socketPorts 而不是 port，
             // 因此走单独的校验分支，不落到下面的 Modbus 检查上。
-            if (IsSocketDevice(device) || IsS7Device(device))
+            if (IsSocketDevice(device) || (IsS7Device(device)
+                && (device.Srm is not null || SrmLayout.ProtocolTypeAliases.Contains(device.ProtocolType, StringComparer.OrdinalIgnoreCase))))
             {
                 ValidateSrmDevice(device, label, errors, warnings, endpoints);
                 continue;
@@ -130,6 +131,38 @@ public static class ConfigLoader
 
             ValidateStations(device, protocol, label, errors, warnings);
             ValidateBlocks(device, label, errors);
+            if (IsS7Device(device))
+            {
+                ValidateConveyorS7(device, protocol, errors);
+            }
+        }
+
+        // 一个 PLC 端点可含多组输送线 DB，监听只建立一次。
+        foreach (var group in config.Devices.Where(d => d.Enabled && IsS7Device(d) && d.Srm is null
+            && !SrmLayout.ProtocolTypeAliases.Contains(d.ProtocolType, StringComparer.OrdinalIgnoreCase))
+            .GroupBy(d => (d.Ip, Port: d.S7?.Port ?? 102)))
+        {
+            if (!endpoints.Add(group.Key)) { errors.Add($"S7 输送线端点冲突：{group.Key.Ip}:{group.Key.Port}。"); }
+            var mappings = group.SelectMany(d => d.Stations.Select(s => (Device: d, Station: s)))
+                .Where(x => x.Station.S7 is not null).ToArray();
+            var regions = mappings.SelectMany(x => new[]
+            {
+                (x.Device, x.Station, Region: x.Station.S7!.Read, Length: x.Station.LengthBytes),
+                (x.Device, x.Station, Region: x.Station.S7!.Write, Length: x.Station.S7.WriteLength),
+                (x.Device, x.Station, Region: x.Station.S7!.Alarm, Length: x.Station.S7.AlarmLength),
+            }).Where(x => x.Region is not null).ToArray();
+            for (int i = 0; i < regions.Length; i++)
+            for (int j = 0; j < i; j++)
+            {
+                var a = regions[i]; var b = regions[j];
+                bool samePhysicalStation = a.Device == b.Device && a.Station.ByteOffset == b.Station.ByteOffset;
+                if (a.Region!.DbNumber == b.Region!.DbNumber && a.Region.ByteOffset < (long)b.Region.ByteOffset + b.Length
+                    && b.Region.ByteOffset < (long)a.Region.ByteOffset + a.Length
+                    && !(samePhysicalStation && a.Region.ByteOffset == b.Region.ByteOffset))
+                {
+                    errors.Add($"S7 DB 映射重叠：站台 {a.Station.StationNo} 与 {b.Station.StationNo}，DB{a.Region.DbNumber}。");
+                }
+            }
         }
 
         ValidateFaultRules(config, warnings);
@@ -157,6 +190,35 @@ public static class ConfigLoader
             warnings.Add(
                 $"故障规则 {label} 的 effect \"{rule.Effect}\" 无法识别，运行期会按 ExceptionResponse 处理。"
                 + $"可用：{string.Join("、", known)}。");
+        }
+    }
+
+    private static void ValidateConveyorS7(DeviceConfig device, IProtocolTemplate protocol, List<string> errors)
+    {
+        if (device.S7 is not { } options || options.Port is < 1 or > 65535 || options.MaxPduLength is < 240 or > 960)
+        {
+            errors.Add($"设备 {device.Id} 的输送线 s7 配置、端口或 PDU 长度无效。");
+        }
+        foreach (var station in device.Stations)
+        {
+            var map = station.S7;
+            if (map is null) { errors.Add($"S7 站台 {station.StationNo} 缺少 DB 映射。"); continue; }
+            int minWrite = protocol.WriteFields.Max(f => f.EndByteOffset);
+            if (map.WriteLength < minWrite) { errors.Add($"S7 站台 {station.StationNo} 的 writeLength 小于 {minWrite}。"); }
+            foreach (var (region, length) in new[] { (map.Read, station.LengthBytes), (map.Write, map.WriteLength), (map.Alarm, map.AlarmLength) })
+            {
+                if (region is null && length == 0) { continue; }
+                if (region is null || region.DbNumber is < 1 or > 65535 || region.ByteOffset < 0
+                    || length <= 0 || (long)region.ByteOffset + length > 65536)
+                {
+                    errors.Add($"S7 站台 {station.StationNo} 的 DB 编号或字节范围无效。");
+                }
+            }
+            if (!device.Blocks.Any(b => station.ByteOffset >= b.BaseByteOffset
+                && (long)station.ByteOffset + map.WriteLength <= (long)b.BaseByteOffset + b.LengthBytes))
+            {
+                errors.Add($"S7 站台 {station.StationNo} 的内部写入范围未被数据块覆盖。");
+            }
         }
     }
 

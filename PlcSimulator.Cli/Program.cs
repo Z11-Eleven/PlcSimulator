@@ -204,8 +204,7 @@ static int Check(string[] args)
     if (loadResult.IsValid)
     {
         int srmCount = loadResult.Config.Devices.Count(
-            static d => string.Equals(d.Protocol, "Socket", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(d.Protocol, "S7", StringComparison.OrdinalIgnoreCase));
+            static d => d.Srm is not null);
 
         Console.WriteLine(
             $"配置有效：{loadResult.Config.Devices.Count} 台设备"
@@ -217,16 +216,26 @@ static int Check(string[] args)
 
         foreach (DeviceConfig device in loadResult.Config.Devices)
         {
-            if (string.Equals(device.Protocol, "Socket", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(device.Protocol, "S7", StringComparison.OrdinalIgnoreCase))
+            if (device.Srm is not null)
             {
                 PrintSrmDevice(device);
                 continue;
             }
 
             Console.WriteLine();
-            Console.WriteLine($"  设备 {device.Id}  {device.Ip}:{device.Port}  站号 {device.SlaveId}  对接协议 {device.ProtocolType}");
+            Console.WriteLine($"  设备 {device.Id}  {device.Ip}:{device.S7?.Port ?? device.Port}  站号 {device.SlaveId}  对接协议 {device.ProtocolType}");
 
+            if (device.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"    S7 监听 {device.Ip}:{device.S7!.Port}，地址单位：字节");
+                foreach (var station in device.Stations)
+                {
+                    var map = station.S7!;
+                    Console.WriteLine($"    站台 {station.StationNo}：读 DB{map.Read.DbNumber}.{map.Read.ByteOffset} 长 {station.LengthBytes}，"
+                        + $"写 DB{map.Write.DbNumber}.{map.Write.ByteOffset} 长 {map.WriteLength}");
+                }
+                continue;
+            }
             foreach (RegisterBlockConfig block in device.Blocks)
             {
                 Console.WriteLine(
@@ -402,15 +411,16 @@ static async Task<int> SrmAsync(string[] args)
     try
     {
         using var client = new SrmWcsProbe(device.Ip, ports);
+        byte forkNo = srm.FirstEnabledForkNo();
 
         Console.WriteLine();
         Console.WriteLine($"1) 下发取货指令 CR_GETC={SrmCommandType.GetC}（站台 {pick}）");
-        client.SendCommand(BuildCommand(SrmCommandType.GetC, taskNum: 1, forkNo: 1, actionPoint: pickPoint));
+        client.SendCommand(BuildCommand(SrmCommandType.GetC, taskNum: 1, forkNo: forkNo, actionPoint: pickPoint));
         await WaitForReportAsync(client, SrmFunctionReport.GetDone, cts.Token);
 
         Console.WriteLine();
         Console.WriteLine($"2) 下发放货指令 CR_PUTC={SrmCommandType.PutC}（站台 {put}）");
-        client.SendCommand(BuildCommand(SrmCommandType.PutC, taskNum: 1, forkNo: 1, actionPoint: putPoint));
+        client.SendCommand(BuildCommand(SrmCommandType.PutC, taskNum: 1, forkNo: forkNo, actionPoint: putPoint));
         await WaitForReportAsync(client, SrmFunctionReport.PutDone, cts.Token);
 
         Console.WriteLine();

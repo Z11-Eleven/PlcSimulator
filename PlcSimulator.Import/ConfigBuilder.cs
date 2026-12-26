@@ -12,6 +12,8 @@ public sealed class ImportOptions
 {
     public ImportDeviceKind DeviceKind { get; set; }
 
+    public string ConveyorTransport { get; set; } = "Modbus";
+
     public string SrmTransport { get; set; } = "Socket";
 
     public bool UseLoopbackIps { get; set; }
@@ -23,6 +25,13 @@ public sealed class ImportOptions
     public bool EnableDeviceInteraction { get; set; }
 
     public S7OptionsConfig S7 { get; set; } = new();
+
+    /// <summary>堆垛机 S7 指令 DB 显式覆盖；为空时原 S7 从 wdbaddr 提取，非 S7 回退默认值。</summary>
+    public int? SrmCommandDbOverride { get; set; }
+
+    /// <summary>堆垛机 S7 状态 DB 显式覆盖；为空时原 S7 从 rdbaddr 提取，非 S7 回退默认值。</summary>
+    public int? SrmStatusDbOverride { get; set; }
+
     public string InputPath { get; set; } = string.Empty;
 
     public string OutputPath { get; set; } = string.Empty;
@@ -69,7 +78,8 @@ public static class ConfigBuilder
         string ArrowDirection,
         string ZoneCode,
         string Remark,
-        string Field5);
+        string Field5,
+        ConveyorS7StationConfig? S7);
 
     public static SimulatorConfig Build(ImportTable table, ImportOptions options, out List<string> notes)
     {
@@ -77,6 +87,9 @@ public static class ConfigBuilder
         {
             return SrmConfigBuilder.Build(table, options, out notes);
         }
+        if (options.ConveyorTransport is not ("Modbus" or "S7"))
+        { throw new InvalidDataException("输送机通讯方式只能为 Modbus 或 S7。"); }
+        bool s7 = options.ConveyorTransport == "S7";
         notes = [];
 
         int iStationNo = table.IndexOf("stationno");
@@ -93,6 +106,8 @@ public static class ConfigBuilder
         int iW = table.IndexOf("width");
         int iH = table.IndexOf("height");
         int iProtocol = table.IndexOf("protocolType");
+        int iEquipmentType = table.IndexOf("equipmentType");
+        int iGroupName = table.IndexOf("groupname");
         int iArrow = table.IndexOf("arrowdirection");
         int iZone = table.IndexOf("zonecode");
         int iRemark = table.IndexOf("remark");
@@ -107,11 +122,20 @@ public static class ConfigBuilder
         List<Row> rows = [];
         int skippedBelongZero = 0;
         int skippedNoStationNo = 0;
+        Dictionary<string, int> skippedNonConveyor = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (string[] raw in table.Rows)
         {
             if (raw.Length == 0 || raw.All(string.IsNullOrWhiteSpace))
             {
+                continue;
+            }
+
+            string equipmentType = Normalize(ImportTable.Cell(raw, iEquipmentType));
+            string groupName = Normalize(ImportTable.Cell(raw, iGroupName));
+            if (TryGetNonConveyorKind(equipmentType, groupName, out string skippedKind))
+            {
+                skippedNonConveyor[skippedKind] = skippedNonConveyor.GetValueOrDefault(skippedKind) + 1;
                 continue;
             }
 
@@ -131,7 +155,7 @@ public static class ConfigBuilder
             rows.Add(new Row(
                 stationNo,
                 ImportTable.Cell(raw, iName),
-                options.IpOverride ?? ImportTable.Cell(raw, iUser),
+                string.IsNullOrWhiteSpace(options.IpOverride) ? ImportTable.Cell(raw, iUser) : options.IpOverride.Trim(),
                 FirstPart(ImportTable.Cell(raw, iObjects)),
                 ImportTable.Cell(raw, iBelong),
                 ImportTable.Cell(raw, iGroup),
@@ -146,7 +170,19 @@ public static class ConfigBuilder
                 ImportTable.Cell(raw, iArrow),
                 Normalize(ImportTable.Cell(raw, iZone)),
                 Normalize(ImportTable.Cell(raw, iRemark)),
-                Normalize(ImportTable.Cell(raw, iField5))));
+                Normalize(ImportTable.Cell(raw, iField5)),
+                s7 ? ParseS7(stationNo, ImportTable.Cell(raw, iObjects), ImportTable.Cell(raw, iValue), ImportTable.Cell(raw, iSignal)) : null));
+        }
+
+        if (skippedNonConveyor.Count > 0)
+        {
+            int totalSkipped = skippedNonConveyor.Values.Sum();
+            string breakdown = string.Join(
+                "、",
+                skippedNonConveyor
+                    .OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                    .Select(static kv => $"{kv.Key} {kv.Value} 条"));
+            notes.Add($"跳过非输送机设备行 {totalSkipped} 条（{breakdown}；输送机配置仅导入 Convery/Conveyor）。");
         }
 
         if (skippedBelongZero > 0)
@@ -159,21 +195,37 @@ public static class ConfigBuilder
             notes.Add($"跳过 stationno 为空的行 {skippedNoStationNo} 条。");
         }
 
-        int unit = options.ValueIsRegister ? 2 : 1;
+        if (rows.Count == 0 && skippedNonConveyor.Count > 0)
+        {
+            throw new InvalidDataException("点位表中没有可生成的输送机站台（所有有效行均属于非输送机设备）。");
+        }
+
+        int unit = !s7 && options.ValueIsRegister ? 2 : 1;
 
         List<DeviceConfig> devices = [];
 
         foreach (IGrouping<(string Ip, string Db, string Belong, string Group), Row> group in
-            rows.GroupBy(static r => (r.Ip, r.DbAddress, r.Belong, r.Group)))
+            rows.GroupBy(r => s7 ? (r.Ip, DbAddress: "", Belong: "", Group: "") : (r.Ip, r.DbAddress, r.Belong, r.Group)))
         {
             List<Row> members = [.. group.OrderBy(static r => r.Value).ThenBy(static r => r.StationNo, StringComparer.Ordinal)];
 
             List<StationConfig> stations = [];
             int maxEnd = 0;
+            var aliases = new Dictionary<string, int>(StringComparer.Ordinal);
 
             foreach (Row row in members)
             {
                 int byteOffset = row.Value * unit;
+                if (s7)
+                {
+                    var m = row.S7!;
+                    string key = $"{m.Read.DbNumber}:{m.Read.ByteOffset}:{row.SignalType}:{m.Write.DbNumber}:{m.Write.ByteOffset}:{m.WriteLength}:{m.Alarm?.DbNumber}:{m.Alarm?.ByteOffset}:{m.AlarmLength}";
+                    if (!aliases.TryGetValue(key, out byteOffset))
+                    {
+                        byteOffset = (maxEnd + 1) / 2 * 2;
+                        aliases[key] = byteOffset;
+                    }
+                }
                 int lengthBytes = row.SignalType * unit;
 
                 stations.Add(new StationConfig
@@ -183,6 +235,7 @@ public static class ConfigBuilder
                     Group = row.Group,
                     ByteOffset = byteOffset,
                     LengthBytes = lengthBytes,
+                    S7 = row.S7,
                     StationType = row.StationType,
                     LocationX = row.X,
                     LocationY = row.Y,
@@ -199,7 +252,7 @@ public static class ConfigBuilder
                     },
                 });
 
-                maxEnd = Math.Max(maxEnd, byteOffset + lengthBytes);
+                maxEnd = Math.Max(maxEnd, byteOffset + Math.Max(lengthBytes, row.S7?.WriteLength ?? 0));
             }
 
             string ip = group.Key.Ip;
@@ -207,16 +260,17 @@ public static class ConfigBuilder
 
             devices.Add(new DeviceConfig
             {
-                Id = $"CV-{belong}-{ip.Replace('.', '_')}",
+                Id = s7 ? $"CV-S7-{ip.Replace('.', '_')}" : $"CV-{belong}-{ip.Replace('.', '_')}",
                 Name = $"{belong}线输送机（由 wcs_opcitem 生成）",
                 Ip = ip,
-                Port = options.Port,
+                Port = s7 ? options.S7.Port : options.Port,
                 SlaveId = 1,
-                Protocol = "Modbus",
+                Protocol = s7 ? "S7" : "Modbus",
+                S7 = s7 ? new S7OptionsConfig { Port = options.S7.Port, MaxPduLength = options.S7.MaxPduLength } : null,
                 ProtocolTypeRaw = members[0].ProtocolType,
                 DeviceType = "Conveyor",
                 ProtocolType = options.ProtocolType,
-                ReadByteOrderPolicy = "NTI-ConveyorRead",
+                ReadByteOrderPolicy = s7 ? null : "NTI-ConveyorRead",
                 SingleFieldWriteByteOrderPolicy = "SingleFieldWrite",
                 PollHintMs = 1000,
                 Belong = belong,
@@ -232,6 +286,7 @@ public static class ConfigBuilder
         }
 
         notes.Add($"生成 {devices.Count} 台设备、{rows.Count} 个站台。");
+        if (s7) { notes.Add("S7 按字节使用导出的读/写 DB、偏移和长度；报警区默认零位图，条码不交换字节。"); }
 
         // 站台号重复时 WCS 只认第一个（ConveryPLC 用 StationsInfo.Find 按站台号查找），
         // 重复项的寄存器段会被永远丢弃 —— 通常意味着数据库录入有误，值得明确报出来。
@@ -240,7 +295,7 @@ public static class ConfigBuilder
         {
             string where = string.Join(
                 "、",
-                duplicated.Select(static r => $"字节 {r.Value * 2}"));
+                duplicated.Select(r => $"字节 {r.Value * unit}"));
 
             notes.Add(
                 $"警告：stationNo \"{duplicated.Key}\" 重复 {duplicated.Count()} 次（{where}）。"
@@ -251,7 +306,7 @@ public static class ConfigBuilder
         {
             Server = new ServerConfig
             {
-                Listen = [.. devices
+                Listen = [.. devices.Where(_ => !s7)
                     .Select(static d => d.Ip)
                     .Distinct(StringComparer.Ordinal)
                     .Select(ip => new ListenEndpointConfig { Ip = ip, Port = options.Port })],
@@ -271,6 +326,49 @@ public static class ConfigBuilder
             FaultInjection = new FaultInjectionConfig { Enabled = false },
             Devices = devices,
         };
+    }
+
+    private static ConveyorS7StationConfig ParseS7(string station, string objects, string values, string lengths)
+    {
+        int[] Parse(string raw, string name)
+        {
+            string[] parts = raw.Split(',');
+            if (parts.Length < 4 || parts.Take(4).Any(p => !int.TryParse(p.Trim(), out _)))
+            { throw new InvalidDataException($"S7 站台 {station} 的 {name} 需要至少包含读、写、扫码、报警四个逗号分隔整数。"); }
+            return parts.Take(4).Select(p => int.Parse(p.Trim())).ToArray();
+        }
+        int[] db = Parse(objects, "objects"), offset = Parse(values, "value"), length = Parse(lengths, "signaltype");
+        return new ConveyorS7StationConfig
+        {
+            Read = new() { DbNumber = db[0], ByteOffset = offset[0] },
+            Write = new() { DbNumber = db[1], ByteOffset = offset[1] }, WriteLength = length[1],
+            Alarm = length[3] == 0 ? null : new() { DbNumber = db[3], ByteOffset = offset[3] }, AlarmLength = length[3],
+        };
+    }
+
+    private static bool TryGetNonConveyorKind(string equipmentType, string groupName, out string kind)
+    {
+        if (equipmentType.Length > 0)
+        {
+            if (equipmentType.Equals("Convery", StringComparison.OrdinalIgnoreCase)
+                || equipmentType.Equals("Conveyor", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = string.Empty;
+                return false;
+            }
+
+            kind = equipmentType;
+            return true;
+        }
+
+        if (groupName.Equals("Robot", StringComparison.OrdinalIgnoreCase))
+        {
+            kind = groupName;
+            return true;
+        }
+
+        kind = string.Empty;
+        return false;
     }
 
     private static string FirstPart(string value)

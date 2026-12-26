@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "server": {
+    "listen": []
+  },
+  "devices": [
+    {
+      "id": "CV-S7-1",
+      "name": "S7 输送线示例",
+      "ip": "127.0.0.1",
+      "protocol": "S7",
+      "protocolType": "NTI",
+      "deviceType": "Conveyor",
+      "s7": {
+        "port": 102
+      },
+      "blocks": [
+        {
+          "baseByteOffset": 0,
+          "lengthBytes": 64
+        }
+      ],
+      "stations": [
+        {
+          "stationNo": "1001",
+          "name": "1001",
+          "byteOffset": 0,
+          "lengthBytes": 30,
+          "s7": {
+            "read": {
+              "dbNumber": 50,
+              "byteOffset": 100
+            },
+            "write": {
+              "dbNumber": 51,
+              "byteOffset": 200
+            },
+            "writeLength": 30,
+            "alarm": {
+              "dbNumber": 70,
+              "byteOffset": 0
+            },
+            "alarmLength": 12
+          },
+          "simulation": {
+            "actionDelayMs": 500,
+            "transferDelayMs": 500,
+            "jitterMs": 0
+          }
+        },
+        {
+          "stationNo": "1002",
+          "name": "1002",
+          "byteOffset": 32,
+          "lengthBytes": 30,
+          "s7": {
+            "read": {
+              "dbNumber": 50,
+              "byteOffset": 130
+            },
+            "write": {
+              "dbNumber": 51,
+              "byteOffset": 230
+            },
+            "writeLength": 30,
+            "alarm": {
+              "dbNumber": 70,
+              "byteOffset": 12
+            },
+            "alarmLength": 12
+          },
+          "simulation": {
+            "actionDelayMs": 500,
+            "transferDelayMs": 500,
+            "jitterMs": 0
+          }
+        }
+      ]
+    }
+  ]
+}

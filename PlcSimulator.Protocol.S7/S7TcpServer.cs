@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Frames;
 using PlcSimulator.Core.Protocol;
 
@@ -50,7 +51,16 @@ public sealed class S7TcpServer : IProtocolServer
             foreach (S7DeviceEndpoint endpoint in _endpoints)
             {
                 var listener = new TcpListener(endpoint.Address, endpoint.Port);
-                listener.Start();
+                try
+                {
+                    listener.Start();
+                }
+                catch (SocketException ex)
+                {
+                    throw new InvalidOperationException(
+                        LocalNetworkChecker.FormatBindError(ProtocolName, endpoint.Address, endpoint.Port, ex), ex);
+                }
+
                 _listeners.Add(listener);
             }
             for (int i = 0; i < _listeners.Count; i++)

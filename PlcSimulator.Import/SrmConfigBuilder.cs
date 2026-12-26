@@ -68,7 +68,9 @@ public static class SrmConfigBuilder
             }
             string rawProtocol = Common("protocoltype");
             string originalIp = Common("RIPADDR");
-            string ip = options.UseLoopbackIps ? Loopback(loopbackStart, devices.Count) : options.IpOverride?.Trim() ?? originalIp;
+            string ip = options.UseLoopbackIps
+                ? Loopback(loopbackStart, devices.Count)
+                : string.IsNullOrWhiteSpace(options.IpOverride) ? originalIp : options.IpOverride.Trim();
             if (!IPAddress.TryParse(ip, out _))
             {
                 throw new InvalidDataException($"设备 {id} 的监听 IP 无效。");
@@ -171,15 +173,23 @@ public static class SrmConfigBuilder
                 device.S7 = new S7OptionsConfig
                 {
                     Port = source.Port, MaxPduLength = source.MaxPduLength,
-                    Command = new() { DbNumber = source.Command.DbNumber, ByteOffset = source.Command.ByteOffset },
-                    Status = new() { DbNumber = source.Status.DbNumber, ByteOffset = source.Status.ByteOffset },
+                    Command = new() { DbNumber = options.SrmCommandDbOverride ?? source.Command.DbNumber, ByteOffset = source.Command.ByteOffset },
+                    Status = new() { DbNumber = options.SrmStatusDbOverride ?? source.Status.DbNumber, ByteOffset = source.Status.ByteOffset },
                     Alarm = new() { DbNumber = source.Alarm.DbNumber, ByteOffset = source.Alarm.ByteOffset },
                     CommandPayloadOffset = source.CommandPayloadOffset, StatusLength = source.StatusLength, AlarmLength = source.AlarmLength,
                 };
                 if (rawProtocol.Contains("S7", StringComparison.OrdinalIgnoreCase))
                 {
-                    device.S7.Command.DbNumber = Number(Common("wdbaddr"), id, "wdbaddr");
-                    device.S7.Status.DbNumber = Number(Common("rdbaddr"), id, "rdbaddr");
+                    if (!options.SrmCommandDbOverride.HasValue)
+                    {
+                        device.S7.Command.DbNumber = Number(Common("wdbaddr"), id, "wdbaddr");
+                    }
+
+                    if (!options.SrmStatusDbOverride.HasValue)
+                    {
+                        device.S7.Status.DbNumber = Number(Common("rdbaddr"), id, "rdbaddr");
+                    }
+
                     if (Common("rdblength").Length > 0)
                     {
                         device.S7.StatusLength = Number(Common("rdblength"), id, "rdblength");
@@ -193,7 +203,7 @@ public static class SrmConfigBuilder
                         }
                         notes.Add($"设备 {id} 导出写入区长度 {declaredLength}；指令布局采用所选的 {device.S7.CommandLength} 字节（负载偏移 {device.S7.CommandPayloadOffset}）。");
                     }
-                    notes.Add($"设备 {id} 沿用导出的指令/状态 DB；报警 DB 使用生成页指定值。");
+                    notes.Add($"设备 {id} 使用指令 DB{device.S7.Command.DbNumber} / 状态 DB{device.S7.Status.DbNumber}；报警 DB 使用生成页指定值。");
                 }
                 else
                 {

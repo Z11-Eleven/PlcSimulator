@@ -35,6 +35,10 @@ public sealed class SrmOptionsConfig
     /// <summary>货叉数：1 或 2。</summary>
     public int ForkCount { get; set; } = 2;
 
+    /// <summary>仅启用 2 号货叉时仍按协议使用编号 2。</summary>
+    public byte FirstEnabledForkNo()
+        => ForkCount == 1 && ForkType?.Split(';')[^1].Trim() == "2" ? (byte)2 : (byte)1;
+
     /// <summary>行走/定位耗时。</summary>
     public int TravelDelayMs { get; set; } = 1000;
 

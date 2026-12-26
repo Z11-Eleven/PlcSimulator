@@ -42,6 +42,8 @@ internal sealed class MiniWcsSrmClient : IDisposable
         _command.Write(frame);
     }
 
+    public void SendCommandBytes(ReadOnlySpan<byte> bytes) => _command.Write(bytes);
+
     public Task<byte[]> PollStatusAsync(CancellationToken cancellationToken = default)
         => PollAsync(_status, _statusFrameLength, cancellationToken);
 

@@ -24,6 +24,11 @@ public sealed class DeviceRuntime
             config.Id,
             config.Blocks.Select(static b => new RegisterBlock(b.Group, b.BaseByteOffset, b.LengthBytes)));
 
+        IncomingSpace = config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase)
+            ? new DeviceRegisterSpace(config.Id + "-commands",
+                config.Blocks.Select(b => new RegisterBlock(b.Group, b.BaseByteOffset, b.LengthBytes)))
+            : Space;
+
         // 按全部站台建图（含别名站台）：别名站台占着一个坐标位置，建图时去掉它
         // 会把经过该位置的路径整条切断。图只建一次，跑货与路径诊断共用同一张。
         Topology = StationTopology.Build(config.Stations);
@@ -67,6 +72,7 @@ public sealed class DeviceRuntime
     public ByteOrderPolicy IncomingPolicy => SingleFieldWritePolicy;
 
     public DeviceRegisterSpace Space { get; }
+    public DeviceRegisterSpace IncomingSpace { get; }
 
     /// <summary>
     /// 输送拓扑。跑货（<see cref="SimulationEngine.RegisterDevice"/>）与路径诊断共用同一张图，
@@ -123,7 +129,7 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
     {
         FieldDescriptor field = RequireWriteField(fieldName);
         Span<byte> buffer = stackalloc byte[2];
-        Device.Space.TryReadBytes(ByteOffset + field.ByteOffset, buffer);
+        Device.IncomingSpace.TryReadBytes(ByteOffset + field.ByteOffset, buffer);
         UndoWireTransform(buffer, field, Device.IncomingPolicy);
         return (ushort)((buffer[0] << 8) | buffer[1]);
     }
@@ -137,6 +143,7 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
         buffer[1] = (byte)(value & 0xFF);
         ApplyWireTransform(buffer, field, Device.ReadPolicy);
         Device.Space.TryWriteBytes(ByteOffset + field.ByteOffset, buffer);
+        MirrorOutgoing(fieldName, value);
     }
 
     public void WriteOutgoingU8(string fieldName, byte value)
@@ -145,13 +152,14 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
         Span<byte> buffer = stackalloc byte[1];
         buffer[0] = value;
         Device.Space.TryWriteBytes(ByteOffset + field.ByteOffset, buffer);
+        MirrorOutgoing(fieldName, value);
     }
 
     public byte ReadIncomingU8(string fieldName)
     {
         FieldDescriptor field = RequireWriteField(fieldName);
         Span<byte> buffer = stackalloc byte[1];
-        Device.Space.TryReadBytes(ByteOffset + field.ByteOffset, buffer);
+        Device.IncomingSpace.TryReadBytes(ByteOffset + field.ByteOffset, buffer);
         return buffer[0];
     }
 
@@ -160,7 +168,7 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
     {
         FieldDescriptor field = RequireWriteField(fieldName);
         Span<byte> buffer = stackalloc byte[Math.Max(1, field.Length)];
-        Device.Space.TryReadBytes(ByteOffset + field.ByteOffset, buffer);
+        Device.IncomingSpace.TryReadBytes(ByteOffset + field.ByteOffset, buffer);
         UndoWireTransform(buffer, field, Device.IncomingPolicy);
         return DecodeAscii(buffer);
     }
@@ -180,13 +188,14 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
 
         ApplyWireTransform(buffer, field, Device.ReadPolicy);
         Device.Space.TryWriteBytes(ByteOffset + field.ByteOffset, buffer);
+        MirrorOutgoing(fieldName, value);
     }
 
     /// <summary>清空 WCS 写入侧的某字段。</summary>
     public void ClearIncoming(string fieldName)
     {
         FieldDescriptor field = RequireWriteField(fieldName);
-        Device.Space.TryClearRange(ByteOffset + field.ByteOffset, field.SizeInBytes);
+        Device.IncomingSpace.TryClearRange(ByteOffset + field.ByteOffset, field.SizeInBytes);
     }
 
     /// <summary>随货移动的任务字段。心跳是对握手，不属于随货信息，因此不在其列。</summary>
@@ -248,8 +257,46 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
 
             if (Device.ProtocolTemplate.TryGetWriteField(name, out FieldDescriptor writeField))
             {
-                Device.Space.TryClearRange(ByteOffset + writeField.ByteOffset, writeField.SizeInBytes);
+                Device.IncomingSpace.TryClearRange(ByteOffset + writeField.ByteOffset, writeField.SizeInBytes);
             }
+        }
+    }
+
+    public ushort ReadS7Command()
+    {
+        Span<byte> bytes = stackalloc byte[2];
+        Device.IncomingSpace.TryReadBytes(ByteOffset + 2, bytes);
+        return (ushort)((bytes[0] << 8) | bytes[1]);
+    }
+
+    private void MirrorOutgoing(string name, object value)
+    {
+        if (ReferenceEquals(Device.IncomingSpace, Device.Space)
+            || !Device.ProtocolTemplate.TryGetWriteField(name, out var field)) { return; }
+        byte[] bytes = new byte[field.SizeInBytes];
+        if (value is string str)
+        {
+            for (int i = 0; i < Math.Min(str.Length, bytes.Length); i++) { bytes[i] = (byte)str[i]; }
+        }
+        else
+        {
+            ushort number = Convert.ToUInt16(value);
+            if (bytes.Length == 1) { bytes[0] = (byte)number; }
+            else { bytes[0] = (byte)(number >> 8); bytes[1] = (byte)number; }
+        }
+        ApplyWireTransform(bytes, field, Device.IncomingPolicy);
+        Device.IncomingSpace.TryWriteBytes(ByteOffset + field.ByteOffset, bytes);
+    }
+
+    /// <summary>将客户端写字段投影到上报布局，保留状态字及其他只读字段。</summary>
+    public void PublishIncomingFields(int offset, int length)
+    {
+        foreach (var field in Device.ProtocolTemplate.WriteFields)
+        {
+            if (field.ByteOffset >= offset + length || field.EndByteOffset <= offset
+                || !Device.ProtocolTemplate.TryGetReadField(field.Name, out _)) { continue; }
+            if (field.Kind == FieldKind.Ascii) { WriteOutgoingAscii(field.Name, ReadIncomingAscii(field.Name)); }
+            else { WriteOutgoingNumber(field.Name, ReadIncomingU16(field.Name)); }
         }
     }
 

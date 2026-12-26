@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
+using PlcSimulator.Core.Frames;
+using PlcSimulator.Protocol.Socket;
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Protocols;
 using PlcSimulator.Devices.Srm;
@@ -156,6 +160,150 @@ public class SrmSocketEndToEndTests
             Assert.Single(host.SrmDevices);
             Assert.Equal(3, host.Endpoints.Count);
         }
+    }
+
+    [Theory]
+    [InlineData("2;2")]
+    [InlineData("3;2")]
+    public async Task Fork2Only_WcsFrames_ReportTaskFaceAndCompleteCycle(string forkType)
+    {
+        var config = TestConfigFactory.BuildSrm(TestPorts.Next(), TestPorts.Next(), TestPorts.Next(), 50, 50);
+        config.Devices[0].ProtocolType = "NTI_Socket";
+        config.Devices[0].Srm!.ForkCount = 1;
+        config.Devices[0].Srm!.ForkType = forkType;
+        Assert.True(ConfigLoader.Validate(config).IsValid);
+
+        var log = new RingBufferFrameLog(capacity: 256);
+        await using var host = SimulatorHost.Create(config, log);
+        await host.StartAsync();
+        using var client = new MiniWcsSrmClient(host.SrmDevices[0].Ports);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        // 独立按 WCS 线报文构造指令：两字节前导、23 字节负载、末尾对齐。
+        byte[] command = new byte[26];
+        command[2] = 0x12;
+        command[3] = 0x34;
+        command[6] = 112;
+        command[9] = 2;
+        command[10] = 2;
+        command[11] = 1;
+        command[23] = (byte)'A';
+        command[24] = (byte)'B';
+        client.SendCommandBytes(command.AsSpan(0, 11));
+        Assert.Equal(SrmFunctionReport.Idle, (await client.PollStatusAsync(timeout.Token))[6]);
+        client.SendCommandBytes(command.AsSpan(11));
+
+        byte[] picked = await client.WaitForReportAsync(121, cancellationToken: timeout.Token);
+        Assert.Equal(74, picked.Length);
+        Assert.Equal(0x1234, (picked[2] << 8) | picked[3]);
+        Assert.Equal(0, (picked[4] << 8) | picked[5]);
+        Assert.Equal(2, picked[8]);
+        Assert.Equal(2, picked[9]);
+        Assert.Equal(0, picked[20]);
+        Assert.Equal((byte)'B', picked[21]);
+
+        command[6] = 128;
+        command[10] = 3;
+        client.SendCommandBytes(command);
+        byte[] placed = await client.WaitForReportAsync(137, cancellationToken: timeout.Token);
+        Assert.Equal(0, placed[8]);
+        Assert.Equal(3, placed[10]);
+        Assert.Equal((byte)'B', placed[21]);
+
+        Array.Clear(command);
+        command[9] = 1; // WCS 默认的全机清除，尽管设备只启用了 2 号货叉。
+        client.SendCommandBytes(command);
+        byte[] idle = await client.WaitForReportAsync(0, cancellationToken: timeout.Token);
+        Assert.Equal(0, (idle[2] << 8) | idle[3]);
+        Assert.Equal(0, idle[9]);
+        Assert.Equal(0, idle[21]);
+        byte[] alarms = await client.PollAlarmAsync(timeout.Token);
+        Assert.Equal(100, alarms.Length);
+        Assert.All(alarms, value => Assert.Equal(0, value));
+        Assert.Equal(new byte[] { 112, 128, 0 }, log.Snapshot()
+            .Where(entry => entry.Direction == FrameDirection.Received && entry.Raw?.Length == 26)
+            .Select(entry => entry.Raw![6]).ToArray());
+    }
+
+    [Fact]
+    public async Task DualForkPick_ReportsBoth_ThenSingleForkPutReportsItsOwnAction()
+    {
+        await using var host = await StartSrmAsync();
+        using var client = new MiniWcsSrmClient(host.SrmDevices[0].Ports);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var pick = BuildCommand(SrmCommandType.GetC, 1001, 2) with
+        {
+            ForkNo = 3, Fork2TaskNum = 1002, Face1 = (byte)'A', Face2 = (byte)'B',
+        };
+        client.SendCommand(pick);
+        byte[] picked = await client.WaitForReportAsync(SrmFunctionReport.GetDone, cancellationToken: timeout.Token);
+        Assert.Equal(3, picked[8]);
+        Assert.Equal(3, picked[9]);
+        Assert.Equal((byte)'A', picked[20]);
+        Assert.Equal((byte)'B', picked[21]);
+
+        var put = BuildCommand(SrmCommandType.PutC, 1001, 3);
+        client.SendCommand(put with { ForkNo = 2, Fork1TaskNum = 0, Fork2TaskNum = 1002 });
+        byte[] placed2 = await client.WaitForReportAsync(SrmFunctionReport.PutDone, cancellationToken: timeout.Token);
+        Assert.Equal(2, placed2[9]);
+        Assert.Equal(1, placed2[8]); // 仅 1 号货叉仍有货。
+        client.SendCommand(put);
+        byte[] running1 = await client.WaitForReportAsync(SrmFunctionReport.PutPosRunning, cancellationToken: timeout.Token);
+        Assert.Equal(1, running1[9]);
+        await client.WaitForReportAsync(SrmFunctionReport.PutDone, cancellationToken: timeout.Token);
+        client.SendCommand(BuildCommand(SrmCommandType.NoFunc, 0, 1));
+        byte[] idle = await client.WaitForReportAsync(SrmFunctionReport.Idle, cancellationToken: timeout.Token);
+        Assert.All(idle[2..6], value => Assert.Equal(0, value));
+    }
+
+    [Fact]
+    public async Task ThreeStackers_OneWcs_AllNineConnectionsRemainAvailable()
+    {
+        var config = TestConfigFactory.BuildSrm(TestPorts.Next(), TestPorts.Next(), TestPorts.Next());
+        for (int i = 2; i <= 3; i++)
+        {
+            var device = TestConfigFactory.BuildSrm(TestPorts.Next(), TestPorts.Next(), TestPorts.Next()).Devices[0];
+            device.Id = $"SC{i:D2}";
+            config.Devices.Add(device);
+        }
+        // 旧实现将九条连接累计到同一个来源 IP，超过默认上限八条。
+        Assert.True(ConfigLoader.Validate(config).IsValid);
+        await using var host = SimulatorHost.Create(config);
+        await host.StartAsync();
+        using var first = new MiniWcsSrmClient(host.SrmDevices[0].Ports);
+        using var second = new MiniWcsSrmClient(host.SrmDevices[1].Ports);
+        using var third = new MiniWcsSrmClient(host.SrmDevices[2].Ports);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        foreach (var client in new[] { first, second, third })
+        {
+            Assert.Equal(SrmFunctionMode.Standby, (await client.PollStatusAsync(timeout.Token))[7]);
+            Assert.Equal(100, (await client.PollAlarmAsync(timeout.Token)).Length);
+            client.SendCommand(BuildCommand(SrmCommandType.GetC, 1001, 2));
+            await client.WaitForReportAsync(SrmFunctionReport.GetDone, cancellationToken: timeout.Token);
+        }
+    }
+
+    [Fact]
+    public async Task CommandPort_RemainsConnectedPastPollingIdleTimeout()
+    {
+        var config = TestConfigFactory.BuildSrm(TestPorts.Next(), TestPorts.Next(), TestPorts.Next());
+        var device = SrmDeviceRuntime.Create(config.Devices[0]);
+        var ports = device.Ports;
+        await using var server = new SocketTcpServer(
+            [new SocketDeviceEndpoint(IPAddress.Loopback, ports.Command, ports.Status, ports.Alarm, device)],
+            new SocketServerOptions { IdleTimeoutMs = 100 });
+        await server.StartAsync();
+        using var client = new TcpClient();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        await client.ConnectAsync(IPAddress.Loopback, ports.Command, timeout.Token);
+        var stream = client.GetStream();
+        var frame = new byte[26];
+        SrmFrames.BuildCommandFrame(BuildCommand(SrmCommandType.GetC, 1001, 2), frame);
+        await stream.WriteAsync(frame, timeout.Token);
+        while (device.PendingCommandCount < 1) { await Task.Delay(10, timeout.Token); }
+        await Task.Delay(350, timeout.Token);
+        await stream.WriteAsync(frame, timeout.Token);
+        while (device.PendingCommandCount < 2) { await Task.Delay(10, timeout.Token); }
     }
 
     private static async Task<SimulatorHost> StartSrmAsync(
