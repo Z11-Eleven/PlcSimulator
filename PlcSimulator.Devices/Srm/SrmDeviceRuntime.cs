@@ -21,6 +21,7 @@ public sealed class SrmDeviceRuntime : ISocketDeviceSession, IS7DeviceSession
     private readonly bool[] _s7Received;
     private readonly bool[] _modbusReceived;
     private readonly int _socketPayloadOffset;
+    private long _alarmRevision;
 
     private SrmDeviceRuntime(
         DeviceConfig config,
@@ -153,6 +154,9 @@ public sealed class SrmDeviceRuntime : ISocketDeviceSession, IS7DeviceSession
             : Ports.AlarmFrameLength;
 
     public long DroppedCommands { get; private set; }
+
+    /// <summary>报警位图单调递增版本号，供 UI 轻量检测变化而不与脏区队列争抢。</summary>
+    public long AlarmRevision => Volatile.Read(ref _alarmRevision);
 
     public static SrmDeviceRuntime Create(
         DeviceConfig config,
@@ -407,7 +411,13 @@ public sealed class SrmDeviceRuntime : ISocketDeviceSession, IS7DeviceSession
 
             error = string.Empty;
             byte mask = (byte)(1 << bitInByte);
-            return Space.TryModifyByte(baseOffset + relByte, mask, bitVal ? mask : (byte)0);
+            bool modified = Space.TryModifyByte(baseOffset + relByte, mask, bitVal ? mask : (byte)0);
+            if (modified && string.Equals(area, "alarm", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref _alarmRevision);
+            }
+
+            return modified;
         }
 
         int spanLen = Math.Max(length, field.MaxEndByteOffset);
@@ -428,6 +438,11 @@ public sealed class SrmDeviceRuntime : ISocketDeviceSession, IS7DeviceSession
         else
         {
             Space.TryWriteBytes(baseOffset + field.ByteOffset, buffer.Slice(field.ByteOffset, field.EffectiveSizeInBytes));
+        }
+
+        if (string.Equals(area, "alarm", StringComparison.OrdinalIgnoreCase))
+        {
+            Interlocked.Increment(ref _alarmRevision);
         }
 
         if (string.Equals(area, "command", StringComparison.OrdinalIgnoreCase) && Config.S7 is { } s7)
@@ -486,6 +501,73 @@ public sealed class SrmDeviceRuntime : ISocketDeviceSession, IS7DeviceSession
     {
         byte[] zeros = new byte[AlarmAreaLength];
         Space.TryWriteBytes(AlarmAreaBase, zeros);
+        Interlocked.Increment(ref _alarmRevision);
+    }
+
+    /// <summary>读取当前报警位图完整原始字节（同步覆盖 S7 DB70 / Socket 6000 / Modbus 报警区）。</summary>
+    public byte[] ReadAlarmBytes()
+    {
+        byte[] buffer = new byte[AlarmAreaLength];
+        Space.TryReadBytes(AlarmAreaBase, buffer);
+        return buffer;
+    }
+
+    /// <summary>按字节偏移与位索引原子置位或清除单个报警位；越界时返回 false 不抛异常。</summary>
+    public bool SetAlarmBit(int byteOffset, int bitIndex, bool active)
+    {
+        if (byteOffset < 0 || byteOffset >= AlarmAreaLength || bitIndex is < 0 or > 7)
+        {
+            return false;
+        }
+
+        byte mask = (byte)(1 << bitIndex);
+        bool ok = Space.TryModifyByte(AlarmAreaBase + byteOffset, mask, active ? mask : (byte)0);
+        if (ok)
+        {
+            Interlocked.Increment(ref _alarmRevision);
+        }
+
+        return ok;
+    }
+
+    /// <summary>列出当前全部置位的报警位（按字节偏移、位索引升序）。</summary>
+    public IReadOnlyList<SrmAlarmBit> GetActiveAlarmBits()
+    {
+        byte[] bytes = ReadAlarmBytes();
+        List<SrmAlarmBit> active = [];
+
+        for (int b = 0; b < bytes.Length; b++)
+        {
+            byte value = bytes[b];
+            if (value == 0)
+            {
+                continue;
+            }
+
+            for (int bit = 0; bit < 8; bit++)
+            {
+                if ((value & (1 << bit)) != 0)
+                {
+                    active.Add(new SrmAlarmBit(b, bit));
+                }
+            }
+        }
+
+        return active;
+    }
+
+    /// <summary>读取指定逻辑区（command / status / alarm）的完整原始字节，供原始字节视图展示。</summary>
+    public byte[] ReadAreaBytes(string area)
+    {
+        (int baseOffset, int length) = ResolveAreaRange(area);
+        if (length <= 0)
+        {
+            return [];
+        }
+
+        byte[] buffer = new byte[length];
+        Space.TryReadBytes(baseOffset, buffer);
+        return buffer;
     }
 
     public void ApplyInitialValues()
@@ -625,3 +707,6 @@ public sealed class SrmDeviceRuntime : ISocketDeviceSession, IS7DeviceSession
 
     private static int Align16(int value) => ((value + 15) / 16) * 16;
 }
+
+/// <summary>一条活跃报警位的坐标（相对报警区起始字节的偏移与位索引 0..7）。</summary>
+public readonly record struct SrmAlarmBit(int ByteOffset, int BitIndex);

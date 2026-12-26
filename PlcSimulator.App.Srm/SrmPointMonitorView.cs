@@ -1,4 +1,5 @@
 using PlcSimulator.App.Shared;
+using PlcSimulator.Core;
 using PlcSimulator.Core.Protocols;
 using PlcSimulator.Devices.Srm;
 using PlcSimulator.Hosting;
@@ -6,8 +7,9 @@ using PlcSimulator.Hosting;
 namespace PlcSimulator.App.Srm;
 
 /// <summary>
-/// 堆垛机点位监视表：按逻辑区（command / status / alarm）逐字段显示与在线修改字节/位映射值，
-/// 并支持一键「发送当前指令区」触发状态机执行。
+/// 堆垛机点位/帧监视表：
+/// 上屏按逻辑区（command / status / alarm）逐字段显示传输映射地址与在线编辑，
+/// 下屏实时展示所选逻辑区的原始字节（Hex + ASCII）转储并支持复制。
 /// </summary>
 public sealed class SrmPointMonitorView : UserControl
 {
@@ -15,9 +17,10 @@ public sealed class SrmPointMonitorView : UserControl
     private const int ColumnArea = 1;
     private const int ColumnField = 2;
     private const int ColumnOffset = 3;
-    private const int ColumnKind = 4;
-    private const int ColumnValue = 5;
-    private const int ColumnChanged = 6;
+    private const int ColumnTransportAddr = 4;
+    private const int ColumnKind = 5;
+    private const int ColumnValue = 6;
+    private const int ColumnChanged = 7;
 
     private static readonly string[] OrderedAreas = ["command", "status", "alarm"];
 
@@ -35,7 +38,23 @@ public sealed class SrmPointMonitorView : UserControl
     private readonly Button _clearFilterButton = new() { Text = "清除", Width = 62, Height = 26, Margin = new Padding(0, 1, 10, 0) };
     private readonly Button _submitCommandButton = new() { Text = "发送当前指令区", Width = 124, Height = 28, Margin = new Padding(0, 0, 12, 0) };
     private readonly Label _countLabel = new() { AutoSize = true, Margin = new Padding(4, 6, 4, 0) };
+
+    private readonly SplitContainer _split = new()
+    {
+        Dock = DockStyle.Fill,
+        Orientation = Orientation.Horizontal,
+    };
+
     private readonly BufferedDataGridView _grid = new();
+
+    private readonly Panel _rawPanel = new() { Dock = DockStyle.Fill, Padding = new Padding(0, 4, 0, 0) };
+    private readonly ToolStrip _rawStrip = new() { Dock = DockStyle.Top, GripStyle = ToolStripGripStyle.Hidden };
+    private readonly ToolStripLabel _rawTitle = new("原始字节（选择设备与逻辑区查看）");
+    private readonly ToolStripComboBox _rawAreaCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 110 };
+    private readonly ToolStripButton _copyHexButton = new("复制完整 Hex") { Alignment = ToolStripItemAlignment.Right };
+    private readonly ToolStripButton _copyDumpButton = new("复制 Hex+ASCII") { Alignment = ToolStripItemAlignment.Right };
+    private readonly CardPanel _rawCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
+    private readonly TextBox _rawBox = new();
 
     private readonly List<SrmPointRow> _allRows = [];
     private readonly List<SrmPointRow> _rows = [];
@@ -43,11 +62,25 @@ public sealed class SrmPointMonitorView : UserControl
     private readonly List<SrmDeviceRange> _deviceRanges = [];
     private readonly List<SrmDeviceRuntime> _devices = [];
 
+    private bool _splitInitialized;
+    private byte[] _lastRawBytes = [];
+
     public SrmPointMonitorView()
     {
         Dock = DockStyle.Fill;
         Font = UiTheme.UiFont;
         BuildToolbarAndGrid();
+    }
+
+    protected override void OnLayout(LayoutEventArgs levent)
+    {
+        base.OnLayout(levent);
+
+        if (!_splitInitialized && _split.Height > 300)
+        {
+            _splitInitialized = true;
+            _split.SplitterDistance = Math.Clamp((int)(_split.Height * 0.66), 160, _split.Height - 130);
+        }
     }
 
     public void Bind(SimulatorHost host)
@@ -76,6 +109,7 @@ public sealed class SrmPointMonitorView : UserControl
         _deviceFilter.SelectedIndex = 0;
         _areaFilter.SelectedIndex = 0;
         ApplyFilter();
+        RefreshRawDump(force: true);
     }
 
     public void ApplyTheme()
@@ -83,6 +117,10 @@ public sealed class SrmPointMonitorView : UserControl
         UiTheme.Apply(this);
         UiTheme.MutedLabel(_countLabel);
         UiTheme.AccentButton(_submitCommandButton);
+        _rawTitle.ForeColor = UiTheme.Colors.Muted;
+        _rawBox.BorderStyle = BorderStyle.None;
+        _rawBox.BackColor = UiTheme.Colors.Surface;
+        _rawBox.ForeColor = UiTheme.Colors.Text;
         _grid.Invalidate();
     }
 
@@ -93,6 +131,8 @@ public sealed class SrmPointMonitorView : UserControl
             return;
         }
 
+        bool anyDirty = false;
+
         foreach (SrmDeviceRange range in _deviceRanges)
         {
             List<(int Start, int End)> dirty = range.Device.Space.TakeDirtyRanges();
@@ -101,6 +141,7 @@ public sealed class SrmPointMonitorView : UserControl
                 continue;
             }
 
+            anyDirty = true;
             DateTime now = DateTime.Now;
             int end = range.RowStart + range.RowCount;
 
@@ -115,6 +156,11 @@ public sealed class SrmPointMonitorView : UserControl
                 }
             }
         }
+
+        if (anyDirty)
+        {
+            RefreshRawDump(force: false);
+        }
     }
 
     private void BuildToolbarAndGrid()
@@ -127,8 +173,21 @@ public sealed class SrmPointMonitorView : UserControl
         };
 
         _areaFilter.Items.AddRange(["全部区域", "command", "status", "alarm"]);
-        _deviceFilter.SelectedIndexChanged += (_, _) => ApplyFilter();
-        _areaFilter.SelectedIndexChanged += (_, _) => ApplyFilter();
+        _deviceFilter.SelectedIndexChanged += (_, _) =>
+        {
+            ApplyFilter();
+            RefreshRawDump(force: true);
+        };
+        _areaFilter.SelectedIndexChanged += (_, _) =>
+        {
+            ApplyFilter();
+            if (_areaFilter.SelectedIndex > 0 && _areaFilter.SelectedItem is string area)
+            {
+                _rawAreaCombo.SelectedItem = area;
+            }
+
+            RefreshRawDump(force: true);
+        };
         _searchBox.TextChanged += (_, _) => ApplyFilter();
         _searchBox.KeyDown += (_, e) =>
         {
@@ -166,21 +225,114 @@ public sealed class SrmPointMonitorView : UserControl
         _grid.SelectionMode = DataGridViewSelectionMode.CellSelect;
         _grid.EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2;
 
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 90, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "逻辑区", FillWeight = 75, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字段", FillWeight = 155, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字节偏移（区基址+相对）", FillWeight = 125, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", FillWeight = 95, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前值（可编辑）", FillWeight = 130, ReadOnly = false });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "最后变更", FillWeight = 90, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 82, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "逻辑区", FillWeight = 70, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字段", FillWeight = 148, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "数据区偏移", FillWeight = 108, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "传输地址映射", FillWeight = 126, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", FillWeight = 88, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前值（可编辑）", FillWeight = 128, ReadOnly = false });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "最后变更", FillWeight = 86, ReadOnly = true });
 
         _grid.CellValueNeeded += OnCellValueNeeded;
         _grid.CellEndEdit += OnCellEndEdit;
         _grid.CellFormatting += OnCellFormatting;
+        _grid.CurrentCellChanged += OnCurrentCellChanged;
         _grid.DataError += (_, e) => e.ThrowException = false;
 
-        Controls.Add(_grid);
+        _rawAreaCombo.Items.AddRange(["command", "status", "alarm"]);
+        _rawAreaCombo.SelectedIndex = 1; // 默认看状态区
+        _rawAreaCombo.SelectedIndexChanged += (_, _) => RefreshRawDump(force: true);
+        _copyHexButton.Click += (_, _) => CopyRaw(asDump: false);
+        _copyDumpButton.Click += (_, _) => CopyRaw(asDump: true);
+
+        _rawStrip.Items.Add(new ToolStripLabel("原始区"));
+        _rawStrip.Items.Add(_rawAreaCombo);
+        _rawStrip.Items.Add(new ToolStripSeparator());
+        _rawStrip.Items.Add(_rawTitle);
+        _rawStrip.Items.Add(_copyDumpButton);
+        _rawStrip.Items.Add(_copyHexButton);
+
+        _rawBox.Dock = DockStyle.Fill;
+        _rawBox.Multiline = true;
+        _rawBox.ReadOnly = true;
+        _rawBox.WordWrap = false;
+        _rawBox.ScrollBars = ScrollBars.Both;
+        _rawBox.Font = UiTheme.MonoFont;
+
+        _rawCard.Controls.Add(_rawBox);
+        _rawPanel.Controls.Add(_rawCard);
+        _rawPanel.Controls.Add(_rawStrip);
+
+        _split.Panel1MinSize = 150;
+        _split.Panel2MinSize = 110;
+        _split.Panel1.Controls.Add(_grid);
+        _split.Panel2.Controls.Add(_rawPanel);
+
+        Controls.Add(_split);
         Controls.Add(_toolbarCard);
+    }
+
+    private void OnCurrentCellChanged(object? sender, EventArgs e)
+    {
+        if (_grid.CurrentCell is { RowIndex: >= 0 } cell && cell.RowIndex < _rows.Count)
+        {
+            SrmPointRow row = _rows[cell.RowIndex];
+            if (!string.Equals(_rawAreaCombo.SelectedItem?.ToString(), row.Area, StringComparison.OrdinalIgnoreCase))
+            {
+                _rawAreaCombo.SelectedItem = row.Area;
+            }
+            else
+            {
+                RefreshRawDump(force: true);
+            }
+        }
+    }
+
+    private void RefreshRawDump(bool force)
+    {
+        SrmDeviceRuntime? device = ResolveTargetDevice();
+        string area = _rawAreaCombo.SelectedItem?.ToString() ?? "status";
+
+        if (device is null)
+        {
+            _lastRawBytes = [];
+            _rawTitle.Text = "原始字节（请先选择一台堆垛机）";
+            _rawBox.Clear();
+            return;
+        }
+
+        byte[] bytes = device.ReadAreaBytes(area);
+        if (!force && bytes.AsSpan().SequenceEqual(_lastRawBytes))
+        {
+            return;
+        }
+
+        _lastRawBytes = bytes;
+        _rawTitle.Text = $"{device.DeviceId} · {area} · {FormatAreaTransportHeader(device, area)} · 共 {bytes.Length} 字节";
+        string dump = HexFormat.FormatDump(bytes);
+        if (!string.Equals(_rawBox.Text, dump, StringComparison.Ordinal))
+        {
+            _rawBox.Text = dump;
+        }
+    }
+
+    private void CopyRaw(bool asDump)
+    {
+        if (_lastRawBytes.Length == 0)
+        {
+            return;
+        }
+
+        string text = asDump ? HexFormat.FormatDump(_lastRawBytes) : HexFormat.ToHex(_lastRawBytes);
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch (Exception)
+        {
+            // 剪贴板占用时静默忽略。
+        }
     }
 
     private void ApplyFilter()
@@ -248,6 +400,7 @@ public sealed class SrmPointMonitorView : UserControl
                 ? row.Field.Name
                 : $"{row.Field.DisplayName}（{row.Field.Name}）",
             ColumnOffset => FormatOffset(row),
+            ColumnTransportAddr => FormatTransportAddress(row),
             ColumnKind => FormatKind(row.Field),
             ColumnValue => row.Device.ReadFieldText(row.Area, row.Field),
             ColumnChanged => _lastChanged.TryGetValue(row, out DateTime dt) ? dt.ToString("HH:mm:ss.fff") : string.Empty,
@@ -278,6 +431,7 @@ public sealed class SrmPointMonitorView : UserControl
         else
         {
             _lastChanged[row] = DateTime.Now;
+            RefreshRawDump(force: true);
         }
 
         _grid.InvalidateRow(e.RowIndex);
@@ -312,7 +466,7 @@ public sealed class SrmPointMonitorView : UserControl
         {
             e.CellStyle.ForeColor = UiTheme.Colors.Muted;
         }
-        else if (e.ColumnIndex is ColumnOffset or ColumnChanged)
+        else if (e.ColumnIndex is ColumnOffset or ColumnTransportAddr or ColumnChanged)
         {
             e.CellStyle.ForeColor = UiTheme.Colors.Muted;
         }
@@ -345,7 +499,7 @@ public sealed class SrmPointMonitorView : UserControl
             return _rows[_grid.CurrentCell.RowIndex].Device;
         }
 
-        return _devices.Count == 1 ? _devices[0] : null;
+        return _devices.Count > 0 ? _devices[0] : null;
     }
 
     private static string FormatOffset(SrmPointRow row)
@@ -359,6 +513,64 @@ public sealed class SrmPointMonitorView : UserControl
         return field.DataType == FieldKind.Bit && field.BitIndex is int bit
             ? $"{text} (bit {bit})"
             : text;
+    }
+
+    private static string FormatTransportAddress(SrmPointRow row)
+    {
+        int rel = row.Field.ByteIndices is { Count: > 0 } indices ? indices[0] : row.Field.ByteOffset;
+
+        if (row.Device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && row.Device.Config.S7 is { } s7)
+        {
+            (int db, int baseOff) = row.Area switch
+            {
+                "command" => (s7.Command.DbNumber, s7.Command.ByteOffset + s7.CommandPayloadOffset),
+                "alarm" => (s7.Alarm.DbNumber, s7.Alarm.ByteOffset),
+                _ => (s7.Status.DbNumber, s7.Status.ByteOffset),
+            };
+            return $"DB{db}.DBB{baseOff + rel}";
+        }
+
+        if (row.Device.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase))
+        {
+            (int areaBase, _) = row.Device.ResolveAreaRange(row.Area);
+            int abs = areaBase + rel;
+            return $"Reg {abs / 2} (+{abs})";
+        }
+
+        (int port, int payloadOff) = row.Area switch
+        {
+            "command" => (row.Device.Ports.Command, row.Device.ProtocolDefinition.GetArea("command")?.PayloadOffset ?? SrmLayout.CommandPayloadOffset),
+            "alarm" => (row.Device.Ports.Alarm, 0),
+            _ => (row.Device.Ports.Status, 0),
+        };
+        return $"Port {port} +{payloadOff + rel}";
+    }
+
+    private static string FormatAreaTransportHeader(SrmDeviceRuntime device, string area)
+    {
+        if (device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && device.Config.S7 is { } s7)
+        {
+            return area switch
+            {
+                "command" => $"S7 DB{s7.Command.DbNumber}.{s7.Command.ByteOffset}（负载+{s7.CommandPayloadOffset}）",
+                "alarm" => $"S7 DB{s7.Alarm.DbNumber}.{s7.Alarm.ByteOffset}",
+                _ => $"S7 DB{s7.Status.DbNumber}.{s7.Status.ByteOffset}",
+            };
+        }
+
+        if (device.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase))
+        {
+            (int baseOff, _) = device.ResolveAreaRange(area);
+            return $"Modbus 寄存器 {baseOff / 2}（字节 +{baseOff}）";
+        }
+
+        int port = area switch
+        {
+            "command" => device.Ports.Command,
+            "alarm" => device.Ports.Alarm,
+            _ => device.Ports.Status,
+        };
+        return $"Socket 端口 {port}";
     }
 
     private static string FormatKind(ProtocolFieldConfig field)

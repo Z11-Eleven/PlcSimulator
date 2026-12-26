@@ -252,6 +252,91 @@ public sealed class ConveyorStationMachine
         Transition(loaded ? StationState.Loaded : StationState.Idle, loaded ? "手动注入：站台有货" : "手动注入：站台清空");
     }
 
+    /// <summary>
+    /// 富信息上货：按当前协议字段原子写入条码、货物类型、任务号与目标站台并置为有货待命。
+    /// 某协议未配置的可选字段安全跳过，不抛出异常。
+    /// </summary>
+    public void InjectCargo(string? barcode, long goodsType, string? taskCode, string? toStationNo)
+    {
+        if (_state is StationState.Executing
+            or StationState.WaitingDownstream
+            or StationState.Transferring
+            or StationState.Done)
+        {
+            return;
+        }
+
+        _awaitingSrmDispatch = false;
+        _autoForward = false;
+        _cargoStays = false;
+        ClearCargo();
+        _activeTaskCode = string.Empty;
+        _clearWaitMs = 0;
+
+        string cleanBarcode = (barcode ?? string.Empty).Trim();
+        string cleanTask = NormalizeCode(taskCode);
+        string cleanTo = NormalizeCode(toStationNo);
+
+        if (!string.IsNullOrWhiteSpace(_semantics.BarcodeField))
+        {
+            if (cleanBarcode.Length > 0)
+            {
+                _station.TryWriteOutgoingText(_semantics.BarcodeField, cleanBarcode);
+            }
+            else
+            {
+                _station.ClearFieldInArea("read", _semantics.BarcodeField);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_semantics.GoodsTypeField))
+        {
+            _station.TryWriteOutgoingInt64(_semantics.GoodsTypeField, Math.Max(0, goodsType));
+        }
+
+        if (!string.IsNullOrWhiteSpace(_semantics.TaskNumField))
+        {
+            if (cleanTask.Length > 0)
+            {
+                _station.TryWriteOutgoingCode(_semantics.TaskNumField, cleanTask);
+                _activeTaskCode = cleanTask;
+            }
+            else
+            {
+                _station.ClearFieldInArea("read", _semantics.TaskNumField);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_semantics.ToField))
+        {
+            if (cleanTo.Length > 0)
+            {
+                _station.TryWriteOutgoingCode(_semantics.ToField, cleanTo);
+            }
+            else
+            {
+                _station.ClearFieldInArea("read", _semantics.ToField);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_semantics.FromField))
+        {
+            _station.TryWriteOutgoingCode(_semantics.FromField, _station.StationNo);
+        }
+
+        List<string> details = [];
+        if (cleanBarcode.Length > 0) details.Add($"条码={cleanBarcode}");
+        if (goodsType > 0) details.Add($"货型={goodsType}");
+        if (cleanTask.Length > 0) details.Add($"任务={cleanTask}");
+        if (cleanTo.Length > 0) details.Add($"目标={cleanTo}");
+
+        string reason = details.Count > 0
+            ? $"手动上货：{string.Join("，", details)}"
+            : "手动上货：站台有货";
+
+        Transition(StationState.Loaded, reason);
+    }
+
     /// <summary>WCS 写零任务号后，由引擎线程清除本站任务和在途货物，保留手/自动设置。</summary>
     public void ClearFromWcs()
     {

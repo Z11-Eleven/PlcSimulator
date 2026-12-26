@@ -8,7 +8,7 @@ namespace PlcSimulator.App.Srm;
 
 /// <summary>
 /// 堆垛机面板：每台一行，显示作业状态、工作模式、当前位置与两个货叉，
-/// 并提供打手动 / 置火警 / 复位按钮。
+/// 提供搜索栏、状态筛选芯片以及打手动 / 置火警 / 复位按钮。
 /// </summary>
 public sealed class SrmStateView : UserControl
 {
@@ -23,14 +23,33 @@ public sealed class SrmStateView : UserControl
     private const int ColumnFire = 8;
     private const int ColumnReset = 9;
 
+    private const string FilterAll = "all";
+    private const string FilterWorking = "working";
+    private const string FilterIdle = "idle";
+    private const string FilterManual = "manual";
+    private const string FilterAlert = "alert";
+
+    private readonly ToolStrip _searchStrip = new() { Dock = DockStyle.Top, GripStyle = ToolStripGripStyle.Hidden };
+    private readonly ToolStripTextBox _searchBox = new() { AutoSize = false, Width = 260 };
+    private readonly ToolStripButton _clearSearchButton = new("清除搜索");
+    private readonly ToolStripLabel _countLabel = new("显示 0 / 0 台堆垛机") { Alignment = ToolStripItemAlignment.Right };
+    private readonly FilterChipBar _filterChips = new() { SelectionMode = true };
     private readonly BufferedDataGridView _grid = new();
+
     private SimulationEngine? _engine;
     private List<SrmMachine> _machines = [];
+    private string _query = string.Empty;
+    private string _activeChip = FilterAll;
 
     public SrmStateView()
     {
         Dock = DockStyle.Fill;
+        BuildSearchAndChips();
         BuildGrid();
+
+        Controls.Add(_grid);
+        Controls.Add(_filterChips);
+        Controls.Add(_searchStrip);
     }
 
     public void Bind(SimulatorHost host)
@@ -54,12 +73,22 @@ public sealed class SrmStateView : UserControl
                 FireButtonText(machine.FireAlarm),
                 "复位");
         }
+
+        UpdateMachines();
+        ApplyFilter(resetCursor: true);
     }
 
     /// <summary>按当前状态刷新各行。名字避开 <see cref="Control.Update"/>——那是强制重绘，语义完全不同。</summary>
     public void UpdateMachines()
     {
-        for (int i = 0; i < _machines.Count && i < _grid.Rows.Count; i++)
+        int total = Math.Min(_machines.Count, _grid.Rows.Count);
+        int workingCount = 0;
+        int idleCount = 0;
+        int manualCount = 0;
+        int alertCount = 0;
+        int visibleCount = 0;
+
+        for (int i = 0; i < total; i++)
         {
             SrmMachine machine = _machines[i];
             SrmSnapshot snapshot = machine.Snapshot();
@@ -67,11 +96,22 @@ public sealed class SrmStateView : UserControl
             (string modeText, UiTheme.Tone modeTone) = ModeDisplay(snapshot.FunctionMode, sem);
             DataGridViewRow row = _grid.Rows[i];
 
-            SetCell(row, ColumnReport, ReportText(snapshot.FunctionReport, sem));
+            bool isIdle = snapshot.FunctionReport == sem.Idle;
+            bool isAlert = machine.Faulted || machine.FireAlarm || machine.Runtime.GetActiveAlarmBits().Count > 0;
+            if (isIdle) idleCount++; else workingCount++;
+            if (machine.Manual) manualCount++;
+            if (isAlert) alertCount++;
+
+            string reportText = ReportText(snapshot.FunctionReport, sem);
+            string posText = snapshot.Position.ToChineseText();
+            string fork1Text = ForkText(snapshot.Forks, 1);
+            string fork2Text = ForkText(snapshot.Forks, 2);
+
+            SetCell(row, ColumnReport, reportText);
             SetCell(row, ColumnMode, modeText);
-            SetCell(row, ColumnPosition, snapshot.Position.ToChineseText());
-            SetCell(row, ColumnFork1, ForkText(snapshot.Forks, 1));
-            SetCell(row, ColumnFork2, ForkText(snapshot.Forks, 2));
+            SetCell(row, ColumnPosition, posText);
+            SetCell(row, ColumnFork1, fork1Text);
+            SetCell(row, ColumnFork2, fork2Text);
             SetCell(row, ColumnEvent, snapshot.LastEvent);
             SetCell(row, ColumnManual, ManualButtonText(machine.Manual));
             SetCell(row, ColumnFire, FireButtonText(machine.FireAlarm));
@@ -79,8 +119,9 @@ public sealed class SrmStateView : UserControl
             ReportTone(snapshot.FunctionReport, sem).Apply(row.Cells[ColumnReport].Style);
             modeTone.Apply(row.Cells[ColumnMode].Style);
 
-            // 打手动的整行铺底色，与站台面板的观感一致。
-            Color rowColor = machine.Manual ? UiTheme.Colors.Warning.Back : UiTheme.Colors.Surface;
+            Color rowColor = machine.Manual
+                ? UiTheme.Colors.Warning.Back
+                : (isAlert ? UiTheme.Colors.Error.Back : UiTheme.Colors.Surface);
             if (row.DefaultCellStyle.BackColor != rowColor)
             {
                 row.DefaultCellStyle.BackColor = rowColor;
@@ -100,14 +141,137 @@ public sealed class SrmStateView : UserControl
             {
                 row.DefaultCellStyle.SelectionForeColor = UiTheme.Colors.Text;
             }
+
+            bool match = MatchesFilter(machine, in snapshot, sem, isIdle, isAlert, posText, fork1Text, fork2Text);
+            if (row.Visible != match)
+            {
+                if (!match && _grid.CurrentCell?.RowIndex == i)
+                {
+                    _grid.CurrentCell = null;
+                }
+
+                row.Visible = match;
+            }
+
+            if (match)
+            {
+                visibleCount++;
+            }
         }
+
+        _filterChips.UpdateChip(FilterAll, $"全部 ({total})");
+        _filterChips.UpdateChip(FilterWorking, $"作业中 ({workingCount})");
+        _filterChips.UpdateChip(FilterIdle, $"空闲 ({idleCount})");
+        _filterChips.UpdateChip(FilterManual, $"手动 ({manualCount})");
+        _filterChips.UpdateChip(FilterAlert, $"故障或火警 ({alertCount})");
+        _countLabel.Text = visibleCount == 0 && total > 0
+            ? $"未找到匹配堆垛机（共 {total} 台）"
+            : $"显示 {visibleCount} / {total} 台堆垛机";
     }
 
     public void ApplyTheme()
     {
         UiTheme.Apply(this);
+        _filterChips.ApplyTheme();
         UpdateMachines();
         _grid.Invalidate();
+    }
+
+    private void BuildSearchAndChips()
+    {
+        _searchBox.ToolTipText = "搜索设备编号、名称、任务号、当前位置或最近事件 (Esc 清除)";
+        _searchBox.TextBox.PlaceholderText = "设备编号 / 名称 / 任务号 / 事件 (Esc)";
+        _searchBox.TextChanged += (_, _) =>
+        {
+            _query = _searchBox.Text.Trim();
+            ApplyFilter(resetCursor: true);
+        };
+        _searchBox.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape && _searchBox.Text.Length > 0)
+            {
+                _searchBox.Clear();
+                e.SuppressKeyPress = true;
+            }
+        };
+        _clearSearchButton.Click += (_, _) => _searchBox.Clear();
+
+        _searchStrip.Items.AddRange(
+        [
+            new ToolStripLabel("搜索堆垛机"),
+            _searchBox,
+            _clearSearchButton,
+            _countLabel,
+        ]);
+
+        _filterChips.AddChip(FilterAll, "全部", ChipToneKind.Neutral);
+        _filterChips.AddChip(FilterWorking, "作业中", ChipToneKind.Ready);
+        _filterChips.AddChip(FilterIdle, "空闲", ChipToneKind.Neutral);
+        _filterChips.AddChip(FilterManual, "手动", ChipToneKind.Warning);
+        _filterChips.AddChip(FilterAlert, "故障或火警", ChipToneKind.Error);
+        _filterChips.SelectionChanged += (_, key) =>
+        {
+            _activeChip = key;
+            ApplyFilter(resetCursor: true);
+        };
+    }
+
+    private void ApplyFilter(bool resetCursor)
+    {
+        if (resetCursor)
+        {
+            _grid.CurrentCell = null;
+        }
+
+        UpdateMachines();
+
+        if (resetCursor)
+        {
+            DataGridViewRow? first = _grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(static r => r.Visible);
+            if (first is not null)
+            {
+                _grid.FirstDisplayedScrollingRowIndex = first.Index;
+                _grid.CurrentCell = first.Cells[ColumnDevice];
+            }
+        }
+    }
+
+    private bool MatchesFilter(
+        SrmMachine machine,
+        in SrmSnapshot snapshot,
+        SrmSemanticsConfig sem,
+        bool isIdle,
+        bool isAlert,
+        string posText,
+        string fork1Text,
+        string fork2Text)
+    {
+        bool chipMatch = _activeChip switch
+        {
+            FilterWorking => !isIdle,
+            FilterIdle => isIdle,
+            FilterManual => machine.Manual,
+            FilterAlert => isAlert,
+            _ => true,
+        };
+
+        if (!chipMatch)
+        {
+            return false;
+        }
+
+        if (_query.Length == 0)
+        {
+            return true;
+        }
+
+        return machine.DeviceId.Contains(_query, StringComparison.OrdinalIgnoreCase)
+            || machine.Runtime.Name.Contains(_query, StringComparison.OrdinalIgnoreCase)
+            || posText.Contains(_query, StringComparison.OrdinalIgnoreCase)
+            || fork1Text.Contains(_query, StringComparison.OrdinalIgnoreCase)
+            || fork2Text.Contains(_query, StringComparison.OrdinalIgnoreCase)
+            || snapshot.LastEvent.Contains(_query, StringComparison.OrdinalIgnoreCase)
+            || ReportText(snapshot.FunctionReport, sem).Contains(_query, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string ManualButtonText(bool manual) => manual ? "恢复自动" : "打手动";
@@ -158,7 +322,7 @@ public sealed class SrmStateView : UserControl
             }
         }
 
-        return "—";   // 单货叉配置下没有第 2 个货叉
+        return "—";
     }
 
     private static UiTheme.Tone ReportTone(int report, SrmSemanticsConfig sem)
@@ -194,21 +358,19 @@ public sealed class SrmStateView : UserControl
         _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         _grid.MultiSelect = false;
 
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 70, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 78, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "作业状态", FillWeight = 110, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "模式", FillWeight = 80, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前位置", FillWeight = 200, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "货叉1（状态/任务号）", FillWeight = 160, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "货叉2（状态/任务号）", FillWeight = 160, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "最近事件", FillWeight = 280, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "手动", FillWeight = 80, UseColumnTextForButtonValue = false });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "火警", FillWeight = 80, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "货叉1（状态/任务号）", FillWeight = 155, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "货叉2（状态/任务号）", FillWeight = 155, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "最近事件", FillWeight = 270, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "手动", FillWeight = 78, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "火警", FillWeight = 78, UseColumnTextForButtonValue = false });
         _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "复位", FillWeight = 60, UseColumnTextForButtonValue = false });
 
         _grid.CellContentClick += OnCellContentClick;
         _grid.DataError += (_, e) => e.ThrowException = false;
-
-        Controls.Add(_grid);
     }
 
     private void OnCellContentClick(object? sender, DataGridViewCellEventArgs e)

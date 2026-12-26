@@ -17,6 +17,8 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
     public ConveyorSimulatorForm(SimulatorSession session)
         : base(session)
     {
+        _stateView.FaultKpiClicked += (_, _) => SelectTab("故障注入");
+
         AddTab("点位监视", _pointView, HelpTopic.ConveyorPoints);
         AddTab("流程状态机", _stateView, HelpTopic.ConveyorState);
         AddTab("路径诊断", _pathView, HelpTopic.PathDiagnostic);

@@ -6,8 +6,9 @@ using PlcSimulator.Hosting;
 namespace PlcSimulator.App.Conveyor;
 
 /// <summary>
-/// 流程状态机面板：每个站台一行，显示它当前卡在哪一步，并提供手动注入按钮。
-/// 站台数量级不大，用普通模式按需更新单元格即可。
+/// 流程状态机面板：
+/// 顶部提供 KPI 摘要胶囊条与快捷筛选芯片，支持 Ctrl/Shift 多选右键批量操控、
+/// 一键全部复位以及富信息“上货（带托盘信息）…”。
 /// </summary>
 public sealed class StationStateView : UserControl
 {
@@ -22,23 +23,67 @@ public sealed class StationStateView : UserControl
     private const int ColumnManual = 8;
     private const int ColumnReset = 9;
 
-    private readonly BufferedDataGridView _grid = new();
+    private const string FilterAll = "all";
+    private const string FilterActive = "active";
+    private const string FilterBlocked = "blocked";
+    private const string FilterManual = "manual";
+    private const string FilterFault = "fault";
+
+    private const string KpiConnections = "kpi_conn";
+    private const string KpiLoaded = "kpi_loaded";
+    private const string KpiBlocked = "kpi_blocked";
+    private const string KpiManual = "kpi_manual";
+    private const string KpiFault = "kpi_fault";
+
+    private readonly FilterChipBar _kpiBar = new() { SelectionMode = false };
+    private readonly FilterChipBar _filterChips = new() { SelectionMode = true };
     private readonly DeviceSearchBar _search = new();
+    private readonly ToolStripButton _richInjectButton = new("上货(带托盘信息)…")
+    {
+        ToolTipText = "对选中站台写入条码、货型、任务号与目标站台并置为有货",
+    };
+    private readonly ToolStripButton _resetAllButton = new("一键全部复位")
+    {
+        ToolTipText = "按配置初值复位当前全部站台状态",
+    };
+
+    private readonly BufferedDataGridView _grid = new();
+    private readonly ContextMenuStrip _contextMenu = new();
+    private readonly ToolStripMenuItem _menuRichInject = new("上货（带托盘信息）…");
+    private readonly ToolStripMenuItem _menuBatchManual = new("全部打手动");
+    private readonly ToolStripMenuItem _menuBatchAuto = new("全部恢复自动");
+    private readonly ToolStripMenuItem _menuBatchClear = new("批量清空");
+    private readonly ToolStripMenuItem _menuBatchReset = new("批量复位");
+
+    private SimulatorHost? _host;
     private SimulationEngine? _engine;
     private List<ConveyorStationMachine> _machines = [];
+    private IReadOnlyList<StationSnapshot> _latestSnapshots = [];
+    private string _activeChip = FilterAll;
 
     public StationStateView()
     {
         Dock = DockStyle.Fill;
+        BuildKpiAndFilterBars();
+        BuildContextMenu();
         BuildGrid();
-        _search.QueryChanged += (_, _) => ApplyFilter();
+
+        // Dock Z-order：Fill 先加，Top 后加（最后加的位于最上方）。
+        Controls.Add(_grid);
+        Controls.Add(_filterChips);
         Controls.Add(_search);
+        Controls.Add(_kpiBar);
     }
+
+    /// <summary>用户点击顶部「故障注入」KPI 胶囊时触发，供父窗口切至故障注入页。</summary>
+    public event EventHandler? FaultKpiClicked;
 
     public void Bind(SimulatorHost host)
     {
+        _host = host;
         _engine = host.Engine;
         _machines = [.. host.Engine.Machines];
+        _latestSnapshots = host.Engine.Snapshots();
 
         _grid.Rows.Clear();
 
@@ -56,45 +101,31 @@ public sealed class StationStateView : UserControl
                 ManualButtonText(machine.IsManual),
                 "复位");
         }
-        Update(host.Engine.Snapshots());
-        ApplyFilter();
-    }
 
-    private void ApplyFilter()
-    {
-        // 保留原始行索引，过滤后按钮和实时快照仍对应同一台状态机。
-        _grid.CurrentCell = null;
-        int visible = 0;
-        for (int i = 0; i < _machines.Count; i++)
-        {
-            var station = _machines[i].Station;
-            bool match = station.Device.Stations.Any(candidate =>
-                candidate.PrimaryStationNo == station.PrimaryStationNo && _search.Matches(candidate));
-            _grid.Rows[i].Visible = match;
-            if (match)
-            {
-                visible++;
-            }
-        }
-
-        DataGridViewRow? first = _grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(static row => row.Visible);
-        if (first is not null)
-        {
-            _grid.FirstDisplayedScrollingRowIndex = first.Index;
-            _grid.CurrentCell = first.Cells[ColumnStation];
-        }
-
-        _search.ShowResult(visible, _machines.Count, "个站台");
+        Update(_latestSnapshots);
+        ApplyFilter(resetCursor: true);
     }
 
     public void Update(IReadOnlyList<StationSnapshot> snapshots)
     {
+        _latestSnapshots = snapshots;
         int count = Math.Min(snapshots.Count, _grid.Rows.Count);
+
+        int loadedOrBusy = 0;
+        int blocked = 0;
+        int manual = 0;
+        int fault = 0;
+        bool visibilityChanged = false;
 
         for (int i = 0; i < count; i++)
         {
             StationSnapshot snapshot = snapshots[i];
             DataGridViewRow row = _grid.Rows[i];
+
+            if (IsLoadedOrBusy(snapshot.State)) loadedOrBusy++;
+            if (snapshot.State == StationState.WaitingDownstream) blocked++;
+            if (snapshot.Manual) manual++;
+            if (snapshot.State == StationState.Fault) fault++;
 
             SetCell(row, ColumnState, snapshot.StateText);
             SetCell(row, ColumnStep, snapshot.LastEvent);
@@ -127,12 +158,33 @@ public sealed class StationStateView : UserControl
             {
                 row.DefaultCellStyle.SelectionForeColor = UiTheme.Colors.Text;
             }
+
+            bool shouldBeVisible = MatchesCombinedFilter(i, in snapshot);
+            if (row.Visible != shouldBeVisible)
+            {
+                if (!shouldBeVisible && _grid.CurrentCell?.RowIndex == i)
+                {
+                    _grid.CurrentCell = null;
+                }
+
+                row.Visible = shouldBeVisible;
+                visibilityChanged = true;
+            }
+        }
+
+        UpdateKpisAndChips(count, loadedOrBusy, blocked, manual, fault);
+
+        if (visibilityChanged)
+        {
+            UpdateVisibleCountLabel();
         }
     }
 
     public void ApplyTheme()
     {
         UiTheme.Apply(this);
+        _kpiBar.ApplyTheme();
+        _filterChips.ApplyTheme();
         if (_engine is not null)
         {
             Update(_engine.Snapshots());
@@ -140,6 +192,201 @@ public sealed class StationStateView : UserControl
 
         _grid.Invalidate();
     }
+
+    private void BuildKpiAndFilterBars()
+    {
+        _kpiBar.AddChip(KpiConnections, "在线连接 0", ChipToneKind.Neutral, "当前活跃客户端 TCP 连接总数", clickable: false);
+        _kpiBar.AddChip(KpiLoaded, "有货/作业 0", ChipToneKind.Active, "点击筛选有货或作业中的站台");
+        _kpiBar.AddChip(KpiBlocked, "等待下游 0", ChipToneKind.Neutral, "点击筛选处于等待下游堵塞的站台");
+        _kpiBar.AddChip(KpiManual, "手动 0", ChipToneKind.Neutral, "点击筛选处于手动状态的站台");
+        _kpiBar.AddChip(KpiFault, "故障注入 未启用", ChipToneKind.Neutral, "点击切换到「故障注入」页签");
+        _kpiBar.ChipClicked += OnKpiChipClicked;
+
+        _filterChips.AddChip(FilterAll, "全部", ChipToneKind.Neutral);
+        _filterChips.AddChip(FilterActive, "有货或作业中", ChipToneKind.Active);
+        _filterChips.AddChip(FilterBlocked, "堵塞(等下游)", ChipToneKind.Warning);
+        _filterChips.AddChip(FilterManual, "手动", ChipToneKind.Warning);
+        _filterChips.AddChip(FilterFault, "故障", ChipToneKind.Error);
+        _filterChips.SelectionChanged += (_, key) =>
+        {
+            _activeChip = key;
+            ApplyFilter(resetCursor: true);
+        };
+
+        _search.Items.Add(new ToolStripSeparator());
+        _search.Items.Add(_richInjectButton);
+        _search.Items.Add(_resetAllButton);
+
+        _richInjectButton.Click += (_, _) => OpenRichInjectForSelection();
+        _resetAllButton.Click += (_, _) => ResetAllStations();
+        _search.QueryChanged += (_, _) => ApplyFilter(resetCursor: true);
+    }
+
+    private void BuildContextMenu()
+    {
+        _menuRichInject.Click += (_, _) => OpenRichInjectForSelection();
+        _menuBatchManual.Click += (_, _) => ApplyBatchAction(static m => m.SetManual(true));
+        _menuBatchAuto.Click += (_, _) => ApplyBatchAction(static m => m.SetManual(false));
+        _menuBatchClear.Click += (_, _) => ApplyBatchAction(static m => m.SetLoaded(false));
+        _menuBatchReset.Click += (_, _) => ApplyBatchAction(static m => m.Reset());
+
+        _contextMenu.Items.Add(_menuRichInject);
+        _contextMenu.Items.Add(new ToolStripSeparator());
+        _contextMenu.Items.Add(_menuBatchManual);
+        _contextMenu.Items.Add(_menuBatchAuto);
+        _contextMenu.Items.Add(_menuBatchClear);
+        _contextMenu.Items.Add(_menuBatchReset);
+
+        _contextMenu.Opening += (_, e) =>
+        {
+            List<ConveyorStationMachine> selected = GetSelectedMachines();
+            if (selected.Count == 0)
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            string suffix = selected.Count > 1 ? $"（{selected.Count} 项）" : string.Empty;
+            _menuRichInject.Text = $"上货（带托盘信息）…{suffix}";
+            _menuBatchManual.Text = $"全部打手动{suffix}";
+            _menuBatchAuto.Text = $"全部恢复自动{suffix}";
+            _menuBatchClear.Text = $"批量清空{suffix}";
+            _menuBatchReset.Text = $"批量复位{suffix}";
+        };
+    }
+
+    private void OnKpiChipClicked(object? sender, string key)
+    {
+        switch (key)
+        {
+            case KpiLoaded:
+                _filterChips.SelectChip(FilterActive);
+                break;
+            case KpiBlocked:
+                _filterChips.SelectChip(FilterBlocked);
+                break;
+            case KpiManual:
+                _filterChips.SelectChip(FilterManual);
+                break;
+            case KpiFault:
+                FaultKpiClicked?.Invoke(this, EventArgs.Empty);
+                break;
+        }
+    }
+
+    private void UpdateKpisAndChips(int total, int loadedOrBusy, int blocked, int manual, int fault)
+    {
+        int connections = _host?.ActiveConnectionCount ?? 0;
+        bool faultEnabled = _host?.FaultInjector.Enabled == true;
+        int faultRules = _host?.FaultInjector.Rules.Count ?? 0;
+        int faultHits = _host?.FaultInjector.Rules.Sum(static r => r.HitCount) ?? 0;
+
+        _kpiBar.UpdateChip(
+            KpiConnections,
+            $"在线连接 {connections}",
+            connections > 0 ? ChipToneKind.Ready : ChipToneKind.Neutral);
+        _kpiBar.UpdateChip(
+            KpiLoaded,
+            $"有货/作业 {loadedOrBusy}",
+            loadedOrBusy > 0 ? ChipToneKind.Active : ChipToneKind.Neutral);
+        _kpiBar.UpdateChip(
+            KpiBlocked,
+            $"等待下游 {blocked}",
+            blocked > 0 ? ChipToneKind.Warning : ChipToneKind.Neutral);
+        _kpiBar.UpdateChip(
+            KpiManual,
+            $"手动 {manual}",
+            manual > 0 ? ChipToneKind.Warning : ChipToneKind.Neutral);
+        _kpiBar.UpdateChip(
+            KpiFault,
+            faultEnabled ? $"故障注入 {faultRules}规则 · 命中{faultHits}" : "故障注入 未启用",
+            faultEnabled ? ChipToneKind.Error : ChipToneKind.Neutral);
+
+        _filterChips.UpdateChip(FilterAll, $"全部 ({total})");
+        _filterChips.UpdateChip(FilterActive, $"有货或作业中 ({loadedOrBusy})");
+        _filterChips.UpdateChip(FilterBlocked, $"堵塞(等下游) ({blocked})");
+        _filterChips.UpdateChip(FilterManual, $"手动 ({manual})");
+        _filterChips.UpdateChip(FilterFault, $"故障 ({fault})");
+    }
+
+    private void ApplyFilter(bool resetCursor)
+    {
+        if (resetCursor)
+        {
+            _grid.CurrentCell = null;
+        }
+
+        int visible = 0;
+        for (int i = 0; i < _machines.Count && i < _grid.Rows.Count; i++)
+        {
+            StationSnapshot snapshot = i < _latestSnapshots.Count
+                ? _latestSnapshots[i]
+                : _machines[i].Snapshot();
+
+            bool match = MatchesCombinedFilter(i, in snapshot);
+            if (!match && _grid.CurrentCell?.RowIndex == i)
+            {
+                _grid.CurrentCell = null;
+            }
+
+            _grid.Rows[i].Visible = match;
+            if (match)
+            {
+                visible++;
+            }
+        }
+
+        if (resetCursor)
+        {
+            DataGridViewRow? first = _grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(static row => row.Visible);
+            if (first is not null)
+            {
+                _grid.FirstDisplayedScrollingRowIndex = first.Index;
+                _grid.CurrentCell = first.Cells[ColumnStation];
+            }
+        }
+
+        _search.ShowResult(visible, _machines.Count, "个站台");
+    }
+
+    private void UpdateVisibleCountLabel()
+    {
+        int visible = _grid.Rows.Cast<DataGridViewRow>().Count(static row => row.Visible);
+        _search.ShowResult(visible, _machines.Count, "个站台");
+    }
+
+    private bool MatchesCombinedFilter(int machineIndex, in StationSnapshot snapshot)
+    {
+        if (machineIndex < 0 || machineIndex >= _machines.Count)
+        {
+            return false;
+        }
+
+        bool stateMatch = _activeChip switch
+        {
+            FilterActive => IsLoadedOrBusy(snapshot.State),
+            FilterBlocked => snapshot.State == StationState.WaitingDownstream,
+            FilterManual => snapshot.Manual,
+            FilterFault => snapshot.State == StationState.Fault,
+            _ => true,
+        };
+
+        if (!stateMatch)
+        {
+            return false;
+        }
+
+        StationRuntime station = _machines[machineIndex].Station;
+        return station.Device.Stations.Any(candidate =>
+            candidate.PrimaryStationNo == station.PrimaryStationNo && _search.Matches(candidate));
+    }
+
+    private static bool IsLoadedOrBusy(StationState state)
+        => state is StationState.Loaded
+            or StationState.Executing
+            or StationState.WaitingDownstream
+            or StationState.Transferring
+            or StationState.Done;
 
     private static string ManualButtonText(bool manual) => manual ? "恢复自动" : "打手动";
 
@@ -168,26 +415,42 @@ public sealed class StationStateView : UserControl
         _grid.RowHeadersWidth = 40;
         _grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-        _grid.MultiSelect = false;
+        _grid.MultiSelect = true;
+        _grid.ContextMenuStrip = _contextMenu;
 
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 100, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "站台", FillWeight = 60, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "状态", FillWeight = 70, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前步骤", FillWeight = 260, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "停留", FillWeight = 60, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "任务号", FillWeight = 60, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前步骤", FillWeight = 250, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "停留", FillWeight = 58, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "任务号", FillWeight = 62, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "条码", FillWeight = 130, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "注入", FillWeight = 80, UseColumnTextForButtonValue = false });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "手动", FillWeight = 80, UseColumnTextForButtonValue = false });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "复位", FillWeight = 60, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "注入", FillWeight = 76, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "手动", FillWeight = 76, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "复位", FillWeight = 58, UseColumnTextForButtonValue = false });
 
         _grid.CellContentClick += OnCellContentClick;
-        _grid.Columns[ColumnInject].CellTemplate!.ToolTipText = "有货：注入模拟货物。清空：取消本站搬运并清除任务与在途货物。";
+        _grid.CellMouseDown += OnCellMouseDown;
+        _grid.Columns[ColumnInject].CellTemplate!.ToolTipText = "有货：快捷注入模拟货物（右键或工具栏可带托盘信息上货）。清空：取消本站搬运。";
         _grid.Columns[ColumnManual].CellTemplate!.ToolTipText = "暂停或恢复本站机械动作。手动时暂停接货。";
         _grid.Columns[ColumnReset].CellTemplate!.ToolTipText = "按配置初值重建本站状态，包括手动／自动模式。";
         _grid.DataError += (_, e) => e.ThrowException = false;
+    }
 
-        Controls.Add(_grid);
+    private void OnCellMouseDown(object? sender, DataGridViewCellMouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Right || e.RowIndex < 0 || e.RowIndex >= _grid.Rows.Count)
+        {
+            return;
+        }
+
+        DataGridViewRow clicked = _grid.Rows[e.RowIndex];
+        if (!clicked.Selected)
+        {
+            _grid.ClearSelection();
+            clicked.Selected = true;
+            _grid.CurrentCell = clicked.Cells[Math.Max(0, e.ColumnIndex)];
+        }
     }
 
     private void OnCellContentClick(object? sender, DataGridViewCellEventArgs e)
@@ -216,6 +479,102 @@ public sealed class StationStateView : UserControl
             default:
                 break;
         }
+    }
+
+    private List<ConveyorStationMachine> GetSelectedMachines()
+    {
+        List<ConveyorStationMachine> result = [];
+        foreach (DataGridViewRow row in _grid.SelectedRows)
+        {
+            if (row.Visible && row.Index >= 0 && row.Index < _machines.Count)
+            {
+                result.Add(_machines[row.Index]);
+            }
+        }
+
+        if (result.Count == 0
+            && _grid.CurrentRow is { Visible: true } current
+            && current.Index >= 0
+            && current.Index < _machines.Count)
+        {
+            result.Add(_machines[current.Index]);
+        }
+
+        return result;
+    }
+
+    private void ApplyBatchAction(Action<ConveyorStationMachine> action)
+    {
+        List<ConveyorStationMachine> targets = GetSelectedMachines();
+        if (targets.Count == 0)
+        {
+            return;
+        }
+
+        Post(() =>
+        {
+            foreach (ConveyorStationMachine machine in targets)
+            {
+                action(machine);
+            }
+        });
+    }
+
+    private void OpenRichInjectForSelection()
+    {
+        List<ConveyorStationMachine> targets = GetSelectedMachines();
+        if (targets.Count == 0)
+        {
+            MessageBox.Show(this, "请先在列表中选中一个或多个站台。", "未选择站台", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        string title = targets.Count == 1
+            ? $"站台 {targets[0].Station.StationNo}"
+            : $"已选 {targets.Count} 个站台";
+
+        string[] stationChoices = targets[0].Station.Device.Stations
+            .Select(static s => s.StationNo)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        string? initialBarcode = targets.Count == 1 ? targets[0].Snapshot().Barcode : null;
+
+        using var dialog = new CargoInjectDialog(title, stationChoices, initialBarcode);
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        string barcode = dialog.Barcode;
+        long goodsType = dialog.GoodsType;
+        string taskCode = dialog.TaskCode;
+        string toStationNo = dialog.ToStationNo;
+
+        Post(() =>
+        {
+            foreach (ConveyorStationMachine machine in targets)
+            {
+                machine.InjectCargo(barcode, goodsType, taskCode, toStationNo);
+            }
+        });
+    }
+
+    private void ResetAllStations()
+    {
+        if (_machines.Count == 0)
+        {
+            return;
+        }
+
+        List<ConveyorStationMachine> all = [.. _machines];
+        Post(() =>
+        {
+            foreach (ConveyorStationMachine machine in all)
+            {
+                machine.Reset();
+            }
+        });
     }
 
     /// <summary>交回引擎线程执行，避免与同一时刻的 tick 抢状态机字段。</summary>
