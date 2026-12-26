@@ -5,21 +5,75 @@ using PlcSimulator.Core.Frames;
 namespace PlcSimulator.App.Shared;
 
 /// <summary>
-/// 报文日志。数据来自环形缓冲的**增量拉取**（<see cref="RingBufferFrameLog.TakeSince"/>），
-/// 因此 100ms 轮询下每秒几百条也不会拖慢 UI；显示用虚拟列表，只渲染可见行。
+/// 专业级报文检视器：
+/// <list type="bullet">
+/// <item>多维组合过滤（设备、方向 RX/TX、全协议仅看写入、仅看异常/故障、关键词防抖搜索）</item>
+/// <item>暂停捕获/继续（冻结当前列表与选中行，后台暂存新报文）</item>
+/// <item>上下分屏详情解析器（左侧完整 Hex+ASCII 转储支持复制，右侧协议字段级树状解码）</item>
+/// </list>
+/// 高频报文下仍保持虚拟列表增量渲染，仅在选中行变化时按需解码单条报文。
 /// </summary>
 public sealed class FrameLogView : UserControl
 {
     private const int MaxRendered = 20_000;
+    private const string AllDevicesText = "全部设备";
 
-    private readonly ThemedListView _list = new();
-    private readonly List<FrameLogEntry> _entries = [];
-    private readonly List<FrameLogEntry> _visibleEntries = [];
-    private readonly ToolStrip _toolStrip = new();
+    private readonly ToolStrip _actionStrip = new();
     private readonly ToolStripButton _clearButton = new("清空");
     private readonly ToolStripButton _exportButton = new("导出 CSV…");
     private readonly ToolStripButton _autoScrollButton = new("自动滚动") { CheckOnClick = true, Checked = true };
-    private readonly ToolStripButton _s7WritesButton = new("仅看 S7 写入") { CheckOnClick = true };
+    private readonly ToolStripButton _pauseButton = new("暂停捕获") { CheckOnClick = true };
+    private readonly ToolStripLabel _statsLabel = new("显示 0 / 0 条") { Alignment = ToolStripItemAlignment.Right };
+
+    private readonly ToolStrip _filterStrip = new();
+    private readonly ToolStripComboBox _deviceCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
+    private readonly ToolStripComboBox _directionCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 104 };
+    private readonly ToolStripButton _writesOnlyButton = new("仅看写入") { CheckOnClick = true };
+    private readonly ToolStripButton _faultsOnlyButton = new("仅看异常/故障") { CheckOnClick = true };
+    private readonly ToolStripTextBox _keywordBox = new() { AutoSize = false, Width = 220 };
+    private readonly ToolStripButton _resetFilterButton = new("重置筛选");
+
+    private readonly SplitContainer _mainSplit = new()
+    {
+        Dock = DockStyle.Fill,
+        Orientation = Orientation.Horizontal,
+    };
+
+    private readonly ThemedListView _list = new();
+
+    private readonly Panel _detailPanel = new() { Dock = DockStyle.Fill, Padding = new Padding(0, 2, 0, 0) };
+    private readonly ToolStrip _detailStrip = new();
+    private readonly ToolStripLabel _detailTitleLabel = new("选择一条报文查看完整 Hex+ASCII 与协议字段解码");
+    private readonly ToolStripButton _copyHexButton = new("复制完整 Hex") { Alignment = ToolStripItemAlignment.Right, Enabled = false };
+    private readonly ToolStripButton _copyDumpButton = new("复制 Hex+ASCII") { Alignment = ToolStripItemAlignment.Right, Enabled = false };
+    private readonly ToolStripButton _copySummaryButton = new("复制摘要") { Alignment = ToolStripItemAlignment.Right, Enabled = false };
+
+    private readonly SplitContainer _detailSplit = new()
+    {
+        Dock = DockStyle.Fill,
+        Orientation = Orientation.Vertical,
+    };
+
+    private readonly CardPanel _hexCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
+    private readonly Label _hexHeader = new() { Text = "完整 Hex + ASCII", Dock = DockStyle.Top, Height = 24, Padding = new Padding(8, 4, 8, 0) };
+    private readonly TextBox _hexDumpBox = new();
+
+    private readonly CardPanel _treeCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
+    private readonly Label _treeHeader = new() { Text = "协议字段解码", Dock = DockStyle.Top, Height = 24, Padding = new Padding(8, 4, 8, 0) };
+    private readonly TreeView _decodeTree = new();
+
+    private readonly System.Windows.Forms.Timer _keywordDebounce = new() { Interval = 220 };
+
+    private readonly List<FrameLogEntry> _entries = [];
+    private readonly List<FrameLogEntry> _visibleEntries = [];
+    private readonly List<FrameLogEntry> _pausedBuffer = [];
+    private readonly HashSet<string> _knownDevices = new(StringComparer.OrdinalIgnoreCase);
+
+    private string _activeKeyword = string.Empty;
+    private bool _paused;
+    private bool _splitsInitialized;
+    private bool _updatingFilterControls;
+    private FrameLogEntry? _selectedEntry;
 
     public FrameLogView()
     {
@@ -27,7 +81,32 @@ public sealed class FrameLogView : UserControl
         BuildLayout();
     }
 
-    /// <summary>追加一批新条目，超出上限时丢弃最旧的。</summary>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _keywordDebounce.Stop();
+            _keywordDebounce.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    protected override void OnLayout(LayoutEventArgs levent)
+    {
+        base.OnLayout(levent);
+
+        if (!_splitsInitialized && _mainSplit.Height > 300 && _detailSplit.Width > 360)
+        {
+            _splitsInitialized = true;
+            int mainTarget = Math.Clamp((int)(_mainSplit.Height * 0.58), 140, Math.Max(140, _mainSplit.Height - 170));
+            _mainSplit.SplitterDistance = mainTarget;
+            int detailTarget = Math.Clamp((int)(_detailSplit.Width * 0.52), 200, Math.Max(200, _detailSplit.Width - 200));
+            _detailSplit.SplitterDistance = detailTarget;
+        }
+    }
+
+    /// <summary>追加一批新条目；暂停捕获时暂存在缓冲区，保持当前列表与选中行不动。</summary>
     public void Append(FrameLogEntry[] batch)
     {
         if (batch.Length == 0)
@@ -35,77 +114,396 @@ public sealed class FrameLogView : UserControl
             return;
         }
 
-        _entries.AddRange(batch);
-
-        if (_entries.Count > MaxRendered)
+        if (_paused)
         {
-            _entries.RemoveRange(0, _entries.Count - MaxRendered);
+            _pausedBuffer.AddRange(batch);
+            if (_pausedBuffer.Count > MaxRendered)
+            {
+                _pausedBuffer.RemoveRange(0, _pausedBuffer.Count - MaxRendered);
+            }
+
+            UpdateStatsLabel();
+            return;
         }
 
-        RefreshVisibleEntries();
-
-        if (_autoScrollButton.Checked && _visibleEntries.Count > 0)
-        {
-            _list.EnsureVisible(_visibleEntries.Count - 1);
-        }
+        AppendLiveEntries(batch);
     }
 
     public void Clear()
     {
         _entries.Clear();
         _visibleEntries.Clear();
+        _pausedBuffer.Clear();
+        _knownDevices.Clear();
+        _selectedEntry = null;
+
+        _updatingFilterControls = true;
+        try
+        {
+            _deviceCombo.Items.Clear();
+            _deviceCombo.Items.Add(AllDevicesText);
+            _deviceCombo.SelectedIndex = 0;
+        }
+        finally
+        {
+            _updatingFilterControls = false;
+        }
+
+        _list.SelectedIndices.Clear();
         _list.VirtualListSize = 0;
+        _list.Invalidate();
+        ClearInspector();
+        UpdateStatsLabel();
     }
 
     public void ApplyTheme()
     {
         UiTheme.Apply(this);
+        UiTheme.SectionTitle(_hexHeader);
+        UiTheme.SectionTitle(_treeHeader);
+
+        _hexHeader.BackColor = UiTheme.Colors.Header;
+        _treeHeader.BackColor = UiTheme.Colors.Header;
+        _hexDumpBox.BorderStyle = BorderStyle.None;
+        _hexDumpBox.BackColor = UiTheme.Colors.Surface;
+        _hexDumpBox.ForeColor = UiTheme.Colors.Text;
+
+        _decodeTree.BorderStyle = BorderStyle.None;
+        _decodeTree.BackColor = UiTheme.Colors.Surface;
+        _decodeTree.ForeColor = UiTheme.Colors.Text;
+        _decodeTree.LineColor = UiTheme.Colors.Line;
+
+        _detailTitleLabel.ForeColor = UiTheme.Colors.Muted;
+        _statsLabel.ForeColor = _paused ? UiTheme.Colors.Warning.Fore : UiTheme.Colors.Muted;
         _list.Invalidate();
     }
 
-    private void RefreshVisibleEntries()
+    private void AppendLiveEntries(IReadOnlyList<FrameLogEntry> batch)
+    {
+        RegisterDevices(batch);
+
+        int previousCount = _entries.Count;
+        _entries.AddRange(batch);
+
+        bool trimmed = false;
+        if (_entries.Count > MaxRendered)
+        {
+            _entries.RemoveRange(0, _entries.Count - MaxRendered);
+            trimmed = true;
+        }
+
+        if (trimmed || previousCount == 0)
+        {
+            RebuildVisibleEntries();
+        }
+        else
+        {
+            int addedVisible = 0;
+            foreach (FrameLogEntry entry in batch)
+            {
+                if (MatchesFilter(in entry))
+                {
+                    _visibleEntries.Add(entry);
+                    addedVisible++;
+                }
+            }
+
+            if (addedVisible > 0)
+            {
+                _list.VirtualListSize = _visibleEntries.Count;
+                if (_autoScrollButton.Checked && _visibleEntries.Count > 0)
+                {
+                    _list.EnsureVisible(_visibleEntries.Count - 1);
+                }
+            }
+        }
+
+        UpdateStatsLabel();
+    }
+
+    private void RegisterDevices(IEnumerable<FrameLogEntry> batch)
+    {
+        foreach (FrameLogEntry entry in batch)
+        {
+            if (string.IsNullOrWhiteSpace(entry.DeviceId))
+            {
+                continue;
+            }
+
+            if (_knownDevices.Add(entry.DeviceId))
+            {
+                _deviceCombo.Items.Add(entry.DeviceId);
+            }
+        }
+    }
+
+    private void RebuildVisibleEntries()
     {
         _visibleEntries.Clear();
-        _visibleEntries.AddRange(_s7WritesButton.Checked
-            ? _entries.Where(e => e.Summary.StartsWith("[S7] 写入 ", StringComparison.Ordinal))
-            : _entries);
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            FrameLogEntry entry = _entries[i];
+            if (MatchesFilter(in entry))
+            {
+                _visibleEntries.Add(entry);
+            }
+        }
+
         _list.VirtualListSize = _visibleEntries.Count;
         _list.Invalidate();
+
+        if (_visibleEntries.Count == 0)
+        {
+            _selectedEntry = null;
+            ClearInspector();
+        }
+        else if (_autoScrollButton.Checked && !_paused)
+        {
+            _list.EnsureVisible(_visibleEntries.Count - 1);
+        }
+
+        UpdateStatsLabel();
+    }
+
+    private bool MatchesFilter(in FrameLogEntry entry)
+    {
+        if (_deviceCombo.SelectedIndex > 0
+            && _deviceCombo.SelectedItem is string device
+            && !string.Equals(entry.DeviceId, device, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (_directionCombo.SelectedIndex == 1 && entry.Direction != FrameDirection.Received)
+        {
+            return false;
+        }
+
+        if (_directionCombo.SelectedIndex == 2 && entry.Direction != FrameDirection.Sent)
+        {
+            return false;
+        }
+
+        if (_writesOnlyButton.Checked && !entry.IsWriteFrame)
+        {
+            return false;
+        }
+
+        if (_faultsOnlyButton.Checked && !entry.IsFaultOrError)
+        {
+            return false;
+        }
+
+        if (_activeKeyword.Length > 0)
+        {
+            bool textHit = (entry.Summary?.Contains(_activeKeyword, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (entry.DeviceId?.Contains(_activeKeyword, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (entry.ConnectionId?.Contains(_activeKeyword, StringComparison.OrdinalIgnoreCase) ?? false)
+                || entry.ProtocolTag.Contains(_activeKeyword, StringComparison.OrdinalIgnoreCase);
+
+            if (!textHit)
+            {
+                if (entry.Raw is null || entry.Raw.Length == 0)
+                {
+                    return false;
+                }
+
+                bool rawHit = HexFormat.ToHex(entry.Raw).Contains(_activeKeyword, StringComparison.OrdinalIgnoreCase)
+                    || HexFormat.ToAscii(entry.Raw).Contains(_activeKeyword, StringComparison.OrdinalIgnoreCase);
+                if (!rawHit)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private void BuildLayout()
     {
-        _toolStrip.GripStyle = ToolStripGripStyle.Hidden;
-        _toolStrip.Items.Add(_clearButton);
-        _toolStrip.Items.Add(_exportButton);
-        _toolStrip.Items.Add(new ToolStripSeparator());
-        _toolStrip.Items.Add(_autoScrollButton);
-        _toolStrip.Items.Add(_s7WritesButton);
-        _s7WritesButton.CheckedChanged += (_, _) => RefreshVisibleEntries();
+        _actionStrip.GripStyle = ToolStripGripStyle.Hidden;
+        _actionStrip.Dock = DockStyle.Top;
+        _actionStrip.Items.Add(_clearButton);
+        _actionStrip.Items.Add(_exportButton);
+        _actionStrip.Items.Add(new ToolStripSeparator());
+        _actionStrip.Items.Add(_autoScrollButton);
+        _actionStrip.Items.Add(_pauseButton);
+        _actionStrip.Items.Add(_statsLabel);
 
         _clearButton.Click += (_, _) => Clear();
         _exportButton.Click += (_, _) => ExportWithDialog();
+        _pauseButton.CheckedChanged += OnPauseCheckedChanged;
+
+        _deviceCombo.Items.Add(AllDevicesText);
+        _deviceCombo.SelectedIndex = 0;
+        _directionCombo.Items.AddRange(["全部方向", "RX 接收", "TX 发送"]);
+        _directionCombo.SelectedIndex = 0;
+
+        _keywordBox.ToolTipText = "搜索设备、连接、摘要、Hex 或 ASCII 内容 (Esc 清除)";
+        _keywordBox.TextBox.PlaceholderText = "关键词 / 任务号 / DB / Hex (Esc)";
+
+        _filterStrip.GripStyle = ToolStripGripStyle.Hidden;
+        _filterStrip.Dock = DockStyle.Top;
+        _filterStrip.Items.Add(new ToolStripLabel("设备"));
+        _filterStrip.Items.Add(_deviceCombo);
+        _filterStrip.Items.Add(new ToolStripLabel("方向"));
+        _filterStrip.Items.Add(_directionCombo);
+        _filterStrip.Items.Add(new ToolStripSeparator());
+        _filterStrip.Items.Add(_writesOnlyButton);
+        _filterStrip.Items.Add(_faultsOnlyButton);
+        _filterStrip.Items.Add(new ToolStripSeparator());
+        _filterStrip.Items.Add(new ToolStripLabel("搜索"));
+        _filterStrip.Items.Add(_keywordBox);
+        _filterStrip.Items.Add(_resetFilterButton);
+
+        _deviceCombo.SelectedIndexChanged += (_, _) => OnFilterChanged();
+        _directionCombo.SelectedIndexChanged += (_, _) => OnFilterChanged();
+        _writesOnlyButton.CheckedChanged += (_, _) => OnFilterChanged();
+        _faultsOnlyButton.CheckedChanged += (_, _) => OnFilterChanged();
+        _keywordBox.TextChanged += (_, _) =>
+        {
+            _keywordDebounce.Stop();
+            _keywordDebounce.Start();
+        };
+        _keywordBox.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape && _keywordBox.Text.Length > 0)
+            {
+                _keywordBox.Clear();
+                e.SuppressKeyPress = true;
+            }
+        };
+        _keywordDebounce.Tick += (_, _) =>
+        {
+            _keywordDebounce.Stop();
+            string next = _keywordBox.Text.Trim();
+            if (!string.Equals(next, _activeKeyword, StringComparison.Ordinal))
+            {
+                _activeKeyword = next;
+                RebuildVisibleEntries();
+            }
+        };
+        _resetFilterButton.Click += OnResetFilterClick;
 
         _list.Dock = DockStyle.Fill;
         _list.View = View.Details;
         _list.VirtualMode = true;
         _list.FullRowSelect = true;
+        _list.MultiSelect = false;
         _list.HideSelection = false;
         _list.Font = UiTheme.MonoFont;
         _list.RowHeight = 26;
 
-        _list.Columns.Add("时间", 110);
-        _list.Columns.Add("方向", 50);
-        _list.Columns.Add("连接", 170);
+        _list.Columns.Add("时间", 104);
+        _list.Columns.Add("方向", 68, HorizontalAlignment.Center);
+        _list.Columns.Add("协议", 68, HorizontalAlignment.Center);
+        _list.Columns.Add("连接", 155);
         _list.Columns.Add("设备", 100);
         _list.Columns.Add("摘要", 420);
-        _list.Columns.Add("原始字节", 260);
-        _list.Columns.Add("耗时ms", 70);
+        _list.Columns.Add("原始字节预览", 220);
+        _list.Columns.Add("耗时ms", 70, HorizontalAlignment.Right);
 
         _list.RetrieveVirtualItem += OnRetrieveVirtualItem;
+        _list.SelectedIndexChanged += OnSelectedIndexChanged;
 
-        Controls.Add(_list);
-        Controls.Add(_toolStrip);
+        _detailStrip.GripStyle = ToolStripGripStyle.Hidden;
+        _detailStrip.Dock = DockStyle.Top;
+        _detailStrip.Items.Add(_detailTitleLabel);
+        _detailStrip.Items.Add(_copySummaryButton);
+        _detailStrip.Items.Add(_copyDumpButton);
+        _detailStrip.Items.Add(_copyHexButton);
+
+        _copyHexButton.Click += OnCopyHexClick;
+        _copyDumpButton.Click += OnCopyDumpClick;
+        _copySummaryButton.Click += OnCopySummaryClick;
+
+        _hexDumpBox.Dock = DockStyle.Fill;
+        _hexDumpBox.Multiline = true;
+        _hexDumpBox.ReadOnly = true;
+        _hexDumpBox.WordWrap = false;
+        _hexDumpBox.ScrollBars = ScrollBars.Both;
+        _hexDumpBox.Font = UiTheme.MonoFont;
+
+        _hexCard.Controls.Add(_hexDumpBox);
+        _hexCard.Controls.Add(_hexHeader);
+
+        _decodeTree.Dock = DockStyle.Fill;
+        _decodeTree.ShowLines = true;
+        _decodeTree.ShowPlusMinus = true;
+        _decodeTree.ShowRootLines = true;
+        _decodeTree.FullRowSelect = true;
+        _decodeTree.HideSelection = false;
+        _decodeTree.Font = UiTheme.UiFont;
+
+        _treeCard.Controls.Add(_decodeTree);
+        _treeCard.Controls.Add(_treeHeader);
+
+        _detailSplit.Panel1MinSize = 180;
+        _detailSplit.Panel2MinSize = 180;
+        _detailSplit.Panel1.Controls.Add(_hexCard);
+        _detailSplit.Panel2.Controls.Add(_treeCard);
+
+        _detailPanel.Controls.Add(_detailSplit);
+        _detailPanel.Controls.Add(_detailStrip);
+
+        _mainSplit.Panel1MinSize = 120;
+        _mainSplit.Panel2MinSize = 150;
+        _mainSplit.Panel1.Controls.Add(_list);
+        _mainSplit.Panel2.Controls.Add(_detailPanel);
+
+        // Dock Z-order：Fill 先加入，Top 工具栏后加入（最后加的贴最顶）。
+        Controls.Add(_mainSplit);
+        Controls.Add(_filterStrip);
+        Controls.Add(_actionStrip);
+    }
+
+    private void OnFilterChanged()
+    {
+        if (_updatingFilterControls)
+        {
+            return;
+        }
+
+        RebuildVisibleEntries();
+    }
+
+    private void OnResetFilterClick(object? sender, EventArgs e)
+    {
+        _updatingFilterControls = true;
+        try
+        {
+            _keywordDebounce.Stop();
+            _activeKeyword = string.Empty;
+            _keywordBox.Clear();
+            _deviceCombo.SelectedIndex = 0;
+            _directionCombo.SelectedIndex = 0;
+            _writesOnlyButton.Checked = false;
+            _faultsOnlyButton.Checked = false;
+        }
+        finally
+        {
+            _updatingFilterControls = false;
+        }
+
+        RebuildVisibleEntries();
+    }
+
+    private void OnPauseCheckedChanged(object? sender, EventArgs e)
+    {
+        _paused = _pauseButton.Checked;
+        _pauseButton.Text = _paused ? "继续捕获" : "暂停捕获";
+
+        if (!_paused && _pausedBuffer.Count > 0)
+        {
+            FrameLogEntry[] buffered = [.. _pausedBuffer];
+            _pausedBuffer.Clear();
+            AppendLiveEntries(buffered);
+        }
+        else
+        {
+            UpdateStatsLabel();
+        }
     }
 
     private void OnRetrieveVirtualItem(object? sender, RetrieveVirtualItemEventArgs e)
@@ -117,33 +515,176 @@ public sealed class FrameLogView : UserControl
         }
 
         FrameLogEntry entry = _visibleEntries[e.ItemIndex];
+        bool isSent = entry.Direction == FrameDirection.Sent;
+        bool isFault = entry.IsFaultOrError;
+        string directionLabel = isSent ? "TX ←" : "RX →";
 
         var item = new ListViewItem(
         [
             entry.Timestamp.ToString("HH:mm:ss.fff"),
-            entry.DirectionText,
+            directionLabel,
+            entry.ProtocolTag,
             entry.ConnectionId,
             entry.DeviceId,
             entry.Summary,
-            entry.Raw is null ? string.Empty : HexFormat.ToHex(entry.Raw, 48),
+            entry.Raw is null ? string.Empty : HexFormat.ToHex(entry.Raw, 32),
             entry.LatencyMs.ToString("F2"),
         ])
         {
             UseItemStyleForSubItems = false,
         };
 
+        // 严禁在此处做协议树状解码或全量 Hex 转储：仅着色与截断预览，保证高频流畅。
         item.SubItems[0].ForeColor = UiTheme.Colors.Muted;
-        item.SubItems[1].ForeColor = entry.DirectionText.Contains('发') || entry.DirectionText.Contains("TX", StringComparison.OrdinalIgnoreCase)
-            ? UiTheme.Colors.Ready.Fore
-            : UiTheme.Colors.Active.Fore;
-        if (entry.Summary.Contains("故障", StringComparison.Ordinal) || entry.Summary.Contains("异常", StringComparison.Ordinal) || entry.Summary.Contains("错误", StringComparison.Ordinal))
-        {
-            item.SubItems[4].ForeColor = UiTheme.Colors.Error.Fore;
-        }
-        item.SubItems[5].ForeColor = UiTheme.Colors.Muted;
+
+        UiTheme.Tone dirTone = isFault
+            ? UiTheme.Colors.Error
+            : (isSent ? UiTheme.Colors.Ready : UiTheme.Colors.Active);
+        item.SubItems[1].BackColor = dirTone.Back;
+        item.SubItems[1].ForeColor = dirTone.Fore;
+
+        item.SubItems[2].ForeColor = UiTheme.Colors.Muted;
+        item.SubItems[3].ForeColor = UiTheme.Colors.Muted;
+        item.SubItems[4].ForeColor = isFault ? UiTheme.Colors.Error.Fore : UiTheme.Colors.Text;
+        item.SubItems[5].ForeColor = isFault ? UiTheme.Colors.Error.Fore : UiTheme.Colors.Text;
         item.SubItems[6].ForeColor = UiTheme.Colors.Muted;
+        item.SubItems[7].ForeColor = UiTheme.Colors.Muted;
 
         e.Item = item;
+    }
+
+    private void OnSelectedIndexChanged(object? sender, EventArgs e)
+    {
+        if (_list.SelectedIndices.Count == 0)
+        {
+            _selectedEntry = null;
+            ClearInspector();
+            return;
+        }
+
+        int index = _list.SelectedIndices[0];
+        if (index < 0 || index >= _visibleEntries.Count)
+        {
+            _selectedEntry = null;
+            ClearInspector();
+            return;
+        }
+
+        FrameLogEntry entry = _visibleEntries[index];
+        _selectedEntry = entry;
+        RenderInspector(in entry);
+    }
+
+    private void RenderInspector(in FrameLogEntry entry)
+    {
+        string direction = entry.Direction == FrameDirection.Sent ? "TX 发送" : "RX 接收";
+        int rawLen = entry.Raw?.Length ?? 0;
+        _detailTitleLabel.Text =
+            $"{entry.Timestamp:HH:mm:ss.fff} · {entry.ProtocolTag} · {direction} · {entry.DeviceId} · {rawLen} 字节 · {entry.LatencyMs:F2} ms";
+        _detailTitleLabel.ForeColor = entry.IsFaultOrError ? UiTheme.Colors.Error.Fore : UiTheme.Colors.Text;
+
+        bool hasRaw = entry.Raw is { Length: > 0 };
+        _copyHexButton.Enabled = hasRaw;
+        _copyDumpButton.Enabled = hasRaw;
+        _copySummaryButton.Enabled = true;
+
+        _hexDumpBox.Text = hasRaw
+            ? HexFormat.FormatDump(entry.Raw)
+            : "（此条报文没有原始字节记录；若需抓包请确认配置中 server.recordRawFrames 为 true）";
+        _hexDumpBox.SelectionStart = 0;
+
+        IReadOnlyList<FrameDecodeNode> nodes = FrameInspector.Decode(in entry);
+        _decodeTree.BeginUpdate();
+        try
+        {
+            _decodeTree.Nodes.Clear();
+            foreach (FrameDecodeNode node in nodes)
+            {
+                TreeNode treeNode = BuildTreeNode(node);
+                _decodeTree.Nodes.Add(treeNode);
+                treeNode.Expand();
+            }
+        }
+        finally
+        {
+            _decodeTree.EndUpdate();
+        }
+    }
+
+    private void ClearInspector()
+    {
+        _detailTitleLabel.Text = "选择一条报文查看完整 Hex+ASCII 与协议字段解码";
+        _detailTitleLabel.ForeColor = UiTheme.Colors.Muted;
+        _copyHexButton.Enabled = false;
+        _copyDumpButton.Enabled = false;
+        _copySummaryButton.Enabled = false;
+        _hexDumpBox.Clear();
+        _decodeTree.Nodes.Clear();
+    }
+
+    private static TreeNode BuildTreeNode(FrameDecodeNode node)
+    {
+        string range = node.ByteLength > 0 ? $"  [+{node.ByteOffset}, {node.ByteLength}B]" : string.Empty;
+        string label = string.IsNullOrEmpty(node.Value)
+            ? $"{node.Name}{range}"
+            : $"{node.Name}: {node.Value}{range}";
+
+        var treeNode = new TreeNode(label);
+        foreach (FrameDecodeNode child in node.Children)
+        {
+            treeNode.Nodes.Add(BuildTreeNode(child));
+        }
+
+        return treeNode;
+    }
+
+    private void UpdateStatsLabel()
+    {
+        _statsLabel.Text = _paused
+            ? $"已暂停 · 新到 {_pausedBuffer.Count} 条 · 显示 {_visibleEntries.Count} / {_entries.Count} 条"
+            : $"显示 {_visibleEntries.Count} / {_entries.Count} 条";
+        _statsLabel.ForeColor = _paused ? UiTheme.Colors.Warning.Fore : UiTheme.Colors.Muted;
+    }
+
+    private void OnCopyHexClick(object? sender, EventArgs e)
+    {
+        if (_selectedEntry is { Raw: { Length: > 0 } raw })
+        {
+            TryCopyToClipboard(HexFormat.ToHex(raw));
+        }
+    }
+
+    private void OnCopyDumpClick(object? sender, EventArgs e)
+    {
+        if (_selectedEntry is { Raw: { Length: > 0 } raw })
+        {
+            TryCopyToClipboard(HexFormat.FormatDump(raw));
+        }
+    }
+
+    private void OnCopySummaryClick(object? sender, EventArgs e)
+    {
+        if (_selectedEntry is { } entry)
+        {
+            TryCopyToClipboard(entry.Summary);
+        }
+    }
+
+    private static void TryCopyToClipboard(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch (Exception)
+        {
+            // 剪贴板短暂被占用时静默忽略，避免干扰调试会话。
+        }
     }
 
     private void ExportWithDialog()
@@ -174,13 +715,15 @@ public sealed class FrameLogView : UserControl
     {
         // 带 BOM：不带的话 Excel 会按本地代码页解释，中文摘要列全是乱码。
         using var writer = new StreamWriter(path, append: false, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-        writer.WriteLine("时间,方向,连接,设备,摘要,原始字节,耗时ms");
+        writer.WriteLine("时间,方向,协议,连接,设备,摘要,原始字节,耗时ms");
 
         foreach (FrameLogEntry entry in _visibleEntries)
         {
             writer.Write(entry.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff"));
             writer.Write(',');
-            writer.Write(entry.DirectionText);
+            writer.Write(entry.Direction == FrameDirection.Sent ? "TX" : "RX");
+            writer.Write(',');
+            writer.Write(Escape(entry.ProtocolTag));
             writer.Write(',');
             writer.Write(Escape(entry.ConnectionId));
             writer.Write(',');

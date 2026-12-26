@@ -53,4 +53,61 @@ public static class HexFormat
 
         return builder.ToString();
     }
+
+    /// <summary>
+    /// 生成标准多行 Hex + ASCII 对照转储（如 <c>0000: 03 00 00 16 ... | ....</c>）。
+    /// 末行不足 <paramref name="bytesPerLine"/> 字节时自动补齐空格，使 ASCII 列保持垂直对齐。
+    /// </summary>
+    public static string FormatDump(ReadOnlySpan<byte> bytes, int bytesPerLine = 16)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytesPerLine);
+
+        if (bytes.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        int lineCount = (bytes.Length + bytesPerLine - 1) / bytesPerLine;
+        int hexWidth = (bytesPerLine * 3) - 1;
+        var builder = new StringBuilder(lineCount * (hexWidth + bytesPerLine + 14));
+
+        for (int offset = 0; offset < bytes.Length; offset += bytesPerLine)
+        {
+            if (offset > 0)
+            {
+                builder.AppendLine();
+            }
+
+            builder.Append(offset.ToString("X4"));
+            builder.Append(": ");
+
+            int count = Math.Min(bytesPerLine, bytes.Length - offset);
+            for (int i = 0; i < bytesPerLine; i++)
+            {
+                if (i > 0)
+                {
+                    builder.Append(' ');
+                }
+
+                if (i < count)
+                {
+                    byte value = bytes[offset + i];
+                    builder.Append(Digits[value >> 4]).Append(Digits[value & 0x0F]);
+                }
+                else
+                {
+                    builder.Append("  ");
+                }
+            }
+
+            builder.Append("  | ");
+            for (int i = 0; i < count; i++)
+            {
+                byte value = bytes[offset + i];
+                builder.Append(value is >= 0x20 and < 0x7F ? (char)value : '.');
+            }
+        }
+
+        return builder.ToString();
+    }
 }
