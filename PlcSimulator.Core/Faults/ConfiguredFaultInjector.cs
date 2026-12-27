@@ -3,68 +3,62 @@ using PlcSimulator.Core.Configuration;
 namespace PlcSimulator.Core.Faults;
 
 /// <summary>
-/// 由配置驱动的故障注入。规则在构造时预编译成委托链，
-/// 每个请求只做几次比较，不做字符串解析或 LINQ 查询。
+/// 由配置驱动的热生效故障注入引擎。
 /// <para>
-/// 故障只作用于请求/响应路径，**从不写入寄存器数据区**，
+/// 读路径（<see cref="Decide"/>、<see cref="SuppressHeartbeat"/>）完全零锁：
+/// 通过 <see cref="Volatile.Read{T}(ref readonly T)"/> 读取不可变编译快照 <see cref="CompiledSnapshot"/>；
+/// 写路径（增删改规则、切换总开关与单条规则开关）在锁内生成新快照并通过 <see cref="Volatile.Write{T}(ref T, T)"/> 原子发布，
+/// 运行时立即生效且不断开现有连接。
+/// </para>
+/// <para>
+/// 故障只作用于请求/响应路径或语义握手门控，**从不写入寄存器数据区**，
 /// 因此开着故障也不会把现场数据改坏。
 /// </para>
 /// </summary>
 public sealed class ConfiguredFaultInjector : IFaultInjector
 {
-    private readonly CompiledRule[] _rules;
-
-    /// <summary>
-    /// 被抑制心跳的站台，键见 <see cref="SuppressionKey"/>。
-    /// 不能只用站台号：多条产线可以有同号站台，那样会把它们一起抑制掉。
-    /// </summary>
-    private readonly HashSet<string> _suppressedStations = new(StringComparer.Ordinal);
-
-    /// <summary>整个设备的站台都抑制心跳（规则限定了设备但没限定站台）。</summary>
-    private readonly HashSet<string> _suppressedDevices = new(StringComparer.OrdinalIgnoreCase);
-
-    private readonly bool _suppressAllHeartbeats;
+    private readonly Lock _writeGate = new();
+    private CompiledSnapshot _snapshot;
 
     public ConfiguredFaultInjector(FaultInjectionConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
+        _snapshot = BuildSnapshot(config);
+    }
 
-        _rules = [.. config.Rules.Where(static r => r.Enabled).Select(static r => new CompiledRule(r))];
+    public bool Enabled => GlobalEnabled;
 
-        foreach (FaultRuleConfig rule in config.Rules)
+    public bool GlobalEnabled => Volatile.Read(ref _snapshot).GlobalEnabled;
+
+    public IReadOnlyList<FaultRuleStatus> Rules
+    {
+        get
         {
-            if (!rule.Enabled || !IsHeartbeatStopEffect(rule.Effect))
+            CompiledSnapshot snapshot = Volatile.Read(ref _snapshot);
+            if (snapshot.AllRules.Length == 0)
             {
-                continue;
+                return [];
             }
 
-            string? deviceId = rule.Match.DeviceId;
+            FaultRuleStatus[] statuses = new FaultRuleStatus[snapshot.AllRules.Length];
+            for (int i = 0; i < snapshot.AllRules.Length; i++)
+            {
+                statuses[i] = snapshot.AllRules[i].Status();
+            }
 
-            if (string.IsNullOrWhiteSpace(rule.StationNo))
-            {
-                if (string.IsNullOrWhiteSpace(deviceId))
-                {
-                    _suppressAllHeartbeats = true;
-                }
-                else
-                {
-                    _suppressedDevices.Add(deviceId);
-                }
-            }
-            else
-            {
-                _suppressedStations.Add(SuppressionKey(deviceId, rule.StationNo));
-            }
+            return statuses;
         }
     }
 
-    public bool Enabled => true;
-
-    public IReadOnlyList<FaultRuleStatus> Rules => [.. _rules.Select(static r => r.Status())];
-
     public FaultDecision Decide(in FaultRequestContext context)
     {
-        foreach (CompiledRule rule in _rules)
+        CompiledSnapshot snapshot = Volatile.Read(ref _snapshot);
+        if (!snapshot.GlobalEnabled || snapshot.FrameRules.Length == 0)
+        {
+            return FaultDecision.Pass;
+        }
+
+        foreach (CompiledRule rule in snapshot.FrameRules)
         {
             if (rule.TryMatch(in context, out FaultDecision decision))
             {
@@ -76,14 +70,37 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
     }
 
     public bool SuppressHeartbeat(string deviceId, string stationNo)
-        => _suppressAllHeartbeats
-            || _suppressedDevices.Contains(deviceId)
-            || _suppressedStations.Contains(SuppressionKey(null, stationNo))
-            || _suppressedStations.Contains(SuppressionKey(deviceId, stationNo));
+    {
+        CompiledSnapshot snapshot = Volatile.Read(ref _snapshot);
+        if (!snapshot.GlobalEnabled || snapshot.HeartbeatRules.Length == 0)
+        {
+            return false;
+        }
 
-    /// <summary>抑制键：设备 id 为空表示这条规则不限设备（所有产线的该站台号都抑制）。</summary>
-    private static string SuppressionKey(string? deviceId, string stationNo)
-        => $"{deviceId}\0{stationNo}";
+        foreach (CompiledRule rule in snapshot.HeartbeatRules)
+        {
+            if (rule.TryMatchHeartbeat(deviceId, stationNo))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public void SetGlobalEnabled(bool enabled)
+    {
+        lock (_writeGate)
+        {
+            CompiledSnapshot current = _snapshot;
+            if (current.GlobalEnabled == enabled)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _snapshot, CompiledSnapshot.Create(enabled, current.AllRules));
+        }
+    }
 
     /// <summary>
     /// 按序号切换规则。不能按名字切：规则名可以重复、也可以为空，
@@ -91,13 +108,189 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
     /// </summary>
     public bool SetRuleEnabledAt(int index, bool enabled)
     {
-        if (index < 0 || index >= _rules.Length)
+        lock (_writeGate)
         {
-            return false;
+            CompiledSnapshot current = _snapshot;
+            if (index < 0 || index >= current.AllRules.Length)
+            {
+                return false;
+            }
+
+            if (current.AllRules[index].RuntimeEnabled == enabled)
+            {
+                return true;
+            }
+
+            CompiledRule[] nextRules = (CompiledRule[])current.AllRules.Clone();
+            nextRules[index] = current.AllRules[index].WithEnabled(enabled);
+            Volatile.Write(ref _snapshot, CompiledSnapshot.Create(current.GlobalEnabled, nextRules));
+            return true;
+        }
+    }
+
+    public void ResetHitCounts()
+    {
+        lock (_writeGate)
+        {
+            foreach (CompiledRule rule in _snapshot.AllRules)
+            {
+                rule.ResetHitCount();
+            }
+        }
+    }
+
+    public FaultInjectionConfig GetConfigSnapshot()
+    {
+        CompiledSnapshot snapshot = Volatile.Read(ref _snapshot);
+        List<FaultRuleConfig> rules = new(snapshot.AllRules.Length);
+        foreach (CompiledRule rule in snapshot.AllRules)
+        {
+            rules.Add(rule.CloneConfig());
         }
 
-        _rules[index].RuntimeEnabled = enabled;
-        return true;
+        return new FaultInjectionConfig
+        {
+            Enabled = snapshot.GlobalEnabled,
+            Rules = rules,
+        };
+    }
+
+    public void ReplaceRules(FaultInjectionConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        lock (_writeGate)
+        {
+            Volatile.Write(ref _snapshot, BuildSnapshot(config));
+        }
+    }
+
+    public int AddRule(FaultRuleConfig rule)
+    {
+        ArgumentNullException.ThrowIfNull(rule);
+
+        lock (_writeGate)
+        {
+            CompiledSnapshot current = _snapshot;
+            CompiledRule[] nextRules = new CompiledRule[current.AllRules.Length + 1];
+            Array.Copy(current.AllRules, nextRules, current.AllRules.Length);
+            nextRules[^1] = new CompiledRule(CloneRule(rule));
+
+            Volatile.Write(ref _snapshot, CompiledSnapshot.Create(current.GlobalEnabled, nextRules));
+            return nextRules.Length - 1;
+        }
+    }
+
+    public bool UpdateRuleAt(int index, FaultRuleConfig rule)
+    {
+        ArgumentNullException.ThrowIfNull(rule);
+
+        lock (_writeGate)
+        {
+            CompiledSnapshot current = _snapshot;
+            if (index < 0 || index >= current.AllRules.Length)
+            {
+                return false;
+            }
+
+            CompiledRule[] nextRules = (CompiledRule[])current.AllRules.Clone();
+            nextRules[index] = new CompiledRule(CloneRule(rule));
+            Volatile.Write(ref _snapshot, CompiledSnapshot.Create(current.GlobalEnabled, nextRules));
+            return true;
+        }
+    }
+
+    public bool RemoveRuleAt(int index)
+    {
+        lock (_writeGate)
+        {
+            CompiledSnapshot current = _snapshot;
+            if (index < 0 || index >= current.AllRules.Length)
+            {
+                return false;
+            }
+
+            CompiledRule[] nextRules = new CompiledRule[current.AllRules.Length - 1];
+            if (index > 0)
+            {
+                Array.Copy(current.AllRules, 0, nextRules, 0, index);
+            }
+
+            if (index < current.AllRules.Length - 1)
+            {
+                Array.Copy(current.AllRules, index + 1, nextRules, index, current.AllRules.Length - index - 1);
+            }
+
+            Volatile.Write(ref _snapshot, CompiledSnapshot.Create(current.GlobalEnabled, nextRules));
+            return true;
+        }
+    }
+
+    public int DuplicateRuleAt(int index)
+    {
+        lock (_writeGate)
+        {
+            CompiledSnapshot current = _snapshot;
+            if (index < 0 || index >= current.AllRules.Length)
+            {
+                return -1;
+            }
+
+            FaultRuleConfig copy = current.AllRules[index].CloneConfig();
+            copy.Name = string.IsNullOrWhiteSpace(copy.Name) ? "规则副本" : $"{copy.Name} (副本)";
+
+            int insertAt = index + 1;
+            CompiledRule[] nextRules = new CompiledRule[current.AllRules.Length + 1];
+            Array.Copy(current.AllRules, 0, nextRules, 0, insertAt);
+            nextRules[insertAt] = new CompiledRule(copy);
+            if (insertAt < current.AllRules.Length)
+            {
+                Array.Copy(current.AllRules, insertAt, nextRules, insertAt + 1, current.AllRules.Length - insertAt);
+            }
+
+            Volatile.Write(ref _snapshot, CompiledSnapshot.Create(current.GlobalEnabled, nextRules));
+            return insertAt;
+        }
+    }
+
+    internal static FaultRuleConfig CloneRule(FaultRuleConfig source)
+    {
+        FaultMatchConfig match = source.Match ?? new FaultMatchConfig();
+        return new FaultRuleConfig
+        {
+            Name = source.Name ?? string.Empty,
+            Enabled = source.Enabled,
+            Effect = string.IsNullOrWhiteSpace(source.Effect) ? "ExceptionResponse" : source.Effect.Trim(),
+            DelayMs = Math.Max(0, source.DelayMs),
+            ExceptionCode = Math.Clamp(source.ExceptionCode, 1, 255),
+            Probability = Math.Clamp(source.Probability, 0, 100),
+            MaxTimes = Math.Max(0, source.MaxTimes),
+            StationNo = NormalizeOptional(source.StationNo),
+            Match = new FaultMatchConfig
+            {
+                DeviceId = NormalizeOptional(match.DeviceId),
+                RemoteAddress = NormalizeOptional(match.RemoteAddress),
+                Role = NormalizeOptional(match.Role),
+                FunctionCodes = match.FunctionCodes is null ? [] : [.. match.FunctionCodes],
+                AddressFrom = match.AddressFrom,
+                AddressTo = match.AddressTo,
+            },
+        };
+    }
+
+    private static string? NormalizeOptional(string? value)
+        => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    private static CompiledSnapshot BuildSnapshot(FaultInjectionConfig config)
+    {
+        IReadOnlyList<FaultRuleConfig> sourceRules = config.Rules ?? [];
+        CompiledRule[] compiled = new CompiledRule[sourceRules.Count];
+        for (int i = 0; i < sourceRules.Count; i++)
+        {
+            compiled[i] = new CompiledRule(CloneRule(sourceRules[i]));
+        }
+
+        return CompiledSnapshot.Create(config.Enabled, compiled);
     }
 
     private static bool IsHeartbeatStopEffect(string effect)
@@ -108,28 +301,47 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
             ? action
             : FaultAction.ExceptionResponse;
 
-    private static (Func<FaultRequestContext, bool> Matcher, string Summary) BuildMatcher(FaultMatchConfig match)
+    private static (Func<FaultRequestContext, bool> Matcher, string Summary) BuildMatcher(
+        FaultMatchConfig match,
+        bool isHeartbeatStop,
+        string? stationNo)
     {
         List<Func<FaultRequestContext, bool>> predicates = [];
         List<string> parts = [];
 
         if (!string.IsNullOrWhiteSpace(match.DeviceId))
         {
-            string deviceId = match.DeviceId;
+            string deviceId = match.DeviceId.Trim();
             predicates.Add(c => string.Equals(c.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
             parts.Add($"设备={deviceId}");
         }
 
+        if (isHeartbeatStop)
+        {
+            if (!string.IsNullOrWhiteSpace(stationNo))
+            {
+                parts.Add($"站台={stationNo.Trim()}");
+            }
+            else
+            {
+                parts.Add("全部站台");
+            }
+
+            return (static _ => false, string.Join("，", parts));
+        }
+
         if (!string.IsNullOrWhiteSpace(match.RemoteAddress))
         {
-            string address = match.RemoteAddress;
+            string address = match.RemoteAddress.Trim();
             predicates.Add(c => string.Equals(c.RemoteAddress, address, StringComparison.Ordinal));
             parts.Add($"来源={address}");
         }
 
         if (!string.IsNullOrWhiteSpace(match.Role))
         {
-            ConnectionRole role = match.Role.Equals("W", StringComparison.OrdinalIgnoreCase)
+            string roleText = match.Role.Trim();
+            ConnectionRole role = roleText.Equals("W", StringComparison.OrdinalIgnoreCase)
+                || roleText.Equals("Write", StringComparison.OrdinalIgnoreCase)
                 ? ConnectionRole.Write
                 : ConnectionRole.Read;
 
@@ -177,9 +389,66 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
             string.Join("，", parts));
     }
 
+    private sealed class CompiledSnapshot
+    {
+        private CompiledSnapshot(
+            bool globalEnabled,
+            CompiledRule[] allRules,
+            CompiledRule[] frameRules,
+            CompiledRule[] heartbeatRules)
+        {
+            GlobalEnabled = globalEnabled;
+            AllRules = allRules;
+            FrameRules = frameRules;
+            HeartbeatRules = heartbeatRules;
+        }
+
+        public bool GlobalEnabled { get; }
+
+        public CompiledRule[] AllRules { get; }
+
+        public CompiledRule[] FrameRules { get; }
+
+        public CompiledRule[] HeartbeatRules { get; }
+
+        public static CompiledSnapshot Create(bool globalEnabled, CompiledRule[] allRules)
+        {
+            if (allRules.Length == 0)
+            {
+                return new CompiledSnapshot(globalEnabled, allRules, [], []);
+            }
+
+            List<CompiledRule> frameRules = [];
+            List<CompiledRule> heartbeatRules = [];
+
+            foreach (CompiledRule rule in allRules)
+            {
+                if (!rule.RuntimeEnabled)
+                {
+                    continue;
+                }
+
+                if (rule.IsHeartbeatStop)
+                {
+                    heartbeatRules.Add(rule);
+                }
+                else if (rule.Action != FaultAction.Pass)
+                {
+                    frameRules.Add(rule);
+                }
+            }
+
+            return new CompiledSnapshot(
+                globalEnabled,
+                allRules,
+                frameRules.Count == 0 ? [] : [.. frameRules],
+                heartbeatRules.Count == 0 ? [] : [.. heartbeatRules]);
+        }
+    }
+
     private sealed class CompiledRule
     {
-        private readonly FaultAction _action;
+        private readonly FaultRuleConfig _source;
         private readonly int _delayMs;
         private readonly byte _exceptionCode;
         private readonly int _probability;
@@ -187,36 +456,92 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
         private readonly Func<FaultRequestContext, bool> _match;
         private readonly string _matchSummary;
         private readonly string _effectText;
+        private readonly string? _heartbeatDeviceId;
+        private readonly string? _heartbeatStationNo;
         private int _hitCount;
 
-        public CompiledRule(FaultRuleConfig config)
+        public CompiledRule(FaultRuleConfig normalizedConfig, int initialHitCount = 0)
         {
-            Name = string.IsNullOrWhiteSpace(config.Name) ? "(未命名规则)" : config.Name;
-            _effectText = config.Effect;
+            _source = normalizedConfig;
+            Name = string.IsNullOrWhiteSpace(normalizedConfig.Name) ? "(未命名规则)" : normalizedConfig.Name;
+            RuntimeEnabled = normalizedConfig.Enabled;
+            _effectText = normalizedConfig.Effect;
+            IsHeartbeatStop = IsHeartbeatStopEffect(normalizedConfig.Effect);
 
             // HeartbeatStop 是语义级故障，不参与帧级匹配。
-            _action = IsHeartbeatStopEffect(config.Effect) ? FaultAction.Pass : ParseEffect(config.Effect);
-            _delayMs = Math.Max(0, config.DelayMs);
-            _exceptionCode = (byte)Math.Clamp(config.ExceptionCode, 1, 255);
-            _probability = Math.Clamp(config.Probability, 0, 100);
-            _maxTimes = Math.Max(0, config.MaxTimes);
+            Action = IsHeartbeatStop ? FaultAction.Pass : ParseEffect(normalizedConfig.Effect);
+            _delayMs = Math.Max(0, normalizedConfig.DelayMs);
+            _exceptionCode = (byte)Math.Clamp(normalizedConfig.ExceptionCode, 1, 255);
+            _probability = Math.Clamp(normalizedConfig.Probability, 0, 100);
+            _maxTimes = Math.Max(0, normalizedConfig.MaxTimes);
+            _heartbeatDeviceId = normalizedConfig.Match.DeviceId;
+            _heartbeatStationNo = normalizedConfig.StationNo;
+            _hitCount = initialHitCount;
 
-            (_match, _matchSummary) = BuildMatcher(config.Match);
+            (_match, _matchSummary) = BuildMatcher(normalizedConfig.Match, IsHeartbeatStop, normalizedConfig.StationNo);
         }
 
         public string Name { get; }
 
-        public bool RuntimeEnabled { get; set; } = true;
+        public bool RuntimeEnabled { get; }
+
+        public bool IsHeartbeatStop { get; }
+
+        public FaultAction Action { get; }
+
+        public CompiledRule WithEnabled(bool enabled)
+        {
+            FaultRuleConfig next = CloneRule(_source);
+            next.Enabled = enabled;
+            return new CompiledRule(next, Volatile.Read(ref _hitCount));
+        }
+
+        public FaultRuleConfig CloneConfig() => CloneRule(_source);
+
+        public void ResetHitCount() => Interlocked.Exchange(ref _hitCount, 0);
 
         public bool TryMatch(in FaultRequestContext context, out FaultDecision decision)
         {
             decision = FaultDecision.Pass;
 
-            if (!RuntimeEnabled || _action == FaultAction.Pass || !_match(context))
+            if (!RuntimeEnabled || Action == FaultAction.Pass || !_match(context))
             {
                 return false;
             }
 
+            if (!TryConsumeHit())
+            {
+                return false;
+            }
+
+            decision = new FaultDecision(Action, _delayMs, _exceptionCode, Name);
+            return true;
+        }
+
+        public bool TryMatchHeartbeat(string deviceId, string stationNo)
+        {
+            if (!RuntimeEnabled || !IsHeartbeatStop)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_heartbeatDeviceId)
+                && !string.Equals(deviceId, _heartbeatDeviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_heartbeatStationNo)
+                && !string.Equals(stationNo, _heartbeatStationNo, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return TryConsumeHit();
+        }
+
+        private bool TryConsumeHit()
+        {
             if (_maxTimes > 0 && Volatile.Read(ref _hitCount) >= _maxTimes)
             {
                 return false;
@@ -227,13 +552,25 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
                 return false;
             }
 
-            if (_maxTimes > 0)
+            if (_maxTimes <= 0)
             {
                 Interlocked.Increment(ref _hitCount);
+                return true;
             }
 
-            decision = new FaultDecision(_action, _delayMs, _exceptionCode, Name);
-            return true;
+            while (true)
+            {
+                int current = Volatile.Read(ref _hitCount);
+                if (current >= _maxTimes)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _hitCount, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
         }
 
         public FaultRuleStatus Status()

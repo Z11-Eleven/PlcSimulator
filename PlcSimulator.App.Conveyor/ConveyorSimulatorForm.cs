@@ -45,7 +45,7 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
         _stateView.Bind(Session.Host);
         _topologyView.Bind(Session.Host);
         _pathView.Bind(Session.Host);
-        _faultView.Bind(Session.Host.FaultInjector);
+        _faultView.Bind(Session, supportsHeartbeatStop: true, notifyStatus: SetStatus);
 
         SelectTab("点位监视");
     }

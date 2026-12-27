@@ -4,8 +4,8 @@ using PlcSimulator.App.Shared.Help;
 namespace PlcSimulator.App.Srm;
 
 /// <summary>
-/// 堆垛机模拟器窗口：只有堆垛机自己的东西——面板与报文日志。
-/// 输送机的点位监视、流程状态机、路径诊断、故障注入都不在这里，它们在
+/// 堆垛机模拟器窗口：堆垛机面板、点位监视、报警注入、故障注入与报文日志。
+/// 输送机的点位监视、流程状态机、路径诊断都不在这里，它们在
 /// <c>PlcSimulator.App.Conveyor</c> 的窗口里。
 /// </summary>
 public sealed class SrmSimulatorForm : SimulatorWindowBase
@@ -13,6 +13,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
     private readonly SrmStateView _stateView = new();
     private readonly SrmPointMonitorView _pointView = new();
     private readonly SrmAlarmInjectionView _alarmView = new();
+    private readonly FaultInjectionView _faultView = new();
 
     public SrmSimulatorForm(SimulatorSession session)
         : base(session)
@@ -20,6 +21,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         AddTab("堆垛机面板", _stateView, HelpTopic.SrmState);
         AddTab("点位监视", _pointView, HelpTopic.SrmPoints);
         AddTab("报警注入", _alarmView, HelpTopic.SrmState);
+        AddTab("故障注入", _faultView, HelpTopic.FaultInjection);
 
         if (session.Composition == DeviceComposition.Empty)
         {
@@ -34,6 +36,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         _stateView.Bind(Session.Host);
         _pointView.Bind(Session.Host);
         _alarmView.Bind(Session.Host);
+        _faultView.Bind(Session, supportsHeartbeatStop: false, notifyStatus: SetStatus);
         SelectTab("堆垛机面板");
     }
 
@@ -42,6 +45,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         _stateView.UpdateMachines();
         _pointView.RefreshDirty();
         _alarmView.RefreshAlarms();
+        _faultView.RefreshHits();
     }
 
     protected override void ApplyTheme()
@@ -50,5 +54,6 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         _stateView.ApplyTheme();
         _pointView.ApplyTheme();
         _alarmView.ApplyTheme();
+        _faultView.ApplyTheme();
     }
 }

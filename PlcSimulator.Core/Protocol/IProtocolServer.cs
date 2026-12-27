@@ -20,4 +20,7 @@ public interface IProtocolServer : IAsyncDisposable
     Task StartAsync(CancellationToken cancellationToken = default);
 
     Task StopAsync();
+
+    /// <summary>主动断开活跃客户端连接；deviceId 为空时断开全部连接，返回实际断开数。</summary>
+    Task<int> DisconnectClientsAsync(string? deviceId = null) => Task.FromResult(0);
 }

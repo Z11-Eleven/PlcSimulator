@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Core.Faults;
 using PlcSimulator.Core.Frames;
 using PlcSimulator.Core.Protocol;
 
@@ -25,7 +26,9 @@ public sealed class SocketTcpServer : IProtocolServer
     private readonly IReadOnlyList<SocketDeviceEndpoint> _endpoints;
     private readonly SocketServerOptions _options;
     private readonly IFrameLog _frameLog;
+    private readonly IFaultInjector _faultInjector;
     private readonly List<ListenerContext> _listeners = [];
+    private readonly ConcurrentDictionary<long, ActiveClient> _activeClients = new();
     private readonly List<Task> _backgroundTasks = [];
     private CancellationTokenSource? _cts;
     private long _connectionCounter;
@@ -34,11 +37,13 @@ public sealed class SocketTcpServer : IProtocolServer
     public SocketTcpServer(
         IEnumerable<SocketDeviceEndpoint> endpoints,
         SocketServerOptions? options = null,
-        IFrameLog? frameLog = null)
+        IFrameLog? frameLog = null,
+        IFaultInjector? faultInjector = null)
     {
         _endpoints = [.. endpoints];
         _options = options ?? new SocketServerOptions();
         _frameLog = frameLog ?? NullFrameLog.Instance;
+        _faultInjector = faultInjector ?? PassThroughFaultInjector.Instance;
 
         Endpoints =
         [
@@ -119,6 +124,11 @@ public sealed class SocketTcpServer : IProtocolServer
             }
         }
 
+        foreach (ActiveClient active in _activeClients.Values)
+        {
+            active.CloseSilently();
+        }
+
         try
         {
             await Task.WhenAll(_backgroundTasks).ConfigureAwait(false);
@@ -128,9 +138,47 @@ public sealed class SocketTcpServer : IProtocolServer
             // 预期的取消。
         }
 
+        Task[] remainingClients = [.. _activeClients.Values.Select(static c => c.Task).Where(static t => t is not null)!];
+        if (remainingClients.Length > 0)
+        {
+            await Task.WhenAny(Task.WhenAll(remainingClients), Task.Delay(500)).ConfigureAwait(false);
+        }
+
         _backgroundTasks.Clear();
         _listeners.Clear();
+        _activeClients.Clear();
         cts.Dispose();
+    }
+
+    public async Task<int> DisconnectClientsAsync(string? deviceId = null)
+    {
+        List<Task> closingTasks = [];
+        int disconnected = 0;
+
+        foreach (ActiveClient active in _activeClients.Values)
+        {
+            if (!string.IsNullOrWhiteSpace(deviceId)
+                && !string.Equals(active.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (active.TryForceDisconnect())
+            {
+                disconnected++;
+                if (active.Task is { } task)
+                {
+                    closingTasks.Add(task);
+                }
+            }
+        }
+
+        if (closingTasks.Count > 0)
+        {
+            await Task.WhenAny(Task.WhenAll(closingTasks), Task.Delay(500)).ConfigureAwait(false);
+        }
+
+        return disconnected;
     }
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
@@ -168,30 +216,38 @@ public sealed class SocketTcpServer : IProtocolServer
                 continue;
             }
 
-            string connectionId = $"#{Interlocked.Increment(ref _connectionCounter)}";
+            long sequence = Interlocked.Increment(ref _connectionCounter);
+            string connectionId = $"#{sequence}";
+            string deviceId = context.Endpoint.Session.DeviceId;
             Interlocked.Increment(ref _activeConnections);
-            _ = Task.Run(
-                () => HandleConnectionAsync(client, context, connectionId, remoteIp, cancellationToken),
+            var disconnectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var activeClient = new ActiveClient(client, deviceId, disconnectCts);
+            _activeClients[sequence] = activeClient;
+            activeClient.Task = Task.Run(
+                () => HandleConnectionAsync(sequence, activeClient, context, connectionId, remoteIp, cancellationToken),
                 CancellationToken.None);
         }
     }
 
     private async Task HandleConnectionAsync(
-        TcpClient client,
+        long sequence,
+        ActiveClient activeClient,
         ListenerContext context,
         string connectionId,
         string remoteIp,
-        CancellationToken cancellationToken)
+        CancellationToken serverToken)
     {
+        TcpClient client = activeClient.Client;
+        string deviceId = activeClient.DeviceId;
+        CancellationToken connectionToken = activeClient.DisconnectCts.Token;
+
         // 每条连接自己的空闲令牌：每处理一次就重置，卡死不发数据的一端会自己让出配额。
-        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(connectionToken);
         // 指令口没有定时轮询，设备空闲时也要保留 WCS 的连接。
         if (context.Role != SocketPortRole.Command)
         {
             ResetIdleTimeout(idleCts);
         }
-
-        string deviceId = context.Endpoint.Session.DeviceId;
 
         try
         {
@@ -206,11 +262,11 @@ public sealed class SocketTcpServer : IProtocolServer
 
                 if (context.Role == SocketPortRole.Command)
                 {
-                    await PumpCommandPortAsync(stream, context, connectionId, deviceId, idleCts).ConfigureAwait(false);
+                    await PumpCommandPortAsync(stream, context, connectionId, remoteIp, deviceId, idleCts).ConfigureAwait(false);
                 }
                 else
                 {
-                    await PumpPolledPortAsync(stream, context, connectionId, deviceId, idleCts).ConfigureAwait(false);
+                    await PumpPolledPortAsync(stream, context, connectionId, remoteIp, deviceId, idleCts).ConfigureAwait(false);
                 }
             }
         }
@@ -218,7 +274,11 @@ public sealed class SocketTcpServer : IProtocolServer
         {
             // 对端正常关闭。
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (activeClient.IsForceDisconnected)
+        {
+            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", deviceId);
+        }
+        catch (OperationCanceledException) when (!serverToken.IsCancellationRequested)
         {
             LogControl(context, connectionId, $"空闲超过 {_options.IdleTimeoutMs / 1000} 秒，关闭连接", deviceId);
         }
@@ -226,13 +286,25 @@ public sealed class SocketTcpServer : IProtocolServer
         {
             // 服务停止。
         }
+        catch (IOException) when (activeClient.IsForceDisconnected)
+        {
+            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", deviceId);
+        }
         catch (IOException)
         {
             // 连接被重置。
         }
+        catch (SocketException) when (activeClient.IsForceDisconnected)
+        {
+            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", deviceId);
+        }
         catch (SocketException)
         {
             // 连接被重置。
+        }
+        catch (ObjectDisposedException) when (activeClient.IsForceDisconnected)
+        {
+            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", deviceId);
         }
         catch (Exception ex)
         {
@@ -241,6 +313,8 @@ public sealed class SocketTcpServer : IProtocolServer
         }
         finally
         {
+            _activeClients.TryRemove(sequence, out _);
+            activeClient.DisconnectCts.Dispose();
             Interlocked.Decrement(ref _activeConnections);
             context.ConnectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
         }
@@ -253,6 +327,7 @@ public sealed class SocketTcpServer : IProtocolServer
         NetworkStream stream,
         ListenerContext context,
         string connectionId,
+        string remoteIp,
         string deviceId,
         CancellationTokenSource idleCts)
     {
@@ -264,7 +339,50 @@ public sealed class SocketTcpServer : IProtocolServer
             await stream.ReadExactlyAsync(frame, idleCts.Token).ConfigureAwait(false);
 
             long startedAt = Stopwatch.GetTimestamp();
-            LogFrame(context, connectionId, deviceId, FrameDirection.Received, $"指令帧 {frame.Length} 字节", frame, startedAt);
+            FaultDecision decision = EvaluateFault(
+                deviceId,
+                connectionId,
+                remoteIp,
+                ConnectionRole.Write,
+                context.LocalEndPoint.Port,
+                frame.Length);
+
+            switch (decision.Action)
+            {
+                case FaultAction.SilentDrop:
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"指令帧 {frame.Length} 字节 → 故障注入「{decision.RuleName}」：静默不响应", frame, startedAt);
+                    continue;
+
+                case FaultAction.CloseConnection:
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"指令帧 {frame.Length} 字节 → 故障注入「{decision.RuleName}」：断开连接", frame, startedAt);
+                    return;
+
+                case FaultAction.ExceptionResponse:
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"指令帧 {frame.Length} 字节 → 故障注入「{decision.RuleName}」：异常拒绝（静默丢弃）", frame, startedAt);
+                    continue;
+
+                case FaultAction.DelayThenException:
+                    await Task.Delay(decision.DelayMs, idleCts.Token).ConfigureAwait(false);
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"指令帧 {frame.Length} 字节 → 故障注入「{decision.RuleName}」：延时 {decision.DelayMs} ms 后异常拒绝（静默丢弃）",
+                        frame, startedAt);
+                    continue;
+
+                case FaultAction.DelayThenPass:
+                    await Task.Delay(decision.DelayMs, idleCts.Token).ConfigureAwait(false);
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"指令帧 {frame.Length} 字节 → 故障注入「{decision.RuleName}」：延时 {decision.DelayMs} ms",
+                        frame, startedAt);
+                    break;
+
+                default:
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"指令帧 {frame.Length} 字节", frame, startedAt);
+                    break;
+            }
 
             session.OnCommandFrame(frame);
         }
@@ -278,11 +396,13 @@ public sealed class SocketTcpServer : IProtocolServer
         NetworkStream stream,
         ListenerContext context,
         string connectionId,
+        string remoteIp,
         string deviceId,
         CancellationTokenSource idleCts)
     {
         ISocketDeviceSession session = context.Endpoint.Session;
         bool isStatus = context.Role == SocketPortRole.Status;
+        string frameKind = isStatus ? "状态帧" : "报警帧";
 
         byte[] trigger = new byte[1];
         byte[] response = new byte[isStatus ? session.StatusFrameLength : session.AlarmFrameLength];
@@ -304,13 +424,77 @@ public sealed class SocketTcpServer : IProtocolServer
             }
 
             long startedAt = Stopwatch.GetTimestamp();
+            FaultDecision decision = EvaluateFault(
+                deviceId,
+                connectionId,
+                remoteIp,
+                ConnectionRole.Read,
+                context.LocalEndPoint.Port,
+                response.Length);
+
+            string? faultNote = null;
+            switch (decision.Action)
+            {
+                case FaultAction.SilentDrop:
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"{frameKind}轮询 → 故障注入「{decision.RuleName}」：静默不响应", trigger, startedAt);
+                    continue;
+
+                case FaultAction.CloseConnection:
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"{frameKind}轮询 → 故障注入「{decision.RuleName}」：断开连接", trigger, startedAt);
+                    return;
+
+                case FaultAction.ExceptionResponse:
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"{frameKind}轮询 → 故障注入「{decision.RuleName}」：异常拒绝（静默不响应）", trigger, startedAt);
+                    continue;
+
+                case FaultAction.DelayThenException:
+                    await Task.Delay(decision.DelayMs, idleCts.Token).ConfigureAwait(false);
+                    LogFrame(context, connectionId, deviceId, FrameDirection.Received,
+                        $"{frameKind}轮询 → 故障注入「{decision.RuleName}」：延时 {decision.DelayMs} ms 后异常拒绝（静默不响应）",
+                        trigger, startedAt);
+                    continue;
+
+                case FaultAction.DelayThenPass:
+                    await Task.Delay(decision.DelayMs, idleCts.Token).ConfigureAwait(false);
+                    faultNote = $" → 故障注入「{decision.RuleName}」：延时 {decision.DelayMs} ms";
+                    break;
+            }
+
             int length = isStatus ? session.WriteStatusFrame(response) : session.WriteAlarmFrame(response);
 
             await stream.WriteAsync(response.AsMemory(0, length), idleCts.Token).ConfigureAwait(false);
 
-            string summary = isStatus ? $"状态帧 {length} 字节" : $"报警帧 {length} 字节";
+            string summary = $"{frameKind} {length} 字节{faultNote}";
             LogFrame(context, connectionId, deviceId, FrameDirection.Sent, summary, response, startedAt, length);
         }
+    }
+
+    private FaultDecision EvaluateFault(
+        string deviceId,
+        string connectionId,
+        string remoteIp,
+        ConnectionRole role,
+        int localPort,
+        int frameLength)
+    {
+        if (!_faultInjector.Enabled)
+        {
+            return FaultDecision.Pass;
+        }
+
+        var faultContext = new FaultRequestContext(
+            deviceId,
+            connectionId,
+            remoteIp,
+            role,
+            0,
+            (ushort)Math.Clamp(localPort, 0, ushort.MaxValue),
+            (ushort)Math.Clamp(frameLength, 0, ushort.MaxValue));
+
+        return _faultInjector.Decide(in faultContext);
     }
 
     /// <summary>把空闲计时重新开始。CancelAfter 可以反复调用，等于重置。</summary>
@@ -361,5 +545,58 @@ public sealed class SocketTcpServer : IProtocolServer
         IPEndPoint LocalEndPoint)
     {
         public ConcurrentDictionary<string, int> ConnectionsPerIp { get; } = new(StringComparer.Ordinal);
+    }
+
+    private sealed class ActiveClient(TcpClient client, string deviceId, CancellationTokenSource disconnectCts)
+    {
+        private int _forceDisconnected;
+
+        public TcpClient Client { get; } = client;
+
+        public string DeviceId { get; } = deviceId;
+
+        public CancellationTokenSource DisconnectCts { get; } = disconnectCts;
+
+        public Task? Task { get; set; }
+
+        public bool IsForceDisconnected => Volatile.Read(ref _forceDisconnected) != 0;
+
+        public bool TryForceDisconnect()
+        {
+            if (Interlocked.Exchange(ref _forceDisconnected, 1) != 0)
+            {
+                return false;
+            }
+
+            CloseSilently();
+            return true;
+        }
+
+        public void CloseSilently()
+        {
+            try
+            {
+                DisconnectCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                Client.Client.Shutdown(SocketShutdown.Both);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                Client.Close();
+            }
+            catch
+            {
+            }
+        }
     }
 }
