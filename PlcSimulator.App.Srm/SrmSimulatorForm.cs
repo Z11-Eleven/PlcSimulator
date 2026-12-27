@@ -14,6 +14,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
     private readonly SrmPointMonitorView _pointView = new();
     private readonly SrmAlarmInjectionView _alarmView = new();
     private readonly FaultInjectionView _faultView = new();
+    private readonly SrmSelfTestView _selfTestView = new();
 
     public SrmSimulatorForm(SimulatorSession session)
         : base(session)
@@ -22,6 +23,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         AddTab("点位监视", _pointView, HelpTopic.SrmPoints);
         AddTab("报警注入", _alarmView, HelpTopic.SrmAlarm);
         AddTab("故障注入", _faultView, HelpTopic.FaultInjection);
+        AddTab("模拟 WCS 自测", _selfTestView, HelpTopic.SrmState);
 
         if (session.Composition == DeviceComposition.Empty)
         {
@@ -37,6 +39,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         _pointView.Bind(Session.Host);
         _alarmView.Bind(Session.Host);
         _faultView.Bind(Session, supportsHeartbeatStop: false, notifyStatus: SetStatus);
+        _selfTestView.Bind(Session.Host);
         SelectTab("堆垛机面板");
     }
 
@@ -46,6 +49,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         _pointView.RefreshDirty();
         _alarmView.RefreshAlarms();
         _faultView.RefreshHits();
+        _selfTestView.RefreshState();
     }
 
     protected override void ApplyTheme()
@@ -55,5 +59,6 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         _pointView.ApplyTheme();
         _alarmView.ApplyTheme();
         _faultView.ApplyTheme();
+        _selfTestView.ApplyTheme();
     }
 }
