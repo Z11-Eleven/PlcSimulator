@@ -5,6 +5,7 @@ using PlcSimulator.Core.Faults;
 using PlcSimulator.Core.Frames;
 using PlcSimulator.Core.Protocol;
 using PlcSimulator.Core.Protocols;
+using PlcSimulator.Core.Timing;
 using PlcSimulator.Devices;
 using PlcSimulator.Devices.Srm;
 using PlcSimulator.Devices.Stations;
@@ -55,6 +56,8 @@ public sealed class SimulatorHost : IAsyncDisposable
 
     public SimulationEngine Engine { get; private set; } = new();
 
+    public SimulationTimingController Timing { get; } = new();
+
     public IFaultInjector FaultInjector { get; private set; } = PassThroughFaultInjector.Instance;
 
     public IReadOnlyList<IPEndPoint> Endpoints => [.. _servers.SelectMany(static s => s.Endpoints)];
@@ -72,6 +75,24 @@ public sealed class SimulatorHost : IAsyncDisposable
 
     /// <summary>当前宿主与同进程其他宿主的设备联动状态摘要。</summary>
     public InteractionStatusSummary GetInteractionStatus() => _interaction.GetStatus();
+
+    /// <summary>获取当前配置中输送机/堆垛机的典型默认延时（供热调弹窗参考，不修改原配置）。</summary>
+    public SimulationDelayDefaults GetDefaultDelays()
+    {
+        StationConfig? firstStation = _devices
+            .SelectMany(static d => d.Config.Stations)
+            .FirstOrDefault();
+        SrmOptionsConfig? firstSrm = _srmDevices
+            .Select(static s => s.Options)
+            .FirstOrDefault();
+
+        int? actionDelay = firstStation?.Simulation.ActionDelayMs ?? firstSrm?.ActionDelayMs;
+        int? transferDelay = firstStation?.Simulation.TransferDelayMs;
+        int? travelDelay = firstSrm?.TravelDelayMs;
+        int? jitter = firstStation?.Simulation.JitterMs ?? firstSrm?.JitterMs;
+
+        return new SimulationDelayDefaults(actionDelay, transferDelay, travelDelay, jitter);
+    }
 
     public static SimulatorHost Create(SimulatorConfig config, IFrameLog? frameLog = null, string? configBaseDir = null,
         DeviceInteractionCoordinator? coordinator = null)
@@ -463,7 +484,7 @@ public sealed class SimulatorHost : IAsyncDisposable
     private void Build()
     {
         BuildFaultInjector();
-        Engine = new SimulationEngine(faultInjector: FaultInjector);
+        Engine = new SimulationEngine(faultInjector: FaultInjector, timing: Timing);
 
         Engine.StationChanged += (_, snapshot) => Log?.Invoke(
             $"[{snapshot.StationNo}] {snapshot.StateText} - {snapshot.LastEvent}");
@@ -496,7 +517,7 @@ public sealed class SimulatorHost : IAsyncDisposable
                     protocol,
                     Resolve(deviceConfig.ReadByteOrderPolicy),
                     Resolve(deviceConfig.SingleFieldWriteByteOrderPolicy));
-                var machine = new SrmMachine(srmRuntime, interactionGateway: _interaction);
+                var machine = new SrmMachine(srmRuntime, interactionGateway: _interaction, timing: Timing);
 
                 machine.StateChanged += (_, snapshot) => Log?.Invoke(
                     $"[{snapshot.DeviceId}] {snapshot.LastEvent}");

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using PlcSimulator.Core.Faults;
+using PlcSimulator.Core.Timing;
 using PlcSimulator.Devices.Stations;
 using PlcSimulator.Devices.Topology;
 
@@ -23,6 +24,7 @@ public sealed class SimulationEngine : IAsyncDisposable
     private readonly ConcurrentQueue<Action> _pending = new();
     private readonly TimeSpan _tick;
     private readonly IFaultInjector _faultInjector;
+    private readonly SimulationTimingController _timing;
     private CancellationTokenSource? _cts;
     private Task? _loop;
     private long _generation;
@@ -40,11 +42,17 @@ public sealed class SimulationEngine : IAsyncDisposable
         return true;
     }
 
-    public SimulationEngine(TimeSpan? tick = null, IFaultInjector? faultInjector = null)
+    public SimulationEngine(
+        TimeSpan? tick = null,
+        IFaultInjector? faultInjector = null,
+        SimulationTimingController? timing = null)
     {
         _tick = tick ?? DefaultTick;
         _faultInjector = faultInjector ?? PassThroughFaultInjector.Instance;
+        _timing = timing ?? new SimulationTimingController();
     }
+
+    public SimulationTimingController Timing => _timing;
 
     public IReadOnlyList<ConveyorStationMachine> Machines => _machines;
 
@@ -108,7 +116,7 @@ public sealed class SimulationEngine : IAsyncDisposable
         foreach (StationRuntime station in device.PhysicalStations)
         {
             // 传入 Find 让站台之间能互查——货物送达时需要判断目标站台是否忙。
-            Add(new ConveyorStationMachine(station, randomSeed, _faultInjector, Find, topology));
+            Add(new ConveyorStationMachine(station, randomSeed, _faultInjector, Find, topology, _timing));
         }
 
         // 站台号 → 状态机：别名站台号指向它所属物理站台的那一个，
@@ -172,14 +180,21 @@ public sealed class SimulationEngine : IAsyncDisposable
     {
         ApplyPendingOperations(isolateFaults: false);
 
+        if (_timing.IsPaused && !_timing.TryConsumeStep())
+        {
+            return;
+        }
+
+        TimeSpan effectiveDelta = _timing.ComputeEffectiveDelta(_tick);
+
         foreach (ConveyorStationMachine machine in _machines)
         {
-            machine.Tick(_tick);
+            machine.Tick(effectiveDelta);
         }
 
         foreach (IDeviceMachine machine in _deviceMachines)
         {
-            machine.Tick(_tick);
+            machine.Tick(effectiveDelta);
         }
     }
 
@@ -224,7 +239,15 @@ public sealed class SimulationEngine : IAsyncDisposable
         {
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
+                // 暂停状态下仍照常执行界面操作队列与跨设备交接命令，不断连、不假死。
                 ApplyPendingOperations(isolateFaults: true);
+
+                if (_timing.IsPaused && !_timing.TryConsumeStep())
+                {
+                    continue;
+                }
+
+                TimeSpan effectiveDelta = _timing.ComputeEffectiveDelta(_tick);
 
                 foreach (ConveyorStationMachine machine in _machines)
                 {
@@ -232,7 +255,7 @@ public sealed class SimulationEngine : IAsyncDisposable
                     // 否则循环静默终结、站台全部定格，看起来就像"WCS 卡死了"。
                     try
                     {
-                        machine.Tick(_tick);
+                        machine.Tick(effectiveDelta);
                     }
                     catch (Exception ex)
                     {
@@ -246,7 +269,7 @@ public sealed class SimulationEngine : IAsyncDisposable
                     // 与站台同样的逐台隔离：设备推进异常只把它标成故障。
                     try
                     {
-                        machine.Tick(_tick);
+                        machine.Tick(effectiveDelta);
                     }
                     catch (Exception ex)
                     {

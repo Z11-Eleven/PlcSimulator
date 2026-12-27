@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Frames;
+using PlcSimulator.Core.Timing;
 using PlcSimulator.Hosting;
 
 namespace PlcSimulator.App.Shared;
@@ -96,6 +97,20 @@ public sealed class SimulatorSession : IAsyncDisposable
     public string ConfiguredEndpointSummary => _host.ConfiguredEndpointSummary;
 
     public InteractionStatusSummary InteractionStatus => _host.GetInteractionStatus();
+
+    public SimulationTimingSnapshot TimingSnapshot => _host.Timing.Snapshot();
+
+    public SimulationDelayDefaults DelayDefaults => _host.GetDefaultDelays();
+
+    public void SetTimeScale(SimulationTimeScaleMode mode) => _host.Timing.SetTimeScale(mode);
+
+    public void SetPaused(bool paused) => _host.Timing.SetPaused(paused);
+
+    public bool StepOnce() => _host.Timing.RequestSingleStep();
+
+    public void SetDelayOverrides(SimulationDelayOverrides overrides) => _host.Timing.SetDelayOverrides(overrides);
+
+    public void ResetDelayOverrides() => _host.Timing.ResetDelayOverrides();
 
     /// <summary>报文计数，主窗口总览列用。</summary>
     public long LogRevision => FrameLog.TotalWritten;
@@ -262,6 +277,7 @@ public sealed class SimulatorSession : IAsyncDisposable
         }
 
         bool wasRunning = _host.IsRunning;
+        SimulationTimingSnapshot preservedTiming = _host.Timing.Snapshot();
 
         // 旧宿主必须停干净再换，否则端口没释放，新宿主绑不上。
         await _host.StopAsync().ConfigureAwait(false);
@@ -269,6 +285,7 @@ public sealed class SimulatorSession : IAsyncDisposable
 
         Result = result;
         _host = CreateHost(result);
+        _host.Timing.ApplySnapshot(in preservedTiming);
         LastStartError = null;
 
         if (wasRunning)

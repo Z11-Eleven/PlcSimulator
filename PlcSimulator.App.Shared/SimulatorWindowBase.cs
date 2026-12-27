@@ -1,5 +1,6 @@
 using PlcSimulator.App.Shared.Help;
 using PlcSimulator.Core.Frames;
+using PlcSimulator.Core.Timing;
 
 namespace PlcSimulator.App.Shared;
 
@@ -23,6 +24,25 @@ public abstract class SimulatorWindowBase : Form
     private readonly ToolStripButton _startStopButton = new("启动") { ToolTipText = "启动或停止当前配置的服务与状态机" };
     private readonly ToolStripButton _resetButton = new("复位") { ToolTipText = "按配置初值重建设备与站台状态" };
     private readonly ToolStripButton _reloadButton = new("重新加载") { ToolTipText = "重新读取配置文件并重建宿主" };
+    private readonly ToolStripComboBox _scaleCombo = new()
+    {
+        DropDownStyle = ComboBoxStyle.DropDownList,
+        Width = 74,
+        ToolTipText = "运行时仿真时间倍率（热生效，不断开在线连接）",
+    };
+    private readonly ToolStripButton _pauseResumeButton = new("暂停")
+    {
+        ToolTipText = "暂停或继续状态机推演（暂停时保持协议连接，支持人工操作与单步推进）",
+    };
+    private readonly ToolStripButton _stepButton = new("单步 Tick")
+    {
+        Enabled = false,
+        ToolTipText = "暂停状态下精确推进一次仿真评估周期",
+    };
+    private readonly ToolStripButton _timingOverrideButton = new("延时热调…")
+    {
+        ToolTipText = "运行时内存覆写动作/传输/行走/抖动延时（不修改原 JSON）",
+    };
     private readonly ToolStripButton _helpButton = new("帮助") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "查看当前页的帮助 (F1)" };
     private readonly Panel _banner = new();
     private readonly Label _bannerLabel = new();
@@ -37,6 +57,7 @@ public abstract class SimulatorWindowBase : Form
 
     private long _frameVersion;
     private bool _busy;
+    private bool _updatingTimingUi;
     private bool _frameLogTabAdded;
     private DeviceComposition _lastComposition;
 
@@ -190,16 +211,36 @@ public abstract class SimulatorWindowBase : Form
 
     private void BuildLayout()
     {
+        _scaleCombo.Items.AddRange(
+        [
+            new TimeScaleOption(SimulationTimeScaleMode.Half, "0.5x"),
+            new TimeScaleOption(SimulationTimeScaleMode.Normal, "1x"),
+            new TimeScaleOption(SimulationTimeScaleMode.Double, "2x"),
+            new TimeScaleOption(SimulationTimeScaleMode.Fast5x, "5x"),
+            new TimeScaleOption(SimulationTimeScaleMode.Turbo, "极速"),
+        ]);
+        _scaleCombo.SelectedIndex = 1;
+
         _toolStrip.GripStyle = ToolStripGripStyle.Hidden;
         _toolStrip.Items.Add(_startStopButton);
         _toolStrip.Items.Add(_reloadButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_resetButton);
+        _toolStrip.Items.Add(new ToolStripSeparator());
+        _toolStrip.Items.Add(new ToolStripLabel("倍率"));
+        _toolStrip.Items.Add(_scaleCombo);
+        _toolStrip.Items.Add(_pauseResumeButton);
+        _toolStrip.Items.Add(_stepButton);
+        _toolStrip.Items.Add(_timingOverrideButton);
         _toolStrip.Items.Add(_helpButton);
 
         _startStopButton.Click += OnStartStopClick;
         _reloadButton.Click += OnReloadClick;
         _resetButton.Click += (_, _) => SessionCommands.Reset(Session, SetStatus);
+        _scaleCombo.SelectedIndexChanged += OnTimeScaleChanged;
+        _pauseResumeButton.Click += OnPauseResumeClick;
+        _stepButton.Click += OnSingleStepClick;
+        _timingOverrideButton.Click += OnTimingOverrideClick;
         _helpButton.Click += (_, _) => ShowCurrentHelp();
 
         _banner.Dock = DockStyle.Top;
@@ -262,12 +303,135 @@ public abstract class SimulatorWindowBase : Form
     private void UpdateRunState()
     {
         bool running = Session.IsRunning;
+        SimulationTimingSnapshot timing = Session.TimingSnapshot;
 
         _startStopButton.Text = running ? "停止" : "启动";
-        _runLabel.Text = running
-            ? $"运行中（tick {Session.Host.Engine.TickInterval.TotalMilliseconds:F0} ms）"
-            : "已停止";
-        _runLabel.ForeColor = running ? UiTheme.Colors.Ready.Fore : UiTheme.Colors.Muted;
+
+        if (!running)
+        {
+            _runLabel.Text = "已停止";
+            _runLabel.ForeColor = UiTheme.Colors.Muted;
+        }
+        else if (timing.Paused)
+        {
+            _runLabel.Text = $"已暂停 · {timing.ScaleLabel}";
+            _runLabel.ForeColor = UiTheme.Colors.Warning.Fore;
+        }
+        else
+        {
+            _runLabel.Text = $"运行中 · {timing.ScaleLabel}（tick {Session.Host.Engine.TickInterval.TotalMilliseconds:F0} ms）";
+            _runLabel.ForeColor = UiTheme.Colors.Ready.Fore;
+        }
+
+        SyncTimingControls(in timing, running);
+    }
+
+    private void SyncTimingControls(in SimulationTimingSnapshot timing, bool running)
+    {
+        _updatingTimingUi = true;
+        try
+        {
+            for (int i = 0; i < _scaleCombo.Items.Count; i++)
+            {
+                if (_scaleCombo.Items[i] is TimeScaleOption opt && opt.Mode == timing.ScaleMode)
+                {
+                    if (_scaleCombo.SelectedIndex != i)
+                    {
+                        _scaleCombo.SelectedIndex = i;
+                    }
+
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _updatingTimingUi = false;
+        }
+
+        _pauseResumeButton.Text = timing.Paused ? "继续" : "暂停";
+        _pauseResumeButton.BackColor = timing.Paused ? UiTheme.Colors.Warning.Back : UiTheme.Colors.Header;
+        _pauseResumeButton.ForeColor = timing.Paused ? UiTheme.Colors.Warning.Fore : UiTheme.Colors.Text;
+        _stepButton.Enabled = running && timing.Paused;
+
+        int overrideCount = timing.DelayOverrides.ActiveOverrideCount;
+        if (overrideCount > 0)
+        {
+            _timingOverrideButton.Text = $"延时热调({overrideCount})…";
+            _timingOverrideButton.BackColor = UiTheme.Colors.Active.Back;
+            _timingOverrideButton.ForeColor = UiTheme.Colors.Active.Fore;
+            _timingOverrideButton.ToolTipText = FormatOverrideToolTip(timing.DelayOverrides);
+        }
+        else
+        {
+            _timingOverrideButton.Text = "延时热调…";
+            _timingOverrideButton.BackColor = UiTheme.Colors.Header;
+            _timingOverrideButton.ForeColor = UiTheme.Colors.Text;
+            _timingOverrideButton.ToolTipText = "运行时内存覆写动作/传输/行走/抖动延时（不修改原 JSON）";
+        }
+    }
+
+    private static string FormatOverrideToolTip(SimulationDelayOverrides ov)
+    {
+        List<string> parts = [];
+        if (ov.ActionDelayMs.HasValue) parts.Add($"动作={ov.ActionDelayMs}ms");
+        if (ov.TransferDelayMs.HasValue) parts.Add($"传输={ov.TransferDelayMs}ms");
+        if (ov.TravelDelayMs.HasValue) parts.Add($"行走={ov.TravelDelayMs}ms");
+        if (ov.JitterMs.HasValue) parts.Add($"抖动={ov.JitterMs}ms");
+        return "已启用内存延时热覆盖（不改 JSON）：" + string.Join("，", parts);
+    }
+
+    private void OnTimeScaleChanged(object? sender, EventArgs e)
+    {
+        if (_updatingTimingUi || _scaleCombo.SelectedItem is not TimeScaleOption option)
+        {
+            return;
+        }
+
+        Session.SetTimeScale(option.Mode);
+        UpdateRunState();
+        SetStatus($"仿真时间倍率已切换为：{option.Label}（不断连热生效）");
+    }
+
+    private void OnPauseResumeClick(object? sender, EventArgs e)
+    {
+        bool nextPaused = !Session.TimingSnapshot.Paused;
+        Session.SetPaused(nextPaused);
+        UpdateRunState();
+        SetStatus(nextPaused ? "仿真推进已暂停（在线连接保持，可点击「单步 Tick」逐步推进）" : "仿真推进已恢复");
+    }
+
+    private void OnSingleStepClick(object? sender, EventArgs e)
+    {
+        if (!Session.IsRunning || !Session.TimingSnapshot.Paused)
+        {
+            return;
+        }
+
+        if (Session.StepOnce())
+        {
+            SetStatus($"已触发单步 Tick（步长 {SimulationTimingController.ComputeEffectiveDelta(Session.Host.Engine.TickInterval, Session.TimingSnapshot.ScaleMode).TotalMilliseconds:F0} ms）");
+        }
+    }
+
+    private void OnTimingOverrideClick(object? sender, EventArgs e)
+    {
+        using var dialog = new TimingOverrideDialog(Session.TimingSnapshot, Session.DelayDefaults);
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        Session.SetDelayOverrides(dialog.ResultOverrides);
+        UpdateRunState();
+        SetStatus(dialog.ResultOverrides.HasAnyOverride
+            ? FormatOverrideToolTip(dialog.ResultOverrides)
+            : "已恢复配置默认延时参数");
+    }
+
+    private sealed record TimeScaleOption(SimulationTimeScaleMode Mode, string Label)
+    {
+        public override string ToString() => Label;
     }
 
     private void OnThemeChanged(object? sender, EventArgs e)

@@ -1,6 +1,7 @@
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Protocols;
 using PlcSimulator.Core.Interactions;
+using PlcSimulator.Core.Timing;
 
 namespace PlcSimulator.Devices.Srm;
 
@@ -18,6 +19,7 @@ public sealed class SrmMachine : IDeviceMachine
     private readonly SrmFork[] _forks;
     private readonly Random _random;
     private readonly IDeviceInteractionGateway? _interactionGateway;
+    private readonly SimulationTimingController _timing;
     private string? _lastPublishedEvent;
 
     private SrmPoint _position;
@@ -29,7 +31,8 @@ public sealed class SrmMachine : IDeviceMachine
     private bool _hasWritten;
 
     public SrmMachine(SrmDeviceRuntime runtime, int? randomSeed = null,
-        IDeviceInteractionGateway? interactionGateway = null)
+        IDeviceInteractionGateway? interactionGateway = null,
+        SimulationTimingController? timing = null)
     {
         ArgumentNullException.ThrowIfNull(runtime);
 
@@ -37,6 +40,7 @@ public sealed class SrmMachine : IDeviceMachine
         _options = runtime.Options;
         _semantics = runtime.ProtocolDefinition.SrmSemantics ?? new SrmSemanticsConfig();
         _interactionGateway = interactionGateway;
+        _timing = timing ?? new SimulationTimingController();
         _random = randomSeed is int seed ? new Random(seed) : new Random();
 
         int forkCount = Math.Clamp(_options.ForkCount, 1, 2);
@@ -233,7 +237,8 @@ public sealed class SrmMachine : IDeviceMachine
             fork.Face = fork.ForkNo == 1 ? command.Face1 : command.Face2;
             fork.Target = SrmPoint.FromCommand(command);
             fork.ElapsedMs = 0;
-            fork.RequiredMs = RequiredMsFor(target);
+            fork.JitterMs = NextJitter();
+            fork.RequiredMs = RequiredMsFor(target, fork.JitterMs);
             fork.ActionId = Guid.NewGuid();
             fork.RetryElapsedMs = 200;
 
@@ -306,7 +311,7 @@ public sealed class SrmMachine : IDeviceMachine
 
             fork.ElapsedMs += deltaMs;
             fork.RetryElapsedMs += deltaMs;
-            if (fork.ElapsedMs >= fork.RequiredMs)
+            if (fork.ElapsedMs >= RequiredMsFor(fork.State, fork.JitterMs))
             {
                 if (TryCompleteHandoff(fork)) { CompleteFork(fork); }
             }
@@ -391,17 +396,24 @@ public sealed class SrmMachine : IDeviceMachine
         LastEvent = $"货叉{fork.ForkNo} 动作完成（{fork.State.ToChineseText()}）";
     }
 
-    private double RequiredMsFor(SrmForkState target)
+    private double RequiredMsFor(SrmForkState target, int sampledJitterMs)
     {
+        int travelMs = _timing.ResolveTravelDelayMs(_options.TravelDelayMs);
+        int actionMs = _timing.ResolveActionDelayMs(_options.ActionDelayMs);
         int baseMs = target == SrmForkState.MoveLocating
-            ? _options.TravelDelayMs
-            : _options.TravelDelayMs + _options.ActionDelayMs;
+            ? travelMs
+            : travelMs + actionMs;
 
-        return Math.Max(0, baseMs + NextJitter());
+        int jitterLimit = _timing.ResolveJitterMs(_options.JitterMs);
+        int jitter = jitterLimit <= 0 ? 0 : Math.Clamp(sampledJitterMs, -jitterLimit, jitterLimit);
+        return Math.Max(0, baseMs + jitter);
     }
 
     private int NextJitter()
-        => _options.JitterMs <= 0 ? 0 : _random.Next(-_options.JitterMs, _options.JitterMs + 1);
+    {
+        int jitterMs = _timing.ResolveJitterMs(_options.JitterMs);
+        return jitterMs <= 0 ? 0 : _random.Next(-jitterMs, jitterMs + 1);
+    }
 
     // ---- 状态上报 ----
 
@@ -528,6 +540,8 @@ internal sealed class SrmFork(byte forkNo)
 
     public double ElapsedMs { get; set; }
 
+    public int JitterMs { get; set; }
+
     public double RequiredMs { get; set; }
 
     public void Reset()
@@ -538,6 +552,7 @@ internal sealed class SrmFork(byte forkNo)
         Face = 0;
         Loaded = false;
         ElapsedMs = 0;
+        JitterMs = 0;
         RequiredMs = 0;
     }
 }

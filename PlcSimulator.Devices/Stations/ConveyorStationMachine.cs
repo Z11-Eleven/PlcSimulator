@@ -2,6 +2,7 @@ using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Faults;
 using PlcSimulator.Core.Protocols;
 using PlcSimulator.Core.Interactions;
+using PlcSimulator.Core.Timing;
 using PlcSimulator.Devices.Topology;
 
 namespace PlcSimulator.Devices.Stations;
@@ -20,10 +21,12 @@ public sealed class ConveyorStationMachine
     private readonly IFaultInjector _faultInjector;
     private readonly Func<string, ConveyorStationMachine?>? _stationLookup;
     private readonly StationTopology? _topology;
+    private readonly SimulationTimingController _timing;
 
     private StationState _state;
     private TimeSpan _stateElapsed;
     private int _actionDelayMs;
+    private int _actionJitterMs;
     private int _clearWaitMs;
     private string _activeTaskCode = string.Empty;
     private long _tickCount;
@@ -105,7 +108,8 @@ public sealed class ConveyorStationMachine
         int? randomSeed = null,
         IFaultInjector? faultInjector = null,
         Func<string, ConveyorStationMachine?>? stationLookup = null,
-        StationTopology? topology = null)
+        StationTopology? topology = null,
+        SimulationTimingController? timing = null)
     {
         _station = station;
         _simulation = station.Simulation;
@@ -114,11 +118,12 @@ public sealed class ConveyorStationMachine
         _faultInjector = faultInjector ?? PassThroughFaultInjector.Instance;
         _stationLookup = stationLookup;
         _topology = topology;
+        _timing = timing ?? new SimulationTimingController();
 
         _handshakeField = StationInitializer.ResolveHandshakeFieldName(station.Device.ProtocolDefinition);
         _manual = !_simulation.Initial.Auto;
         _state = _simulation.Initial.Loaded ? StationState.Loaded : StationState.Idle;
-        _actionDelayMs = _simulation.ActionDelayMs;
+        _actionDelayMs = _timing.ResolveActionDelayMs(_simulation.ActionDelayMs);
         LastEvent = "初始化";
     }
 
@@ -191,7 +196,7 @@ public sealed class ConveyorStationMachine
                 break;
 
             case StationState.Executing:
-                if (EffectiveElapsedMs >= _actionDelayMs)
+                if (EffectiveElapsedMs >= CurrentActionThresholdMs())
                 {
                     FinishAction();
                 }
@@ -472,7 +477,8 @@ public sealed class ConveyorStationMachine
         }
 
         _activeTaskCode = taskCode;
-        _actionDelayMs = Math.Max(0, _simulation.ActionDelayMs + NextJitter());
+        _actionJitterMs = NextJitter();
+        _actionDelayMs = CurrentActionThresholdMs();
         _clearWaitMs = 0;
         _cargoStays = false;
 
@@ -497,7 +503,8 @@ public sealed class ConveyorStationMachine
             _activeTaskCode = _cargoTaskCode;
         }
 
-        _actionDelayMs = Math.Max(0, _simulation.ActionDelayMs + NextJitter());
+        _actionJitterMs = NextJitter();
+        _actionDelayMs = CurrentActionThresholdMs();
         _cargoStays = false;
 
         Transition(StationState.Executing, $"中转货物，继续送往站台 {destination}（动作中）");
@@ -605,7 +612,7 @@ public sealed class ConveyorStationMachine
     private void TryDeliver()
     {
         ConveyorStationMachine target = _stationLookup!(_cargoTargetStationNo)!;
-        int transferDelayMs = Math.Max(0, _simulation.TransferDelayMs);
+        int transferDelayMs = _timing.ResolveTransferDelayMs(_simulation.TransferDelayMs);
 
         if (EffectiveElapsedMs < transferDelayMs)
         {
@@ -736,8 +743,19 @@ public sealed class ConveyorStationMachine
             : 0;
     }
 
+    private int CurrentActionThresholdMs()
+    {
+        int baseMs = _timing.ResolveActionDelayMs(_simulation.ActionDelayMs);
+        int jitterLimit = _timing.ResolveJitterMs(_simulation.JitterMs);
+        int jitter = jitterLimit <= 0 ? 0 : Math.Clamp(_actionJitterMs, -jitterLimit, jitterLimit);
+        return Math.Max(0, baseMs + jitter);
+    }
+
     private int NextJitter()
-        => _simulation.JitterMs <= 0 ? 0 : _random.Next(-_simulation.JitterMs, _simulation.JitterMs + 1);
+    {
+        int jitterMs = _timing.ResolveJitterMs(_simulation.JitterMs);
+        return jitterMs <= 0 ? 0 : _random.Next(-jitterMs, jitterMs + 1);
+    }
 
     private void Transition(StationState next, string reason)
     {
