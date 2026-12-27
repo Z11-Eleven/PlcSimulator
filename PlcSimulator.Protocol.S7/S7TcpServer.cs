@@ -47,6 +47,8 @@ public sealed class S7TcpServer : IProtocolServer
     public int ActiveConnectionCount => Math.Max(0, Volatile.Read(ref _activeConnections));
     public IReadOnlyList<IPEndPoint> Endpoints => _listeners.Select(l => (IPEndPoint)l.LocalEndpoint).ToArray();
 
+    public event Action<ClientConnectionEvent>? ConnectionEvent;
+
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
         if (IsRunning)
@@ -75,7 +77,7 @@ public sealed class S7TcpServer : IProtocolServer
             }
             for (int i = 0; i < _listeners.Count; i++)
             {
-                _acceptTasks.Add(AcceptAsync(_listeners[i], _endpoints[i], _cts.Token));
+                _acceptTasks.Add(AcceptAsync(_listeners[i], _endpoints[i], i, _cts.Token));
             }
         }
         catch
@@ -128,7 +130,7 @@ public sealed class S7TcpServer : IProtocolServer
                 continue;
             }
 
-            if (active.TryForceDisconnect())
+            if (active.TryForceDisconnect(manualKick: false))
             {
                 disconnected++;
                 if (active.Task is { } task)
@@ -146,10 +148,67 @@ public sealed class S7TcpServer : IProtocolServer
         return disconnected;
     }
 
+    public IReadOnlyList<ClientConnectionSnapshot> GetClientConnections()
+    {
+        List<ActiveClient> snapshot = [.. _activeClients.Values];
+        snapshot.Sort(static (a, b) => a.Sequence.CompareTo(b.Sequence));
+        return [.. snapshot.Select(static c => c.ToSnapshot())];
+    }
+
+    public async Task<bool> DisconnectClientAsync(string connectionId)
+    {
+        if (string.IsNullOrWhiteSpace(connectionId))
+        {
+            return false;
+        }
+
+        ActiveClient? target = null;
+        foreach (ActiveClient active in _activeClients.Values)
+        {
+            if (string.Equals(active.SnapshotConnectionId, connectionId, StringComparison.OrdinalIgnoreCase))
+            {
+                target = active;
+                break;
+            }
+        }
+
+        if (target is null || !target.TryForceDisconnect(manualKick: true))
+        {
+            return false;
+        }
+
+        if (target.Task is { } task)
+        {
+            await Task.WhenAny(task, Task.Delay(500)).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    public IReadOnlyList<ListenEndpointSnapshot> GetListenEndpoints()
+    {
+        ActiveClient[] clients = [.. _activeClients.Values];
+        List<ListenEndpointSnapshot> results = new(_endpoints.Length);
+
+        for (int i = 0; i < _endpoints.Length; i++)
+        {
+            S7DeviceEndpoint ep = _endpoints[i];
+            IPEndPoint? bound = i < _listeners.Count ? _listeners[i].LocalEndpoint as IPEndPoint : null;
+            string endpointText = bound is not null ? $"{bound.Address}:{bound.Port}" : $"{ep.Address}:{ep.Port}";
+            int count = clients.Count(c => c.EndpointIndex == i);
+            results.Add(new ListenEndpointSnapshot(ProtocolName, endpointText, ep.Session.DeviceId, count));
+        }
+
+        return results;
+    }
+
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
 
-    private async Task AcceptAsync(TcpListener listener, S7DeviceEndpoint endpoint, CancellationToken token)
+    private async Task AcceptAsync(TcpListener listener, S7DeviceEndpoint endpoint, int endpointIndex, CancellationToken token)
     {
+        var localEndPoint = (IPEndPoint)listener.LocalEndpoint;
+        string listenEndpointText = $"{localEndPoint.Address}:{localEndPoint.Port}";
+
         while (!token.IsCancellationRequested)
         {
             TcpClient client;
@@ -162,6 +221,7 @@ public sealed class S7TcpServer : IProtocolServer
                 break;
             }
             string ip = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
+            string remoteEndpoint = client.Client.RemoteEndPoint?.ToString() ?? ip;
             int count = _connections.AddOrUpdate(ip, 1, (_, value) => value + 1);
             if (count > _maxConnectionsPerIp)
             {
@@ -172,8 +232,16 @@ public sealed class S7TcpServer : IProtocolServer
             long id = Interlocked.Increment(ref _sequence);
             Interlocked.Increment(ref _activeConnections);
             var disconnectCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-            var active = new ActiveClient(client, endpoint.Session.DeviceId, disconnectCts);
+            var active = new ActiveClient(
+                id,
+                endpointIndex,
+                client,
+                endpoint.Session.DeviceId,
+                listenEndpointText,
+                remoteEndpoint,
+                disconnectCts);
             _activeClients[id] = active;
+            RaiseConnectionEvent(ClientConnectionEventKind.Connected, active, "客户端建立连接");
             Task task = ServeAsync(active, endpoint, ip, id, token);
             active.Task = task;
         }
@@ -189,6 +257,7 @@ public sealed class S7TcpServer : IProtocolServer
             client.NoDelay = true;
             var processor = new S7RequestProcessor(endpoint.Session, endpoint.MaxPduLength);
             bool connected = false;
+            string disconnectReason = "连接关闭";
             try
             {
                 NetworkStream stream = client.GetStream();
@@ -197,6 +266,7 @@ public sealed class S7TcpServer : IProtocolServer
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(connectionToken);
                     timeout.CancelAfter(TimeSpan.FromSeconds(60));
                     byte[] frame = await ReadFrameAsync(stream, timeout.Token).ConfigureAwait(false);
+                    active.RecordReceive(frame.Length);
                     long startedAt = Stopwatch.GetTimestamp();
                     string requestSummary = DescribeRequest(frame);
 
@@ -233,6 +303,7 @@ public sealed class S7TcpServer : IProtocolServer
                                 continue;
 
                             case FaultAction.CloseConnection:
+                                disconnectReason = $"故障规则「{decision.RuleName}」断开连接";
                                 Log(frame, FrameDirection.Received,
                                     $"{requestSummary} → 故障注入「{decision.RuleName}」：断开连接", endpoint, id, startedAt);
                                 return;
@@ -244,6 +315,7 @@ public sealed class S7TcpServer : IProtocolServer
                                     $"{requestSummary} → 故障注入「{decision.RuleName}」：异常 0x{s7Error:X4}", endpoint, id, startedAt);
                                 response = BuildS7ErrorFrame(ReadReference(frame), s7Error);
                                 await stream.WriteAsync(response, timeout.Token).ConfigureAwait(false);
+                                active.RecordSend(response.Length);
                                 Log(response, FrameDirection.Sent,
                                     $"{requestSummary} 应答：故障注入「{decision.RuleName}」错误 0x{s7Error:X4}", endpoint, id, startedAt);
                                 continue;
@@ -258,6 +330,7 @@ public sealed class S7TcpServer : IProtocolServer
                                     endpoint, id, startedAt);
                                 response = BuildS7ErrorFrame(ReadReference(frame), s7Error);
                                 await stream.WriteAsync(response, connectionToken).ConfigureAwait(false);
+                                active.RecordSend(response.Length);
                                 Log(response, FrameDirection.Sent,
                                     $"{requestSummary} 应答：故障注入「{decision.RuleName}」错误 0x{s7Error:X4}", endpoint, id, startedAt);
                                 continue;
@@ -285,6 +358,7 @@ public sealed class S7TcpServer : IProtocolServer
                     }
 
                     await stream.WriteAsync(response, connectionToken).ConfigureAwait(false);
+                    active.RecordSend(response.Length);
                     string replySummary = requestSummary + " 应答";
                     if (response.Length >= 19 && response[7] == 0x32 && response[8] == 3)
                     {
@@ -302,10 +376,18 @@ public sealed class S7TcpServer : IProtocolServer
             {
                 if (active.IsForceDisconnected)
                 {
-                    Log([], FrameDirection.Received, "故障注入「强制断开当前连接」：断开连接", endpoint, id, 0);
+                    disconnectReason = active.IsManualKick ? "管理员手动踢断" : "故障注入强制断连";
+                    Log([], FrameDirection.Received,
+                        active.IsManualKick ? "在线连接监视器：手动踢断连接" : "故障注入「强制断开当前连接」：断开连接",
+                        endpoint, id, 0);
                 }
-                else if (!serverToken.IsCancellationRequested)
+                else if (serverToken.IsCancellationRequested)
                 {
+                    disconnectReason = "服务端停止";
+                }
+                else
+                {
+                    disconnectReason = ex is EndOfStreamException ? "客户端正常断开" : ex.Message;
                     Log([], FrameDirection.Received, $"连接关闭：{ex.Message}", endpoint, id, 0);
                 }
             }
@@ -315,6 +397,12 @@ public sealed class S7TcpServer : IProtocolServer
                 active.DisconnectCts.Dispose();
                 Interlocked.Decrement(ref _activeConnections);
                 _connections.AddOrUpdate(ip, 0, (_, value) => Math.Max(0, value - 1));
+                RaiseConnectionEvent(
+                    active.IsForceDisconnected
+                        ? ClientConnectionEventKind.ForceDisconnected
+                        : ClientConnectionEventKind.Disconnected,
+                    active,
+                    disconnectReason);
             }
         }
     }
@@ -433,25 +521,130 @@ public sealed class S7TcpServer : IProtocolServer
         return (frame[17] == 5 ? "写入 " : "读取 ") + string.Join(" / ", addresses);
     }
 
-    private sealed class ActiveClient(TcpClient client, string deviceId, CancellationTokenSource disconnectCts)
+    private void RaiseConnectionEvent(ClientConnectionEventKind kind, ActiveClient active, string reason)
+    {
+        Action<ClientConnectionEvent>? handler = ConnectionEvent;
+        if (handler is null)
+        {
+            return;
+        }
+
+        try
+        {
+            handler(new ClientConnectionEvent(
+                kind,
+                active.SnapshotConnectionId,
+                ProtocolName,
+                active.ListenEndpointText,
+                active.RemoteEndpointText,
+                active.DeviceId,
+                reason));
+        }
+        catch
+        {
+            // 协议层隔离事件订阅异常。
+        }
+    }
+
+    private sealed class ActiveClient
     {
         private int _forceDisconnected;
+        private int _manualKick;
+        private long _bytesReceived;
+        private long _bytesSent;
+        private long _framesReceived;
+        private long _framesSent;
+        private long _lastActivityUtcTicks;
 
-        public TcpClient Client { get; } = client;
+        public ActiveClient(
+            long sequence,
+            int endpointIndex,
+            TcpClient client,
+            string deviceId,
+            string listenEndpointText,
+            string remoteEndpointText,
+            CancellationTokenSource disconnectCts)
+        {
+            Sequence = sequence;
+            EndpointIndex = endpointIndex;
+            Client = client;
+            DeviceId = deviceId;
+            SnapshotConnectionId = $"s7-{sequence}";
+            ListenEndpointText = listenEndpointText;
+            RemoteEndpointText = remoteEndpointText;
+            DisconnectCts = disconnectCts;
+            ConnectedAt = DateTimeOffset.Now;
+            _lastActivityUtcTicks = ConnectedAt.UtcTicks;
+        }
 
-        public string DeviceId { get; } = deviceId;
+        public long Sequence { get; }
 
-        public CancellationTokenSource DisconnectCts { get; } = disconnectCts;
+        public int EndpointIndex { get; }
+
+        public TcpClient Client { get; }
+
+        public string DeviceId { get; }
+
+        public string SnapshotConnectionId { get; }
+
+        public string ListenEndpointText { get; }
+
+        public string RemoteEndpointText { get; }
+
+        public DateTimeOffset ConnectedAt { get; }
+
+        public CancellationTokenSource DisconnectCts { get; }
 
         public Task? Task { get; set; }
 
         public bool IsForceDisconnected => Volatile.Read(ref _forceDisconnected) != 0;
 
-        public bool TryForceDisconnect()
+        public bool IsManualKick => Volatile.Read(ref _manualKick) != 0;
+
+        public void RecordReceive(int byteCount)
+        {
+            Interlocked.Add(ref _bytesReceived, byteCount);
+            Interlocked.Increment(ref _framesReceived);
+            Interlocked.Exchange(ref _lastActivityUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
+
+        public void RecordSend(int byteCount)
+        {
+            Interlocked.Add(ref _bytesSent, byteCount);
+            Interlocked.Increment(ref _framesSent);
+            Interlocked.Exchange(ref _lastActivityUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
+
+        public ClientConnectionSnapshot ToSnapshot()
+        {
+            DateTimeOffset lastActivity = new DateTimeOffset(
+                Interlocked.Read(ref _lastActivityUtcTicks),
+                TimeSpan.Zero).ToLocalTime();
+
+            return new ClientConnectionSnapshot(
+                SnapshotConnectionId,
+                "S7",
+                ListenEndpointText,
+                RemoteEndpointText,
+                ConnectedAt,
+                Interlocked.Read(ref _bytesReceived),
+                Interlocked.Read(ref _bytesSent),
+                Interlocked.Read(ref _framesReceived),
+                Interlocked.Read(ref _framesSent),
+                lastActivity,
+                DeviceId);
+        }
+
+        public bool TryForceDisconnect(bool manualKick)
         {
             if (Interlocked.Exchange(ref _forceDisconnected, 1) != 0)
             {
                 return false;
+            }
+
+            if (manualKick)
+            {
+                Volatile.Write(ref _manualKick, 1);
             }
 
             CloseSilently();

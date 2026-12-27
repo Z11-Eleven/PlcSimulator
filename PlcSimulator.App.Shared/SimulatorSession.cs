@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Core.Events;
 using PlcSimulator.Core.Frames;
+using PlcSimulator.Core.Protocol;
 using PlcSimulator.Core.Timing;
 using PlcSimulator.Hosting;
 
@@ -65,6 +67,7 @@ public sealed class SimulatorSession : IAsyncDisposable
         Path = string.IsNullOrWhiteSpace(path) ? path : System.IO.Path.GetFullPath(path);
         Result = result;
         FrameLog = new RingBufferFrameLog();
+        EventLog = new RingBufferEventLog();
         _coordinator = coordinator;
         _host = CreateHost(result);
     }
@@ -81,6 +84,9 @@ public sealed class SimulatorSession : IAsyncDisposable
     /// </summary>
     public RingBufferFrameLog FrameLog { get; }
 
+    /// <summary>这份配置专属的统一结构化事件/交接时间线缓冲（配置重载后连续保留）。</summary>
+    public RingBufferEventLog EventLog { get; }
+
     public bool IsRunning => _host.IsRunning;
 
     /// <summary>最近一次启动失败的原因；启动成功、主动停止或重载成功后清零。</summary>
@@ -91,6 +97,14 @@ public sealed class SimulatorSession : IAsyncDisposable
     }
 
     public int ActiveConnectionCount => _host.ActiveConnectionCount;
+
+    public IReadOnlyList<ClientConnectionSnapshot> GetClientConnections() => _host.GetClientConnections();
+
+    public Task<bool> DisconnectClientAsync(string connectionId) => _host.DisconnectClientAsync(connectionId);
+
+    public Task<int> DisconnectAllClientsAsync() => _host.DisconnectClientsAsync();
+
+    public IReadOnlyList<ListenEndpointSnapshot> GetListenEndpoints() => _host.GetListenEndpoints();
 
     public IReadOnlyList<string> ConfiguredEndpoints => _host.ConfiguredEndpoints;
 
@@ -310,12 +324,26 @@ public sealed class SimulatorSession : IAsyncDisposable
                 LastStartError = ex.Message;
                 await _host.StopAsync().ConfigureAwait(false);
                 AppendLog($"配置已重新加载但重启失败：{ex.Message}");
+                EventLog.Add(
+                    SimulatorEventCategory.System,
+                    SimulatorEventLevel.Error,
+                    string.Empty,
+                    string.Empty,
+                    $"配置重载后重启失败：{DisplayName}",
+                    ex.Message);
                 Reloaded?.Invoke(this, EventArgs.Empty);
                 return ReloadResult.Fail($"配置已重新加载，但重启服务失败：\n{ex.Message}");
             }
         }
 
         AppendLog($"配置已重新加载：{DisplayName}");
+        EventLog.Add(
+            SimulatorEventCategory.System,
+            SimulatorEventLevel.Info,
+            string.Empty,
+            string.Empty,
+            $"配置已重新加载：{DisplayName}",
+            $"配置路径：{Path}，设备概况：{DeviceSummary}");
         Reloaded?.Invoke(this, EventArgs.Empty);
 
         return ReloadResult.Ok;
@@ -327,7 +355,7 @@ public sealed class SimulatorSession : IAsyncDisposable
             ? null
             : System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(Path));
 
-        SimulatorHost host = SimulatorHost.Create(result.Config, FrameLog, configBaseDir, _coordinator);
+        SimulatorHost host = SimulatorHost.Create(result.Config, FrameLog, configBaseDir, _coordinator, EventLog);
 
         // 日志出口挂在会话上（而不是窗口上）：窗口可能后开，
         // 挂在窗口上的话会错过 Build 阶段那几条（故障注入已启用、设备已禁用…）。

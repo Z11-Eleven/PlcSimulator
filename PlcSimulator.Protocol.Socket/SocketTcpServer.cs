@@ -59,6 +59,8 @@ public sealed class SocketTcpServer : IProtocolServer
 
     public int ActiveConnectionCount => Math.Max(0, Volatile.Read(ref _activeConnections));
 
+    public event Action<ClientConnectionEvent>? ConnectionEvent;
+
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
         if (IsRunning)
@@ -170,7 +172,7 @@ public sealed class SocketTcpServer : IProtocolServer
                 continue;
             }
 
-            if (active.TryForceDisconnect())
+            if (active.TryForceDisconnect(manualKick: false))
             {
                 disconnected++;
                 if (active.Task is { } task)
@@ -187,6 +189,94 @@ public sealed class SocketTcpServer : IProtocolServer
 
         return disconnected;
     }
+
+    public IReadOnlyList<ClientConnectionSnapshot> GetClientConnections()
+    {
+        List<ActiveClient> snapshot = [.. _activeClients.Values];
+        snapshot.Sort(static (a, b) => a.Sequence.CompareTo(b.Sequence));
+        return [.. snapshot.Select(static c => c.ToSnapshot())];
+    }
+
+    public async Task<bool> DisconnectClientAsync(string connectionId)
+    {
+        if (string.IsNullOrWhiteSpace(connectionId))
+        {
+            return false;
+        }
+
+        ActiveClient? target = null;
+        foreach (ActiveClient active in _activeClients.Values)
+        {
+            if (string.Equals(active.SnapshotConnectionId, connectionId, StringComparison.OrdinalIgnoreCase))
+            {
+                target = active;
+                break;
+            }
+        }
+
+        if (target is null || !target.TryForceDisconnect(manualKick: true))
+        {
+            return false;
+        }
+
+        if (target.Task is { } task)
+        {
+            await Task.WhenAny(task, Task.Delay(500)).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    public IReadOnlyList<ListenEndpointSnapshot> GetListenEndpoints()
+    {
+        if (_listeners.Count > 0)
+        {
+            ActiveClient[] clients = [.. _activeClients.Values];
+            List<ListenEndpointSnapshot> results = new(_listeners.Count);
+            foreach (ListenerContext ctx in _listeners)
+            {
+                int count = clients.Count(c => ReferenceEquals(c.ListenerContext, ctx));
+                results.Add(new ListenEndpointSnapshot(
+                    ProtocolName,
+                    $"{ctx.LocalEndPoint.Address}:{ctx.LocalEndPoint.Port}",
+                    $"{ctx.Endpoint.Session.DeviceId} · {FormatRoleChinese(ctx.Role)}",
+                    count));
+            }
+
+            return results;
+        }
+
+        List<ListenEndpointSnapshot> configured = [];
+        foreach (SocketDeviceEndpoint ep in _endpoints)
+        {
+            foreach ((SocketPortRole role, int port) in ep.Ports())
+            {
+                configured.Add(new ListenEndpointSnapshot(
+                    ProtocolName,
+                    $"{ep.Address}:{port}",
+                    $"{ep.Session.DeviceId} · {FormatRoleChinese(role)}",
+                    0));
+            }
+        }
+
+        return configured;
+    }
+
+    private static string FormatRoleShort(SocketPortRole role) => role switch
+    {
+        SocketPortRole.Command => "Cmd",
+        SocketPortRole.Status => "Status",
+        SocketPortRole.Alarm => "Alarm",
+        _ => role.ToString(),
+    };
+
+    private static string FormatRoleChinese(SocketPortRole role) => role switch
+    {
+        SocketPortRole.Command => "指令口",
+        SocketPortRole.Status => "状态口",
+        SocketPortRole.Alarm => "报警口",
+        _ => role.ToString(),
+    };
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
 
@@ -213,6 +303,7 @@ public sealed class SocketTcpServer : IProtocolServer
             }
 
             string remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown";
+            string remoteEndpoint = client.Client.RemoteEndPoint?.ToString() ?? remoteIp;
             int active = context.ConnectionsPerIp.AddOrUpdate(remoteIp, 1, static (_, current) => current + 1);
 
             if (active > _options.MaxConnectionsPerIp)
@@ -228,8 +319,17 @@ public sealed class SocketTcpServer : IProtocolServer
             string deviceId = context.Endpoint.Session.DeviceId;
             Interlocked.Increment(ref _activeConnections);
             var disconnectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var activeClient = new ActiveClient(client, deviceId, disconnectCts);
+            string listenEndpointText = $"{FormatRoleShort(context.Role)}:{context.LocalEndPoint.Port} ({context.LocalEndPoint.Address})";
+            var activeClient = new ActiveClient(
+                sequence,
+                client,
+                context,
+                deviceId,
+                listenEndpointText,
+                remoteEndpoint,
+                disconnectCts);
             _activeClients[sequence] = activeClient;
+            RaiseConnectionEvent(ClientConnectionEventKind.Connected, activeClient, "客户端建立连接");
             activeClient.Task = Task.Run(
                 () => HandleConnectionAsync(sequence, activeClient, context, connectionId, remoteIp, cancellationToken),
                 CancellationToken.None);
@@ -256,6 +356,8 @@ public sealed class SocketTcpServer : IProtocolServer
             ResetIdleTimeout(idleCts);
         }
 
+        string disconnectReason = "连接关闭";
+
         try
         {
             if (_options.NoDelay)
@@ -269,53 +371,71 @@ public sealed class SocketTcpServer : IProtocolServer
 
                 if (context.Role == SocketPortRole.Command)
                 {
-                    await PumpCommandPortAsync(stream, context, connectionId, remoteIp, deviceId, idleCts).ConfigureAwait(false);
+                    await PumpCommandPortAsync(stream, activeClient, context, connectionId, remoteIp, deviceId, idleCts).ConfigureAwait(false);
                 }
                 else
                 {
-                    await PumpPolledPortAsync(stream, context, connectionId, remoteIp, deviceId, idleCts).ConfigureAwait(false);
+                    await PumpPolledPortAsync(stream, activeClient, context, connectionId, remoteIp, deviceId, idleCts).ConfigureAwait(false);
                 }
             }
         }
         catch (EndOfStreamException)
         {
             // 对端正常关闭。
+            disconnectReason = "客户端正常断开";
         }
         catch (OperationCanceledException) when (activeClient.IsForceDisconnected)
         {
-            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", deviceId);
+            disconnectReason = activeClient.IsManualKick ? "管理员手动踢断" : "故障注入强制断连";
+            LogControl(context, connectionId,
+                activeClient.IsManualKick ? "在线连接监视器：手动踢断连接" : "故障注入「强制断开当前连接」：断开连接",
+                deviceId);
         }
         catch (OperationCanceledException) when (!serverToken.IsCancellationRequested)
         {
+            disconnectReason = $"空闲超过 {_options.IdleTimeoutMs / 1000} 秒超时关闭";
             LogControl(context, connectionId, $"空闲超过 {_options.IdleTimeoutMs / 1000} 秒，关闭连接", deviceId);
         }
         catch (OperationCanceledException)
         {
             // 服务停止。
+            disconnectReason = "服务端停止";
         }
         catch (IOException) when (activeClient.IsForceDisconnected)
         {
-            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", deviceId);
+            disconnectReason = activeClient.IsManualKick ? "管理员手动踢断" : "故障注入强制断连";
+            LogControl(context, connectionId,
+                activeClient.IsManualKick ? "在线连接监视器：手动踢断连接" : "故障注入「强制断开当前连接」：断开连接",
+                deviceId);
         }
         catch (IOException)
         {
             // 连接被重置。
+            disconnectReason = "对端重置连接";
         }
         catch (SocketException) when (activeClient.IsForceDisconnected)
         {
-            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", deviceId);
+            disconnectReason = activeClient.IsManualKick ? "管理员手动踢断" : "故障注入强制断连";
+            LogControl(context, connectionId,
+                activeClient.IsManualKick ? "在线连接监视器：手动踢断连接" : "故障注入「强制断开当前连接」：断开连接",
+                deviceId);
         }
         catch (SocketException)
         {
             // 连接被重置。
+            disconnectReason = "对端重置连接";
         }
         catch (ObjectDisposedException) when (activeClient.IsForceDisconnected)
         {
-            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", deviceId);
+            disconnectReason = activeClient.IsManualKick ? "管理员手动踢断" : "故障注入强制断连";
+            LogControl(context, connectionId,
+                activeClient.IsManualKick ? "在线连接监视器：手动踢断连接" : "故障注入「强制断开当前连接」：断开连接",
+                deviceId);
         }
         catch (Exception ex)
         {
             // 兜底：状态机或数据区抛出的意外异常不能让连接无声消失、无人知晓。
+            disconnectReason = $"连接处理异常：{ex.Message}";
             LogControl(context, connectionId, $"连接处理异常：{ex.Message}", deviceId);
         }
         finally
@@ -324,6 +444,12 @@ public sealed class SocketTcpServer : IProtocolServer
             activeClient.DisconnectCts.Dispose();
             Interlocked.Decrement(ref _activeConnections);
             context.ConnectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
+            RaiseConnectionEvent(
+                activeClient.IsForceDisconnected
+                    ? ClientConnectionEventKind.ForceDisconnected
+                    : ClientConnectionEventKind.Disconnected,
+                activeClient,
+                disconnectReason);
         }
     }
 
@@ -332,6 +458,7 @@ public sealed class SocketTcpServer : IProtocolServer
     /// </summary>
     private async Task PumpCommandPortAsync(
         NetworkStream stream,
+        ActiveClient activeClient,
         ListenerContext context,
         string connectionId,
         string remoteIp,
@@ -344,6 +471,7 @@ public sealed class SocketTcpServer : IProtocolServer
         while (!idleCts.IsCancellationRequested)
         {
             await stream.ReadExactlyAsync(frame, idleCts.Token).ConfigureAwait(false);
+            activeClient.RecordReceive(frame.Length);
 
             long startedAt = Stopwatch.GetTimestamp();
             FaultDecision decision = EvaluateFault(
@@ -401,6 +529,7 @@ public sealed class SocketTcpServer : IProtocolServer
     /// </summary>
     private async Task PumpPolledPortAsync(
         NetworkStream stream,
+        ActiveClient activeClient,
         ListenerContext context,
         string connectionId,
         string remoteIp,
@@ -418,6 +547,7 @@ public sealed class SocketTcpServer : IProtocolServer
         {
             await stream.ReadExactlyAsync(trigger, idleCts.Token).ConfigureAwait(false);
             ResetIdleTimeout(idleCts);
+            activeClient.RecordReceive(trigger.Length);
 
             if (trigger[0] != PollTriggerByte)
             {
@@ -473,6 +603,7 @@ public sealed class SocketTcpServer : IProtocolServer
             int length = isStatus ? session.WriteStatusFrame(response) : session.WriteAlarmFrame(response);
 
             await stream.WriteAsync(response.AsMemory(0, length), idleCts.Token).ConfigureAwait(false);
+            activeClient.RecordSend(length);
 
             string summary = $"{frameKind} {length} 字节{faultNote}";
             LogFrame(context, connectionId, deviceId, FrameDirection.Sent, summary, response, startedAt, length);
@@ -545,6 +676,31 @@ public sealed class SocketTcpServer : IProtocolServer
             null,
             0));
 
+    private void RaiseConnectionEvent(ClientConnectionEventKind kind, ActiveClient active, string reason)
+    {
+        Action<ClientConnectionEvent>? handler = ConnectionEvent;
+        if (handler is null)
+        {
+            return;
+        }
+
+        try
+        {
+            handler(new ClientConnectionEvent(
+                kind,
+                active.SnapshotConnectionId,
+                ProtocolName,
+                active.ListenEndpointText,
+                active.RemoteEndpointText,
+                active.DeviceId,
+                reason));
+        }
+        catch
+        {
+            // 协议层隔离事件订阅异常。
+        }
+    }
+
     private sealed record ListenerContext(
         TcpListener Listener,
         SocketDeviceEndpoint Endpoint,
@@ -554,25 +710,105 @@ public sealed class SocketTcpServer : IProtocolServer
         public ConcurrentDictionary<string, int> ConnectionsPerIp { get; } = new(StringComparer.Ordinal);
     }
 
-    private sealed class ActiveClient(TcpClient client, string deviceId, CancellationTokenSource disconnectCts)
+    private sealed class ActiveClient
     {
         private int _forceDisconnected;
+        private int _manualKick;
+        private long _bytesReceived;
+        private long _bytesSent;
+        private long _framesReceived;
+        private long _framesSent;
+        private long _lastActivityUtcTicks;
 
-        public TcpClient Client { get; } = client;
+        public ActiveClient(
+            long sequence,
+            TcpClient client,
+            ListenerContext listenerContext,
+            string deviceId,
+            string listenEndpointText,
+            string remoteEndpointText,
+            CancellationTokenSource disconnectCts)
+        {
+            Sequence = sequence;
+            Client = client;
+            ListenerContext = listenerContext;
+            DeviceId = deviceId;
+            SnapshotConnectionId = $"socket-{sequence}";
+            ListenEndpointText = listenEndpointText;
+            RemoteEndpointText = remoteEndpointText;
+            DisconnectCts = disconnectCts;
+            ConnectedAt = DateTimeOffset.Now;
+            _lastActivityUtcTicks = ConnectedAt.UtcTicks;
+        }
 
-        public string DeviceId { get; } = deviceId;
+        public long Sequence { get; }
 
-        public CancellationTokenSource DisconnectCts { get; } = disconnectCts;
+        public TcpClient Client { get; }
+
+        public ListenerContext ListenerContext { get; }
+
+        public string DeviceId { get; }
+
+        public string SnapshotConnectionId { get; }
+
+        public string ListenEndpointText { get; }
+
+        public string RemoteEndpointText { get; }
+
+        public DateTimeOffset ConnectedAt { get; }
+
+        public CancellationTokenSource DisconnectCts { get; }
 
         public Task? Task { get; set; }
 
         public bool IsForceDisconnected => Volatile.Read(ref _forceDisconnected) != 0;
 
-        public bool TryForceDisconnect()
+        public bool IsManualKick => Volatile.Read(ref _manualKick) != 0;
+
+        public void RecordReceive(int byteCount)
+        {
+            Interlocked.Add(ref _bytesReceived, byteCount);
+            Interlocked.Increment(ref _framesReceived);
+            Interlocked.Exchange(ref _lastActivityUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
+
+        public void RecordSend(int byteCount)
+        {
+            Interlocked.Add(ref _bytesSent, byteCount);
+            Interlocked.Increment(ref _framesSent);
+            Interlocked.Exchange(ref _lastActivityUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
+
+        public ClientConnectionSnapshot ToSnapshot()
+        {
+            DateTimeOffset lastActivity = new DateTimeOffset(
+                Interlocked.Read(ref _lastActivityUtcTicks),
+                TimeSpan.Zero).ToLocalTime();
+
+            return new ClientConnectionSnapshot(
+                SnapshotConnectionId,
+                "Socket",
+                ListenEndpointText,
+                RemoteEndpointText,
+                ConnectedAt,
+                Interlocked.Read(ref _bytesReceived),
+                Interlocked.Read(ref _bytesSent),
+                Interlocked.Read(ref _framesReceived),
+                Interlocked.Read(ref _framesSent),
+                lastActivity,
+                DeviceId);
+        }
+
+        public bool TryForceDisconnect(bool manualKick)
         {
             if (Interlocked.Exchange(ref _forceDisconnected, 1) != 0)
             {
                 return false;
+            }
+
+            if (manualKick)
+            {
+                Volatile.Write(ref _manualKick, 1);
             }
 
             CloseSilently();

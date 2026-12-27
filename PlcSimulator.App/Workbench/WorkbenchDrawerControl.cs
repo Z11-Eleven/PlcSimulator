@@ -1,5 +1,6 @@
 using System.Globalization;
 using PlcSimulator.App.Shared;
+using PlcSimulator.Core.Events;
 using PlcSimulator.Core.Frames;
 
 namespace PlcSimulator.App.Workbench;
@@ -35,6 +36,9 @@ internal sealed class WorkbenchDrawerControl : UserControl
     private readonly BufferedDataGridView _grid = new();
 
     private readonly Dictionary<string, long> _cursors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _eventCursors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly RingBufferEventLog _globalEventLog = new(4000);
+    private readonly EventTimelineView _globalTimelineView = new();
     private readonly List<AggregatedEntry> _allEntries = [];
     private readonly List<AggregatedEntry> _visibleEntries = [];
     private bool _updatingFilter;
@@ -78,6 +82,11 @@ internal sealed class WorkbenchDrawerControl : UserControl
         foreach (string key in _cursors.Keys.Where(k => !alive.Contains(k)).ToList())
         {
             _cursors.Remove(key);
+        }
+
+        foreach (string key in _eventCursors.Keys.Where(k => !alive.Contains(k)).ToList())
+        {
+            _eventCursors.Remove(key);
         }
 
         string? previous = _sessionFilter.SelectedItem as string;
@@ -143,7 +152,24 @@ internal sealed class WorkbenchDrawerControl : UserControl
 
                 appended = true;
             }
+
+            long evtCursor = _eventCursors.GetValueOrDefault(session.Path);
+            SimulatorEvent[] evtBatch = session.EventLog.TakeSince(evtCursor, MaxBatchPerSession, out long nextEvtCursor);
+            _eventCursors[session.Path] = nextEvtCursor;
+            foreach (SimulatorEvent evt in evtBatch)
+            {
+                _globalEventLog.Add(
+                    evt.Category,
+                    evt.Level,
+                    string.IsNullOrWhiteSpace(evt.DeviceId) ? session.DisplayName : $"{session.DisplayName}/{evt.DeviceId}",
+                    evt.StationNo,
+                    evt.Summary,
+                    evt.Detail,
+                    evt.Timestamp);
+            }
         }
+
+        _globalTimelineView.PullEvents();
 
         _kpiLabel.Text = errorCount > 0
             ? $"会话 {sessions.Count}（运行 {runningCount} · 异常 {errorCount}） · 活跃连接 {totalConnections} · 总速率 {totalRate:F1} msg/s · 流水 {_allEntries.Count}"
@@ -171,6 +197,7 @@ internal sealed class WorkbenchDrawerControl : UserControl
         _headerBar.BackColor = UiTheme.Colors.Header;
         _titleLabel.BackColor = UiTheme.Colors.Header;
         _kpiLabel.BackColor = UiTheme.Colors.Header;
+        _globalTimelineView.ApplyTheme();
 
         RebuildVisibleGrid();
     }
@@ -231,6 +258,9 @@ internal sealed class WorkbenchDrawerControl : UserControl
         var summaryPage = new TabPage("全局实时流水") { Padding = new Padding(2) };
         summaryPage.Controls.Add(_grid);
         _tabs.TabPages.Add(summaryPage);
+
+        _globalTimelineView.Bind(_globalEventLog);
+        RegisterExtensionTab("全局事件时间线", _globalTimelineView);
     }
 
     private void OnGridDoubleClick(object? sender, DataGridViewCellEventArgs e)

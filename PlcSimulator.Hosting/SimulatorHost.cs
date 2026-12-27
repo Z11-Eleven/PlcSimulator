@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using PlcSimulator.Core.ByteOrder;
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Core.Events;
 using PlcSimulator.Core.Faults;
 using PlcSimulator.Core.Frames;
 using PlcSimulator.Core.Protocol;
@@ -34,14 +35,18 @@ public sealed class SimulatorHost : IAsyncDisposable
     private readonly Dictionary<string, ByteOrderPolicy> _policies = new(StringComparer.OrdinalIgnoreCase);
     private Action<string>? _log;
     private readonly DeviceInteractionCoordinator.Endpoint _interaction;
+    private SimulationTimingSnapshot _lastTimingSnapshot;
 
     private SimulatorHost(SimulatorConfig config, IFrameLog frameLog, string? configBaseDir,
-        DeviceInteractionCoordinator coordinator)
+        DeviceInteractionCoordinator coordinator, RingBufferEventLog eventLog)
     {
         _config = config;
         _frameLog = frameLog;
         _configBaseDir = configBaseDir;
+        EventLog = eventLog;
         _interaction = coordinator.Register(this);
+        _lastTimingSnapshot = Timing.Snapshot();
+        Timing.Changed += OnTimingChanged;
     }
 
     public Action<string>? Log
@@ -64,12 +69,73 @@ public sealed class SimulatorHost : IAsyncDisposable
 
     public IFaultInjector FaultInjector { get; private set; } = PassThroughFaultInjector.Instance;
 
+    /// <summary>统一结构化事件/交接时间线环形缓冲。</summary>
+    public RingBufferEventLog EventLog { get; }
+
     public IReadOnlyList<IPEndPoint> Endpoints => [.. _servers.SelectMany(static s => s.Endpoints)];
 
     public bool IsRunning => _servers.Count > 0;
 
     /// <summary>当前所有协议服务端上的活跃客户端连接总数。</summary>
     public int ActiveConnectionCount => _servers.Sum(static s => s.ActiveConnectionCount);
+
+    /// <summary>汇总全部协议服务端当前在线的客户端连接快照。</summary>
+    public IReadOnlyList<ClientConnectionSnapshot> GetClientConnections()
+    {
+        IProtocolServer[] servers = [.. _servers];
+        if (servers.Length == 0)
+        {
+            return [];
+        }
+
+        List<ClientConnectionSnapshot> result = [];
+        foreach (IProtocolServer server in servers)
+        {
+            result.AddRange(server.GetClientConnections());
+        }
+
+        result.Sort(static (a, b) => a.ConnectedAt.CompareTo(b.ConnectedAt));
+        return result;
+    }
+
+    /// <summary>按连接 ID 路由到对应协议服务端精确断开单个在线客户端连接。</summary>
+    public async Task<bool> DisconnectClientAsync(string connectionId)
+    {
+        if (string.IsNullOrWhiteSpace(connectionId))
+        {
+            return false;
+        }
+
+        IProtocolServer[] servers = [.. _servers];
+        foreach (IProtocolServer server in servers)
+        {
+            if (await server.DisconnectClientAsync(connectionId).ConfigureAwait(false))
+            {
+                Log?.Invoke($"已手动踢断客户端连接 {connectionId}。");
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>获取监听端点汇总清单（运行中含实时活跃连接数，未启动时展示配置端点）。</summary>
+    public IReadOnlyList<ListenEndpointSnapshot> GetListenEndpoints()
+    {
+        IProtocolServer[] servers = [.. _servers];
+        if (servers.Length > 0)
+        {
+            List<ListenEndpointSnapshot> live = [];
+            foreach (IProtocolServer server in servers)
+            {
+                live.AddRange(server.GetListenEndpoints());
+            }
+
+            return live;
+        }
+
+        return BuildConfiguredListenEndpoints();
+    }
 
     /// <summary>配置推导出的监听地址列表（即使未启动也可查看）。</summary>
     public IReadOnlyList<string> ConfiguredEndpoints => BuildConfiguredEndpoints();
@@ -99,14 +165,20 @@ public sealed class SimulatorHost : IAsyncDisposable
     }
 
     public static SimulatorHost Create(SimulatorConfig config, IFrameLog? frameLog = null, string? configBaseDir = null,
-        DeviceInteractionCoordinator? coordinator = null)
+        DeviceInteractionCoordinator? coordinator = null, RingBufferEventLog? eventLog = null)
     {
         ArgumentNullException.ThrowIfNull(config);
 
         var host = new SimulatorHost(config, frameLog ?? NullFrameLog.Instance, configBaseDir,
-            coordinator ?? new DeviceInteractionCoordinator());
+            coordinator ?? new DeviceInteractionCoordinator(), eventLog ?? new RingBufferEventLog());
         try { host.Build(); }
-        catch { host._interaction.Dispose(); throw; }
+        catch
+        {
+            host.Timing.Changed -= host.OnTimingChanged;
+            host.FaultInjector.FaultHit -= host.OnFaultHit;
+            host._interaction.Dispose();
+            throw;
+        }
         return host;
     }
 
@@ -196,9 +268,16 @@ public sealed class SimulatorHost : IAsyncDisposable
         }
 
         Engine.Start();
-        Log?.Invoke(
-            $"状态机引擎已启动（tick {Engine.TickInterval.TotalMilliseconds:F0} ms，"
-            + $"{Engine.Machines.Count} 个站台，{Engine.DeviceMachines.Count} 台设备）。");
+        string startMsg = $"状态机引擎已启动（tick {Engine.TickInterval.TotalMilliseconds:F0} ms，"
+            + $"{Engine.Machines.Count} 个站台，{Engine.DeviceMachines.Count} 台设备）。";
+        Log?.Invoke(startMsg);
+        EventLog.Add(
+            SimulatorEventCategory.System,
+            SimulatorEventLevel.Info,
+            string.Empty,
+            string.Empty,
+            "服务与状态机引擎已启动",
+            $"监听端点：{ConfiguredEndpointSummary}；{startMsg}");
     }
 
     public async Task StopAsync()
@@ -213,12 +292,20 @@ public sealed class SimulatorHost : IAsyncDisposable
 
         foreach (IProtocolServer server in _servers)
         {
+            server.ConnectionEvent -= OnProtocolConnectionEvent;
             await server.StopAsync().ConfigureAwait(false);
             await server.DisposeAsync().ConfigureAwait(false);
         }
 
         _servers.Clear();
         Log?.Invoke("服务已停止。");
+        EventLog.Add(
+            SimulatorEventCategory.System,
+            SimulatorEventLevel.Info,
+            string.Empty,
+            string.Empty,
+            "服务与状态机引擎已停止",
+            $"监听端点 {ConfiguredEndpointSummary} 已全部停止并关闭活跃连接。");
     }
 
     private async Task StartModbusAsync(CancellationToken cancellationToken)
@@ -238,6 +325,7 @@ public sealed class SimulatorHost : IAsyncDisposable
             },
             _frameLog,
             FaultInjector);
+        server.ConnectionEvent += OnProtocolConnectionEvent;
 
         try
         {
@@ -245,6 +333,7 @@ public sealed class SimulatorHost : IAsyncDisposable
         }
         catch
         {
+            server.ConnectionEvent -= OnProtocolConnectionEvent;
             await server.DisposeAsync().ConfigureAwait(false);
             throw;
         }
@@ -269,6 +358,7 @@ public sealed class SimulatorHost : IAsyncDisposable
             },
             _frameLog,
             FaultInjector);
+        server.ConnectionEvent += OnProtocolConnectionEvent;
 
         try
         {
@@ -276,6 +366,7 @@ public sealed class SimulatorHost : IAsyncDisposable
         }
         catch
         {
+            server.ConnectionEvent -= OnProtocolConnectionEvent;
             await server.DisposeAsync().ConfigureAwait(false);
             throw;
         }
@@ -291,6 +382,8 @@ public sealed class SimulatorHost : IAsyncDisposable
         }
         finally
         {
+            Timing.Changed -= OnTimingChanged;
+            FaultInjector.FaultHit -= OnFaultHit;
             _interaction.Dispose();
         }
     }
@@ -359,8 +452,19 @@ public sealed class SimulatorHost : IAsyncDisposable
             _config.Server.RecordRawFrames,
             _frameLog,
             FaultInjector);
+        server.ConnectionEvent += OnProtocolConnectionEvent;
 
-        await server.StartAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await server.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            server.ConnectionEvent -= OnProtocolConnectionEvent;
+            await server.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+
         _servers.Add(server);
     }
 
@@ -375,6 +479,14 @@ public sealed class SimulatorHost : IAsyncDisposable
         {
             Engine.Enqueue(machine.Reset);
         }
+
+        EventLog.Add(
+            SimulatorEventCategory.System,
+            SimulatorEventLevel.Info,
+            string.Empty,
+            string.Empty,
+            "执行全部设备与站台复位",
+            $"已排入复位指令：{Engine.Machines.Count} 个站台，{Engine.DeviceMachines.Count} 台设备。");
     }
 
     /// <summary>主动断开所有协议服务端上匹配的活跃客户端连接，返回实际断开数。</summary>
@@ -570,8 +682,7 @@ public sealed class SimulatorHost : IAsyncDisposable
         BuildFaultInjector();
         Engine = new SimulationEngine(faultInjector: FaultInjector, timing: Timing);
 
-        Engine.StationChanged += (_, snapshot) => Log?.Invoke(
-            $"[{snapshot.StationNo}] {snapshot.StateText} - {snapshot.LastEvent}");
+        Engine.StationChanged += OnStationChanged;
 
         BuildPolicies();
 
@@ -603,8 +714,7 @@ public sealed class SimulatorHost : IAsyncDisposable
                     Resolve(deviceConfig.SingleFieldWriteByteOrderPolicy));
                 var machine = new SrmMachine(srmRuntime, interactionGateway: _interaction, timing: Timing);
 
-                machine.StateChanged += (_, snapshot) => Log?.Invoke(
-                    $"[{snapshot.DeviceId}] {snapshot.LastEvent}");
+                machine.StateChanged += OnSrmStateChanged;
 
                 Engine.AddDeviceMachine(machine);
                 _srmDevices.Add(srmRuntime);
@@ -628,18 +738,269 @@ public sealed class SimulatorHost : IAsyncDisposable
             Engine.RegisterDevice(runtime);
             _devices.Add(runtime);
         }
+
+        foreach (ConveyorStationMachine machine in Engine.Machines)
+        {
+            machine.ClearTimedOut += OnStationClearTimedOut;
+        }
     }
 
     private void BuildFaultInjector()
     {
         FaultInjectionConfig faultConfig = _config.FaultInjection ?? new FaultInjectionConfig();
         FaultInjector = new ConfiguredFaultInjector(faultConfig);
+        FaultInjector.FaultHit += OnFaultHit;
 
         if (FaultInjector.GlobalEnabled)
         {
             int enabledCount = FaultInjector.Rules.Count(static r => r.RuntimeEnabled);
             Log?.Invoke($"故障注入已启用，共 {FaultInjector.Rules.Count} 条规则（当前启用 {enabledCount} 条）。");
         }
+    }
+
+    private void OnProtocolConnectionEvent(ClientConnectionEvent evt)
+    {
+        SimulatorEventLevel level = evt.Kind switch
+        {
+            ClientConnectionEventKind.ForceDisconnected => SimulatorEventLevel.Warning,
+            ClientConnectionEventKind.Disconnected when IsAbnormalDisconnect(evt.Reason) => SimulatorEventLevel.Warning,
+            _ => SimulatorEventLevel.Info,
+        };
+
+        string summary = evt.Kind switch
+        {
+            ClientConnectionEventKind.Connected => $"{evt.Protocol} 客户端连入 {evt.RemoteEndpoint}（{evt.ConnectionId}）",
+            ClientConnectionEventKind.ForceDisconnected => $"{evt.Protocol} 连接已断开 {evt.RemoteEndpoint}（{evt.Reason}）",
+            _ => $"{evt.Protocol} 客户端断开 {evt.RemoteEndpoint}（{evt.Reason}）",
+        };
+
+        string detail = $"连接ID={evt.ConnectionId}，协议={evt.Protocol}，监听端点={evt.ListenEndpoint}，"
+            + $"客户端={evt.RemoteEndpoint}"
+            + (string.IsNullOrWhiteSpace(evt.DeviceId) ? string.Empty : $"，设备={evt.DeviceId}")
+            + $"，原因={evt.Reason}";
+
+        EventLog.Add(
+            SimulatorEventCategory.Connection,
+            level,
+            evt.DeviceId,
+            string.Empty,
+            summary,
+            detail);
+    }
+
+    private static bool IsAbnormalDisconnect(string reason)
+        => reason.Contains("超时", StringComparison.Ordinal)
+            || reason.Contains("异常", StringComparison.Ordinal)
+            || reason.Contains("非法", StringComparison.Ordinal)
+            || reason.Contains("重置", StringComparison.Ordinal)
+            || reason.Contains("故障", StringComparison.Ordinal);
+
+    private void OnFaultHit(FaultHitInfo hit)
+    {
+        string summary = $"故障命中「{hit.RuleName}」({hit.Effect})";
+        EventLog.Add(
+            SimulatorEventCategory.FaultHit,
+            SimulatorEventLevel.Warning,
+            hit.DeviceId,
+            hit.StationNo,
+            summary,
+            hit.Detail);
+    }
+
+    private void OnStationChanged(object? sender, StationSnapshot snapshot)
+    {
+        Log?.Invoke($"[{snapshot.StationNo}] {snapshot.StateText} - {snapshot.LastEvent}");
+
+        // 等待 WCS 清零超时由 ClearTimedOut 事件单独记录为 Timeout，避免同一时刻写双份。
+        if (snapshot.LastEvent.Contains("等待 WCS 清零超时", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        SimulatorEventCategory category = snapshot.LastEvent.Contains("交接完成", StringComparison.Ordinal)
+            ? SimulatorEventCategory.Handover
+            : SimulatorEventCategory.StateTransition;
+
+        SimulatorEventLevel level = snapshot.State == StationState.Fault
+            ? SimulatorEventLevel.Error
+            : (snapshot.State == StationState.WaitingDownstream
+                || snapshot.LastEvent.Contains("堵塞", StringComparison.Ordinal)
+                || snapshot.LastEvent.Contains("抑制", StringComparison.Ordinal)
+                ? SimulatorEventLevel.Warning
+                : SimulatorEventLevel.Info);
+
+        string summary = $"[{snapshot.StationNo}] {snapshot.StateText} - {snapshot.LastEvent}";
+        string detail = $"设备={snapshot.DeviceId}，站台={snapshot.StationNo}（{snapshot.StationName}），"
+            + $"状态={snapshot.StateText}，任务号={(string.IsNullOrEmpty(snapshot.TaskDisplay) ? "-" : snapshot.TaskDisplay)}，"
+            + $"条码={(string.IsNullOrEmpty(snapshot.Barcode) ? "-" : snapshot.Barcode)}，"
+            + $"事件={snapshot.LastEvent}";
+
+        EventLog.Add(category, level, snapshot.DeviceId, snapshot.StationNo, summary, detail);
+    }
+
+    private void OnStationClearTimedOut(object? sender, StationSnapshot snapshot)
+    {
+        string summary = $"[{snapshot.StationNo}] 等待 WCS 清零超时";
+        string detail = $"设备={snapshot.DeviceId}，站台={snapshot.StationNo}（{snapshot.StationName}），"
+            + $"当前状态={snapshot.StateText}，任务号={(string.IsNullOrEmpty(snapshot.TaskDisplay) ? "-" : snapshot.TaskDisplay)}，"
+            + $"停留时长={snapshot.TimeInState.TotalSeconds:F1}s";
+
+        EventLog.Add(
+            SimulatorEventCategory.Timeout,
+            SimulatorEventLevel.Warning,
+            snapshot.DeviceId,
+            snapshot.StationNo,
+            summary,
+            detail);
+    }
+
+    private void OnSrmStateChanged(object? sender, SrmSnapshot snapshot)
+    {
+        Log?.Invoke($"[{snapshot.DeviceId}] {snapshot.LastEvent}");
+
+        // 由 DeviceInteractionCoordinator 写入的跨宿主等待原因已去重入账，此处不重复记录。
+        if (snapshot.LastEvent.Contains("等待站台 ", StringComparison.Ordinal)
+            && snapshot.LastEvent.Contains("交接：", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        SimulatorEventCategory category = snapshot.LastEvent.Contains("等待交接", StringComparison.Ordinal)
+            ? SimulatorEventCategory.Handover
+            : SimulatorEventCategory.StateTransition;
+
+        SimulatorEventLevel level = snapshot.Fault || snapshot.LastEvent.Contains("故障", StringComparison.Ordinal)
+            ? SimulatorEventLevel.Error
+            : (category == SimulatorEventCategory.Handover
+                || snapshot.LastEvent.Contains("火警", StringComparison.Ordinal)
+                || snapshot.LastEvent.Contains("不被接受", StringComparison.Ordinal)
+                || snapshot.LastEvent.Contains("未识别", StringComparison.Ordinal)
+                ? SimulatorEventLevel.Warning
+                : SimulatorEventLevel.Info);
+
+        string forkSummary = string.Join("；", snapshot.Forks.Select(static f => $"货叉{f.ForkNo}:{f.StateText}(任务 {f.TaskDisplay})"));
+        string detail = $"设备={snapshot.DeviceId}，位置={snapshot.Position.ToChineseText()}，"
+            + $"作业状态字={snapshot.FunctionReport}，模式={snapshot.FunctionMode}，"
+            + $"{forkSummary}，事件={snapshot.LastEvent}";
+
+        EventLog.Add(
+            category,
+            level,
+            snapshot.DeviceId,
+            string.Empty,
+            $"[{snapshot.DeviceId}] {snapshot.LastEvent}",
+            detail);
+    }
+
+    private void OnTimingChanged(object? sender, SimulationTimingSnapshot snapshot)
+    {
+        SimulationTimingSnapshot prev = _lastTimingSnapshot;
+        _lastTimingSnapshot = snapshot;
+
+        if (prev.ScaleMode != snapshot.ScaleMode)
+        {
+            EventLog.Add(
+                SimulatorEventCategory.System,
+                SimulatorEventLevel.Info,
+                string.Empty,
+                string.Empty,
+                $"仿真倍率切换为 {snapshot.ScaleLabel}",
+                $"倍率变化：{prev.ScaleLabel} → {snapshot.ScaleLabel}（{snapshot.TimeScale:0.##}x）");
+        }
+
+        if (prev.Paused != snapshot.Paused)
+        {
+            EventLog.Add(
+                SimulatorEventCategory.System,
+                SimulatorEventLevel.Info,
+                string.Empty,
+                string.Empty,
+                snapshot.Paused ? "仿真状态机已暂停" : "仿真状态机已恢复运行",
+                snapshot.Paused ? "已暂停状态机自动推演，协议连接保持在线。" : "已恢复状态机连续推演。");
+        }
+
+        if (prev.DelayOverrides != snapshot.DelayOverrides)
+        {
+            EventLog.Add(
+                SimulatorEventCategory.System,
+                SimulatorEventLevel.Info,
+                string.Empty,
+                string.Empty,
+                snapshot.DelayOverrides.HasAnyOverride ? "已更新内存延时热覆盖" : "已清除内存延时热覆盖",
+                $"延时覆盖：动作={snapshot.DelayOverrides.ActionDelayMs?.ToString() ?? "默认"}ms，"
+                + $"传输={snapshot.DelayOverrides.TransferDelayMs?.ToString() ?? "默认"}ms，"
+                + $"行走={snapshot.DelayOverrides.TravelDelayMs?.ToString() ?? "默认"}ms，"
+                + $"抖动={snapshot.DelayOverrides.JitterMs?.ToString() ?? "默认"}ms");
+        }
+    }
+
+    private List<ListenEndpointSnapshot> BuildConfiguredListenEndpoints()
+    {
+        List<ListenEndpointSnapshot> endpoints = [];
+
+        foreach (ListenEndpointConfig listen in _config.Server.Listen)
+        {
+            if (!listen.Enabled || string.IsNullOrWhiteSpace(listen.Ip))
+            {
+                continue;
+            }
+
+            string ip = listen.Ip.Trim();
+            bool anyAddress = string.Equals(ip, "0.0.0.0", StringComparison.Ordinal);
+            List<string> matchedDevices =
+            [
+                .. _devices
+                    .Where(d => d.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase)
+                        && (anyAddress || string.Equals(d.Config.Ip, ip, StringComparison.OrdinalIgnoreCase)))
+                    .Select(static d => d.Config.Id),
+                .. _srmDevices
+                    .Where(d => d.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase)
+                        && (anyAddress || string.Equals(d.Config.Ip, ip, StringComparison.OrdinalIgnoreCase)))
+                    .Select(static d => d.DeviceId),
+            ];
+
+            if (matchedDevices.Count > 0)
+            {
+                endpoints.Add(new ListenEndpointSnapshot(
+                    "Modbus",
+                    $"{ip}:{listen.Port}",
+                    string.Join(", ", matchedDevices),
+                    0));
+            }
+        }
+
+        foreach (SrmDeviceRuntime device in _srmDevices)
+        {
+            if (device.Config.Protocol.Equals("Socket", StringComparison.OrdinalIgnoreCase))
+            {
+                endpoints.Add(new ListenEndpointSnapshot("Socket", $"{device.Config.Ip}:{device.Ports.Command}", $"{device.DeviceId} · 指令口", 0));
+                endpoints.Add(new ListenEndpointSnapshot("Socket", $"{device.Config.Ip}:{device.Ports.Status}", $"{device.DeviceId} · 状态口", 0));
+                endpoints.Add(new ListenEndpointSnapshot("Socket", $"{device.Config.Ip}:{device.Ports.Alarm}", $"{device.DeviceId} · 报警口", 0));
+            }
+            else if (device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && device.Config.S7 is { } s7)
+            {
+                endpoints.Add(new ListenEndpointSnapshot("S7", $"{device.Config.Ip}:{s7.Port}", device.DeviceId, 0));
+            }
+        }
+
+        foreach (DeviceRuntime device in _devices)
+        {
+            if (!device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (device.Config.S7Conveyor is { } s7Conveyor)
+            {
+                endpoints.Add(new ListenEndpointSnapshot("S7", $"{device.Config.Ip}:{s7Conveyor.Port}", device.Config.Id, 0));
+            }
+            else if (device.Config.S7 is { } s7)
+            {
+                endpoints.Add(new ListenEndpointSnapshot("S7", $"{device.Config.Ip}:{s7.Port}", device.Config.Id, 0));
+            }
+        }
+
+        return endpoints;
     }
 
     private void BuildPolicies()

@@ -23,4 +23,20 @@ public interface IProtocolServer : IAsyncDisposable
 
     /// <summary>主动断开活跃客户端连接；deviceId 为空时断开全部连接，返回实际断开数。</summary>
     Task<int> DisconnectClientsAsync(string? deviceId = null) => Task.FromResult(0);
+
+    /// <summary>获取当前全部在线客户端连接的快照列表。</summary>
+    IReadOnlyList<ClientConnectionSnapshot> GetClientConnections() => [];
+
+    /// <summary>按连接 ID 精确断开单个在线客户端连接，返回是否命中并触发断开。</summary>
+    Task<bool> DisconnectClientAsync(string connectionId) => Task.FromResult(false);
+
+    /// <summary>获取监听端点及其当前活跃连接数的只读汇总。</summary>
+    IReadOnlyList<ListenEndpointSnapshot> GetListenEndpoints() => [];
+
+    /// <summary>客户端连入、正常断开或被强制/手动踢断时触发的轻量通知。</summary>
+    event Action<ClientConnectionEvent>? ConnectionEvent
+    {
+        add { }
+        remove { }
+    }
 }
