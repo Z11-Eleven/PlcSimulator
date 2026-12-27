@@ -205,4 +205,142 @@ public class TopologyCanvasModelTests
         Assert.Contains("1003", brokenOverlay.BrokenNodes);
         Assert.Contains("1001", brokenOverlay.GetAllInvolvedStations());
     }
+
+    [Fact]
+    public void HighlightOverlay_NotInConfigReturnsEmpty_AndLifterAliasArrivalNotBlocked()
+    {
+        DeviceConfig device = new()
+        {
+            Id = "CV-LIFT",
+            Name = "提升机线",
+            Stations =
+            [
+                Station("1001", 0, 0, 1, 1, "4"),
+                new StationConfig
+                {
+                    StationNo = "2001A",
+                    Name = "2001A",
+                    LocationX = 1,
+                    LocationY = 0,
+                    Width = 1,
+                    Height = 1,
+                    ArrowDirection = "4",
+                    ZoneCode = "Z1",
+                    Remark = "提升机",
+                },
+                new StationConfig
+                {
+                    StationNo = "2001B",
+                    Name = "2001B",
+                    LocationX = 1,
+                    LocationY = 5,
+                    Width = 1,
+                    Height = 1,
+                    ArrowDirection = "4",
+                    ZoneCode = "Z2",
+                    Remark = "提升机",
+                },
+            ],
+        };
+        StationTopology topo = StationTopology.Build(device.Stations);
+
+        // BUG-P1-01：不存在的站台号必须返回 Empty
+        PathDiagnosticReport missingFrom = PathDiagnostics.Analyze(device, topo, "9999", "1001");
+        Assert.Equal(PathDiagnosticOutcome.FromNotInConfig, missingFrom.Outcome);
+        Assert.True(TopologyHighlightOverlay.FromReport(missingFrom).IsEmpty);
+
+        PathDiagnosticReport missingTo = PathDiagnostics.Analyze(device, topo, "1001", "8888");
+        Assert.Equal(PathDiagnosticOutcome.ToNotInConfig, missingTo.Outcome);
+        Assert.True(TopologyHighlightOverlay.FromReport(missingTo).IsEmpty);
+
+        // BUG-P1-03：终点为同位置代表节点（2001A/2001B 叠层提升机）且畅通到达时，不得误标黄色堵塞
+        var snapshots = new Dictionary<string, StationSnapshot>(StringComparer.Ordinal)
+        {
+            ["1001"] = new("CV-LIFT", "1001", "1001", StationState.Loaded, "有货", 0, "", true, true, false, TimeSpan.Zero, 1, Manual: false),
+            ["2001A"] = new("CV-LIFT", "2001A", "2001A", StationState.Idle, "空闲", 0, "", false, true, false, TimeSpan.Zero, 1, Manual: false),
+            ["2001B"] = new("CV-LIFT", "2001B", "2001B", StationState.Idle, "空闲", 0, "", false, true, false, TimeSpan.Zero, 1, Manual: false),
+        };
+        PathDiagnosticReport aliasReport = PathDiagnostics.Analyze(device, topo, "1001", "2001B", snapshots);
+        TopologyHighlightOverlay aliasOverlay = TopologyHighlightOverlay.FromReport(aliasReport);
+        Assert.Equal(PathDiagnosticOutcome.Found, aliasReport.Outcome);
+        Assert.Empty(aliasOverlay.BlockedNodes);
+    }
+
+    [Fact]
+    public void LayoutBuilder_ValidOriginStation_IsPreservedInNormalizedLayout()
+    {
+        // BUG-P1-02：quick-start.conveyor.json 的 1001(0,0)->1002(1,0)->1003(2,0) 应全部正常布局
+        StationConfig[] stations =
+        [
+            Station("1001", 0, 0, 1, 1, "4", "Z1"),
+            Station("1002", 1, 0, 1, 1, "4", "Z1"),
+            Station("1003", 2, 0, 1, 1, "4", "Z1"),
+        ];
+
+        TopologyLayoutModel model = TopologyLayoutBuilder.Build("CV-QS", stations);
+
+        Assert.False(model.HasFallbackNodes);
+        TopologyNodeLayout n1 = model.FindNode("1001")!;
+        TopologyNodeLayout n2 = model.FindNode("1002")!;
+        TopologyNodeLayout n3 = model.FindNode("1003")!;
+        Assert.False(n1.UsedFallbackLayout);
+        Assert.True(n1.Bounds.Right < n2.Bounds.X);
+        Assert.True(n2.Bounds.Right < n3.Bounds.X);
+        Assert.Equal(n1.Bounds.Y, n2.Bounds.Y);
+    }
+
+    [Fact]
+    public void LayoutBuilder_ZeroNegativeAndCompactPixelSizes_DoNotStretchOrOverlap()
+    {
+        // BUG-P2-05：有效像素坐标搭配零/负宽高时不应被 76 倍极端拉伸
+        StationConfig[] zeroWidthPixel =
+        [
+            Station("4001", 100, 100, 0, -5, "4", "Z1"),
+            Station("4002", 200, 100, 0, 0, "4", "Z1"),
+            Station("4003", 300, 100, 0, 0, "0", "Z1"),
+        ];
+        TopologyLayoutModel pixelModel = TopologyLayoutBuilder.Build("CV-PX", zeroWidthPixel);
+        Assert.True(pixelModel.WorldBounds.Width < 1000f);
+
+        // 紧凑像素坐标不因强撑最小宽高而发生节点重叠
+        StationConfig[] compactPixel =
+        [
+            Station("5001", 100, 100, 24, 20, "4", "Z1"),
+            Station("5002", 130, 100, 24, 20, "4", "Z1"),
+            Station("5003", 160, 100, 24, 20, "0", "Z1"),
+        ];
+        TopologyLayoutModel compactModel = TopologyLayoutBuilder.Build("CV-CMP", compactPixel);
+        for (int i = 0; i < compactModel.Nodes.Count; i++)
+        {
+            for (int j = i + 1; j < compactModel.Nodes.Count; j++)
+            {
+                TopologyRect a = compactModel.Nodes[i].Bounds;
+                TopologyRect b = compactModel.Nodes[j].Bounds;
+                bool overlaps = a.X < b.Right && a.Right > b.X && a.Y < b.Bottom && a.Bottom > b.Y;
+                Assert.False(overlaps);
+            }
+        }
+    }
+
+    [Fact]
+    public void Viewport_RejectsNaNAndInfinityInputsSafely()
+    {
+        // BUG-P2-06：拦截 NaN / Infinity
+        var viewport = new TopologyViewport();
+        viewport.SetTransform(1.5f, 20f, 30f);
+
+        viewport.SetTransform(float.NaN, float.PositiveInfinity, float.NegativeInfinity);
+        Assert.Equal(1.5f, viewport.Zoom);
+        Assert.Equal(20f, viewport.OffsetX);
+        Assert.Equal(30f, viewport.OffsetY);
+
+        viewport.PanBy(float.NaN, float.PositiveInfinity);
+        Assert.Equal(20f, viewport.OffsetX);
+        Assert.Equal(30f, viewport.OffsetY);
+
+        viewport.FitBounds(new TopologyRect(float.NaN, 0f, float.PositiveInfinity, 100f), 800f, 600f);
+        Assert.True(float.IsFinite(viewport.Zoom));
+        Assert.True(float.IsFinite(viewport.OffsetX));
+        Assert.True(float.IsFinite(viewport.OffsetY));
+    }
 }

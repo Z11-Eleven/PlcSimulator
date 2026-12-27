@@ -175,6 +175,13 @@ public static class TopologyLayoutBuilder
             }
         }
 
+        // BUG-P1-02：当设备中存在其他非 (0,0) 坐标节点时，检查 (0,0) 节点是否为合法原点站台
+        // （如 quick-start.conveyor.json 的 1001(0,0)->1002(1,0)->1003(2,0)），避免将其误拆入兜底网格。
+        if (withCoords.Count > 0 && withoutCoords.Count > 0)
+        {
+            PromoteOriginStations(withCoords, withoutCoords, topologies);
+        }
+
         // 如果有效坐标全部重合在同一点（例如只配置了一个非零常量坐标），统一走兜底网格避免完全重叠。
         if (withCoords.Count > 1
             && withCoords.All(c => c.Config.LocationX == withCoords[0].Config.LocationX
@@ -211,21 +218,126 @@ public static class TopologyLayoutBuilder
     private static bool HasValidCoordinate(StationConfig station)
         => station.LocationX != 0 || station.LocationY != 0;
 
+    private static void PromoteOriginStations(
+        List<StationInput> withCoords,
+        List<StationInput> withoutCoords,
+        List<(string DeviceId, StationTopology Topology)> topologies)
+    {
+        Dictionary<string, List<StationInput>> coordsByDevice = withCoords
+            .GroupBy(static i => i.DeviceId, StringComparer.Ordinal)
+            .ToDictionary(static g => g.Key, static g => g.ToList(), StringComparer.Ordinal);
+
+        Dictionary<string, StationTopology> topoByDevice = new(StringComparer.Ordinal);
+        foreach ((string deviceId, StationTopology topo) in topologies)
+        {
+            topoByDevice[deviceId] = topo;
+        }
+
+        // 按设备统计 (0,0) 节点数量，批量未填坐标的设备通常有多个 (0,0) 节点扎堆。
+        Dictionary<string, int> originCountByDevice = withoutCoords
+            .GroupBy(static i => i.DeviceId, StringComparer.Ordinal)
+            .ToDictionary(static g => g.Key, static g => g.Count(), StringComparer.Ordinal);
+
+        List<StationInput> promoted = [];
+        foreach (StationInput item in withoutCoords)
+        {
+            StationConfig cfg = item.Config;
+            if (cfg.Width <= 0 || cfg.Height <= 0)
+            {
+                continue;
+            }
+
+            if (!coordsByDevice.TryGetValue(item.DeviceId, out List<StationInput>? siblings) || siblings.Count == 0)
+            {
+                continue;
+            }
+
+            bool hasTopoLink = false;
+            if (topoByDevice.TryGetValue(item.DeviceId, out StationTopology? topo))
+            {
+                if (topo.NeighborsOf(cfg.StationNo).Count > 0)
+                {
+                    hasTopoLink = true;
+                }
+                else
+                {
+                    foreach (StationInput other in siblings)
+                    {
+                        if (topo.NeighborsOf(other.Config.StationNo).Contains(cfg.StationNo, StringComparer.Ordinal))
+                        {
+                            hasTopoLink = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            bool isSingleAdjacentOrigin = originCountByDevice.GetValueOrDefault(item.DeviceId) == 1
+                && siblings.Any(other =>
+                {
+                    int dx = Math.Abs(other.Config.LocationX);
+                    int dy = Math.Abs(other.Config.LocationY);
+                    int stepX = Math.Max(1, Math.Max(cfg.Width, other.Config.Width));
+                    int stepY = Math.Max(1, Math.Max(cfg.Height, other.Config.Height));
+                    return (dy == 0 && dx > 0 && dx <= stepX * 2)
+                        || (dx == 0 && dy > 0 && dy <= stepY * 2);
+                });
+
+            if (hasTopoLink || isSingleAdjacentOrigin)
+            {
+                promoted.Add(item);
+            }
+        }
+
+        if (promoted.Count > 0)
+        {
+            HashSet<string> promotedNos = [.. promoted.Select(static p => p.Config.StationNo)];
+            withoutCoords.RemoveAll(i => promotedNos.Contains(i.Config.StationNo));
+            withCoords.AddRange(promoted);
+        }
+    }
+
     private static List<TopologyNodeLayout> LayoutWithCoordinates(List<StationInput> items)
     {
         float minX = items.Min(static i => (float)i.Config.LocationX);
         float minY = items.Min(static i => (float)i.Config.LocationY);
 
-        // 若原始坐标单位偏小（如 1x1 网格坐标），按统一比例尺放大到可读像素尺寸。
-        float avgW = (float)items.Average(static i => Math.Max(1, i.Config.Width));
-        float avgH = (float)items.Average(static i => Math.Max(1, i.Config.Height));
-        float scaleX = avgW < 36f ? Math.Max(1f, 76f / Math.Max(1f, avgW)) : 1f;
-        float scaleY = avgH < 24f ? Math.Max(1f, 44f / Math.Max(1f, avgH)) : 1f;
-        float scale = Math.Min(Math.Max(scaleX, scaleY), 96f);
+        // 仅使用有效正宽高参与比例尺评估，避免零/负宽高把像素坐标极端拉伸。
+        List<int> positiveWidths = [.. items.Where(static i => i.Config.Width > 0).Select(static i => i.Config.Width)];
+        List<int> positiveHeights = [.. items.Where(static i => i.Config.Height > 0).Select(static i => i.Config.Height)];
+
+        float typicalGapX = ComputeMinPositiveGap(items.Select(static i => i.Config.LocationX));
+        float typicalGapY = ComputeMinPositiveGap(items.Select(static i => i.Config.LocationY));
+        float minPositiveGap = Math.Min(
+            typicalGapX > 0f ? typicalGapX : float.MaxValue,
+            typicalGapY > 0f ? typicalGapY : float.MaxValue);
+
+        bool looksLikePixelCoords = minPositiveGap is < float.MaxValue and >= 24f;
+        float fallbackRawW = positiveWidths.Count > 0
+            ? (float)positiveWidths.Average()
+            : (looksLikePixelCoords ? Math.Clamp(minPositiveGap * 0.8f, 24f, 84f) : 1f);
+        float fallbackRawH = positiveHeights.Count > 0
+            ? (float)positiveHeights.Average()
+            : (looksLikePixelCoords ? Math.Clamp(minPositiveGap * 0.6f, 20f, 44f) : 1f);
+
+        float scale;
+        if (looksLikePixelCoords)
+        {
+            scale = 1f;
+        }
+        else
+        {
+            float scaleX = fallbackRawW < 36f ? Math.Max(1f, 76f / Math.Max(1f, fallbackRawW)) : 1f;
+            float scaleY = fallbackRawH < 24f ? Math.Max(1f, 44f / Math.Max(1f, fallbackRawH)) : 1f;
+            scale = Math.Min(Math.Max(scaleX, scaleY), 96f);
+        }
 
         // 若同一坐标有重叠站台（如别名/多层提升机），做轻微右下错位确保可点击区分。
         Dictionary<(int X, int Y), int> overlapCount = [];
         List<TopologyNodeLayout> result = new(items.Count);
+
+        float maxAllowW = typicalGapX > 0f ? Math.Max(12f, (typicalGapX * scale) - 4f) : float.MaxValue;
+        float maxAllowH = typicalGapY > 0f ? Math.Max(12f, (typicalGapY * scale) - 4f) : float.MaxValue;
 
         foreach (StationInput item in items)
         {
@@ -236,12 +348,17 @@ public static class TopologyLayoutBuilder
 
             float x = CanvasPadding + ((cfg.LocationX - minX) * scale) + (dupIndex * 14f);
             float y = CanvasPadding + ((cfg.LocationY - minY) * scale) + (dupIndex * 14f);
-            float rawW = Math.Max(1f, cfg.Width) * scale;
-            float rawH = Math.Max(1f, cfg.Height) * scale;
 
-            // 留出 6px 间隙并保证最小可读尺寸。
-            float w = Math.Max(52f, rawW > 64f ? rawW - 6f : rawW);
-            float h = Math.Max(30f, rawH > 38f ? rawH - 6f : rawH);
+            float unitW = cfg.Width > 0 ? cfg.Width : fallbackRawW;
+            float unitH = cfg.Height > 0 ? cfg.Height : fallbackRawH;
+            float rawW = unitW * scale;
+            float rawH = unitH * scale;
+
+            // 在保证可读的同时，不把紧凑像素坐标强撑到超过相邻节点间距而造成重叠。
+            float desiredW = rawW > 64f ? rawW - 6f : Math.Max(rawW, Math.Min(52f, maxAllowW));
+            float desiredH = rawH > 38f ? rawH - 6f : Math.Max(rawH, Math.Min(30f, maxAllowH));
+            float w = Math.Max(12f, Math.Min(desiredW, Math.Max(rawW, maxAllowW)));
+            float h = Math.Max(12f, Math.Min(desiredH, Math.Max(rawH, maxAllowH)));
 
             result.Add(new TopologyNodeLayout(
                 item.DeviceId,
@@ -257,6 +374,27 @@ public static class TopologyLayoutBuilder
         }
 
         return result;
+    }
+
+    private static float ComputeMinPositiveGap(IEnumerable<int> coords)
+    {
+        int[] sorted = [.. coords.Distinct().OrderBy(static v => v)];
+        if (sorted.Length < 2)
+        {
+            return 0f;
+        }
+
+        long minGap = long.MaxValue;
+        for (int i = 1; i < sorted.Length; i++)
+        {
+            long diff = (long)sorted[i] - sorted[i - 1];
+            if (diff > 0 && diff < minGap)
+            {
+                minGap = diff;
+            }
+        }
+
+        return minGap == long.MaxValue ? 0f : (float)Math.Min(minGap, 100000L);
     }
 
     private static List<TopologyNodeLayout> LayoutFallbackGrid(

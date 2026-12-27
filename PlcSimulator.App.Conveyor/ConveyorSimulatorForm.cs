@@ -55,6 +55,11 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
 
     protected override void RefreshSession()
     {
+        if (WindowState == FormWindowState.Minimized)
+        {
+            return;
+        }
+
         _pointView.RefreshDirty();
         IReadOnlyList<StationSnapshot> snapshots = Session.Host.Engine.Snapshots();
         _stateView.Update(snapshots);

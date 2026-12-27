@@ -188,6 +188,7 @@ public sealed class TopologyMapView : UserControl
     public void ApplyTheme()
     {
         UiTheme.Apply(this);
+        UiTheme.Apply(_nodeMenu);
         UiTheme.SectionTitle(_detailTitle);
         UiTheme.SectionTitle(_detailNeighborsTitle);
         UiTheme.MutedLabel(_detailMeta);
@@ -196,6 +197,16 @@ public sealed class TopologyMapView : UserControl
         _canvas.ApplyTheme();
         _zoomLabel.ForeColor = UiTheme.Colors.Muted;
         _infoLabel.ForeColor = !_highlight.IsEmpty ? UiTheme.Colors.Accent : UiTheme.Colors.Muted;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _nodeMenu.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 
     private void BuildToolbarAndLegend()
@@ -230,11 +241,11 @@ public sealed class TopologyMapView : UserControl
         _toolStrip.Items.Add(_infoLabel);
 
         _legendBar.AddChip("l_idle", "空闲", ChipToneKind.Neutral, clickable: false);
-        _legendBar.AddChip("l_loaded", "有货", ChipToneKind.Active, clickable: false);
+        _legendBar.AddChip("l_loaded", "有货 ●", ChipToneKind.Active, clickable: false);
         _legendBar.AddChip("l_exec", "动作中", ChipToneKind.Ready, clickable: false);
+        _legendBar.AddChip("l_trans", "在途 ⇄", ChipToneKind.Ready, clickable: false);
         _legendBar.AddChip("l_wait", "等下游", ChipToneKind.Warning, clickable: false);
-        _legendBar.AddChip("l_trans", "在途", ChipToneKind.Ready, clickable: false);
-        _legendBar.AddChip("l_manual", "手动 [M]", ChipToneKind.Warning, clickable: false);
+        _legendBar.AddChip("l_manual", "手动 [M/斜纹]", ChipToneKind.Warning, clickable: false);
         _legendBar.AddChip("l_fault", "故障", ChipToneKind.Error, clickable: false);
     }
 
@@ -359,12 +370,22 @@ public sealed class TopologyMapView : UserControl
         }
 
         string? selectedDevice = _deviceCombo.SelectedIndex > 0 ? _deviceCombo.SelectedItem?.ToString() : null;
+        if (!_highlight.IsEmpty
+            && selectedDevice is not null
+            && !string.IsNullOrWhiteSpace(_highlight.DeviceId)
+            && !string.Equals(_highlight.DeviceId, selectedDevice, StringComparison.OrdinalIgnoreCase))
+        {
+            _highlight = TopologyHighlightOverlay.Empty;
+            _clearHighlightButton.Enabled = false;
+        }
+
         IEnumerable<DeviceRuntime> devices = selectedDevice is null
             ? _host.Devices
             : _host.Devices.Where(d => string.Equals(d.Config.Id, selectedDevice, StringComparison.OrdinalIgnoreCase));
 
         _layout = TopologyLayoutBuilder.Build(devices);
         _canvas.SetLayout(_layout, fitToView: true);
+        _selectedNode = _canvas.SelectedStationNo is null ? null : _layout.FindNode(_canvas.SelectedStationNo);
         _canvas.SetHighlight(_highlight);
         _zoomLabel.Text = $"{Math.Round(_canvas.CurrentZoom * 100):F0}%";
         UpdateInfoLabel();

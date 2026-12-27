@@ -66,6 +66,11 @@ public sealed record TopologyHighlightOverlay(
     {
         ArgumentNullException.ThrowIfNull(report);
 
+        if (report.Outcome is PathDiagnosticOutcome.FromNotInConfig or PathDiagnosticOutcome.ToNotInConfig)
+        {
+            return Empty;
+        }
+
         List<string> expectedNodes = [];
         HashSet<TopologyEdgeKey> expectedEdges = [];
         HashSet<TopologyEdgeKey> brokenEdges = [];
@@ -116,16 +121,20 @@ public sealed record TopologyHighlightOverlay(
 
         if (report.Live is { } live)
         {
+            string startNode = report.Path.Count > 0 ? report.Path[0] : report.From;
             foreach (StationLiveNote station in live.Stations)
             {
-                if (station.Manual || station.NotAccepting)
+                bool isStart = string.Equals(station.StationNo, startNode, StringComparison.Ordinal);
+                if (station.Manual || (!isStart && station.NotAccepting))
                 {
                     blockedNodes.Add(station.StationNo);
                 }
             }
 
+            string terminalNode = report.Path.Count > 0 ? report.Path[^1] : report.To;
             if (!string.IsNullOrWhiteSpace(live.StopStationNo)
-                && !string.Equals(live.StopStationNo, report.To, StringComparison.Ordinal))
+                && !string.Equals(live.StopStationNo, report.To, StringComparison.Ordinal)
+                && !string.Equals(live.StopStationNo, terminalNode, StringComparison.Ordinal))
             {
                 blockedNodes.Add(live.StopStationNo);
             }

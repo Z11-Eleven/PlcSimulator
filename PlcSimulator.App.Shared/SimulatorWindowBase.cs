@@ -272,8 +272,22 @@ public abstract class SimulatorWindowBase : Form
         Controls.Add(_statusStrip);
     }
 
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (WindowState != FormWindowState.Minimized && IsHandleCreated && !IsDisposed)
+        {
+            OnUiTick(this, EventArgs.Empty);
+        }
+    }
+
     private void OnUiTick(object? sender, EventArgs e)
     {
+        if (WindowState == FormWindowState.Minimized)
+        {
+            return;
+        }
+
         try
         {
             PullFrameLog();

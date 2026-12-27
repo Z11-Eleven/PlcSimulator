@@ -29,6 +29,11 @@ public sealed class TopologyViewport
 
     public void SetTransform(float zoom, float offsetX, float offsetY)
     {
+        if (!float.IsFinite(zoom) || !float.IsFinite(offsetX) || !float.IsFinite(offsetY))
+        {
+            return;
+        }
+
         Zoom = Math.Clamp(zoom, MinZoom, MaxZoom);
         OffsetX = offsetX;
         OffsetY = offsetY;
@@ -36,6 +41,11 @@ public sealed class TopologyViewport
 
     public void PanBy(float deltaScreenX, float deltaScreenY)
     {
+        if (!float.IsFinite(deltaScreenX) || !float.IsFinite(deltaScreenY))
+        {
+            return;
+        }
+
         OffsetX += deltaScreenX;
         OffsetY += deltaScreenY;
     }
@@ -43,7 +53,10 @@ public sealed class TopologyViewport
     /// <summary>以屏幕坐标 (<paramref name="anchorScreenX"/>, <paramref name="anchorScreenY"/>) 为中心缩放。</summary>
     public bool ZoomAt(float anchorScreenX, float anchorScreenY, float factor)
     {
-        if (factor <= 0f || float.IsNaN(factor) || float.IsInfinity(factor))
+        if (factor <= 0f
+            || !float.IsFinite(factor)
+            || !float.IsFinite(anchorScreenX)
+            || !float.IsFinite(anchorScreenY))
         {
             return false;
         }
@@ -64,7 +77,17 @@ public sealed class TopologyViewport
     /// <summary>将指定世界区域居中并自适应缩放至当前视口内。</summary>
     public void FitBounds(TopologyRect worldBounds, float viewportWidth, float viewportHeight, float padding = 28f)
     {
-        if (viewportWidth <= 1f || viewportHeight <= 1f || worldBounds.Width <= 0.01f || worldBounds.Height <= 0.01f)
+        if (!float.IsFinite(viewportWidth)
+            || !float.IsFinite(viewportHeight)
+            || !float.IsFinite(padding)
+            || !float.IsFinite(worldBounds.X)
+            || !float.IsFinite(worldBounds.Y)
+            || !float.IsFinite(worldBounds.Width)
+            || !float.IsFinite(worldBounds.Height)
+            || viewportWidth <= 1f
+            || viewportHeight <= 1f
+            || worldBounds.Width <= 0.01f
+            || worldBounds.Height <= 0.01f)
         {
             Zoom = 1.0f;
             OffsetX = 0f;
@@ -76,10 +99,20 @@ public sealed class TopologyViewport
         float usableH = Math.Max(16f, viewportHeight - (padding * 2f));
 
         float fitZoom = Math.Min(usableW / worldBounds.Width, usableH / worldBounds.Height);
+        if (!float.IsFinite(fitZoom) || fitZoom <= 0f)
+        {
+            Zoom = 1.0f;
+            OffsetX = 0f;
+            OffsetY = 0f;
+            return;
+        }
+
         Zoom = Math.Clamp(fitZoom, MinZoom, MaxZoom);
 
-        OffsetX = (viewportWidth * 0.5f) - (worldBounds.CenterX * Zoom);
-        OffsetY = (viewportHeight * 0.5f) - (worldBounds.CenterY * Zoom);
+        float nextOffsetX = (viewportWidth * 0.5f) - (worldBounds.CenterX * Zoom);
+        float nextOffsetY = (viewportHeight * 0.5f) - (worldBounds.CenterY * Zoom);
+        OffsetX = float.IsFinite(nextOffsetX) ? nextOffsetX : 0f;
+        OffsetY = float.IsFinite(nextOffsetY) ? nextOffsetY : 0f;
     }
 
     /// <summary>根据屏幕像素坐标进行站台命中测试（后绘制节点优先，带小缩放容差）。</summary>

@@ -199,6 +199,7 @@ public sealed class PathDiagnosticView : UserControl
 
         IReadOnlyList<StationSnapshot> snapshots = _host.Engine.Snapshots();
         TopologyHighlightOverlay? bestOverlay = null;
+        int bestScore = -1;
 
         foreach (DeviceRuntime device in _host.Devices)
         {
@@ -216,11 +217,15 @@ public sealed class PathDiagnosticView : UserControl
             text.Append(report.ToText());
 
             TopologyHighlightOverlay overlay = TopologyHighlightOverlay.FromReport(report);
-            if (!overlay.IsEmpty
-                && (bestOverlay is null
-                    || report.Outcome == PathDiagnosticOutcome.Found
-                    || (bestOverlay.ExpectedPathEdges.Count == 0 && overlay.BrokenEdges.Count > 0)))
+            if (overlay.IsEmpty)
             {
+                continue;
+            }
+
+            int score = ScoreHighlightCandidate(device, from, to, report, overlay);
+            if (score > bestScore)
+            {
+                bestScore = score;
                 bestOverlay = overlay;
             }
         }
@@ -236,5 +241,29 @@ public sealed class PathDiagnosticView : UserControl
         _output.Text = text.ToString();
         _output.SelectionStart = 0;
         _output.ScrollToCaret();
+    }
+
+    private static int ScoreHighlightCandidate(
+        DeviceRuntime device,
+        string from,
+        string to,
+        PathDiagnosticReport report,
+        TopologyHighlightOverlay overlay)
+    {
+        bool hasFrom = device.Stations.Any(s => string.Equals(s.StationNo, from, StringComparison.Ordinal));
+        bool hasTo = device.Stations.Any(s => string.Equals(s.StationNo, to, StringComparison.Ordinal));
+        int matchBonus = (hasFrom ? 10 : 0) + (hasTo ? 10 : 0);
+
+        int outcomeScore = report.Outcome switch
+        {
+            PathDiagnosticOutcome.Found => 100,
+            PathDiagnosticOutcome.SameNode => 80,
+            PathDiagnosticOutcome.NoPath when overlay.BrokenEdges.Count > 0 => 60,
+            PathDiagnosticOutcome.NoPath => 40,
+            PathDiagnosticOutcome.FromNotInTopology or PathDiagnosticOutcome.ToNotInTopology => 20,
+            _ => 0,
+        };
+
+        return outcomeScore + matchBonus;
     }
 }

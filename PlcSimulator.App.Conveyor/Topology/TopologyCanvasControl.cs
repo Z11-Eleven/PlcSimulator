@@ -22,10 +22,12 @@ public sealed class TopologyCanvasControl : Control
 
     private string? _selectedStationNo;
     private string? _hoveredStationNo;
+    private string _lastToolTipText = string.Empty;
     private bool _showZones = true;
     private bool _fittedOnce;
 
     private bool _panning;
+    private bool _panDragged;
     private bool _pointerDownOnNode;
     private Point _pointerDownPoint;
     private Point _lastPanPoint;
@@ -77,9 +79,14 @@ public sealed class TopologyCanvasControl : Control
     {
         _layout = layout ?? TopologyLayoutModel.Empty;
         _hoveredStationNo = null;
+        _lastToolTipText = string.Empty;
+        _toolTip.Hide(this);
+
+        bool selectionCleared = false;
         if (_selectedStationNo is not null && _layout.FindNode(_selectedStationNo) is null)
         {
             _selectedStationNo = null;
+            selectionCleared = true;
         }
 
         _fittedOnce = false;
@@ -93,6 +100,11 @@ public sealed class TopologyCanvasControl : Control
         {
             Invalidate();
         }
+
+        if (selectionCleared)
+        {
+            NodeSelected?.Invoke(this, null);
+        }
     }
 
     public void UpdateSnapshots(IReadOnlyDictionary<string, StationSnapshot> snapshots)
@@ -100,6 +112,11 @@ public sealed class TopologyCanvasControl : Control
         _snapshots = snapshots;
         if (Visible)
         {
+            if (_hoveredStationNo is not null && !_panning)
+            {
+                UpdateHoverTooltip(_layout.FindNode(_hoveredStationNo));
+            }
+
             Invalidate();
         }
     }
@@ -288,6 +305,11 @@ public sealed class TopologyCanvasControl : Control
             int dy = e.Y - _lastPanPoint.Y;
             if (dx != 0 || dy != 0)
             {
+                if (Math.Abs(e.X - _pointerDownPoint.X) + Math.Abs(e.Y - _pointerDownPoint.Y) >= 4)
+                {
+                    _panDragged = true;
+                }
+
                 _lastPanPoint = e.Location;
                 _viewport.PanBy(dx, dy);
                 _renderer.InvalidateStaticLayer();
@@ -304,6 +326,7 @@ public sealed class TopologyCanvasControl : Control
             {
                 _pointerDownOnNode = false;
                 BeginPan(e.Location);
+                _panDragged = true;
                 return;
             }
         }
@@ -326,11 +349,12 @@ public sealed class TopologyCanvasControl : Control
 
         if (_panning)
         {
+            bool dragged = _panDragged;
             _panning = false;
+            _panDragged = false;
             Cursor = _hoveredStationNo is not null ? Cursors.Hand : Cursors.Default;
 
-            int moved = Math.Abs(e.X - _pointerDownPoint.X) + Math.Abs(e.Y - _pointerDownPoint.Y);
-            if (e.Button == MouseButtons.Left && moved < 5)
+            if (e.Button == MouseButtons.Left && !dragged)
             {
                 SelectStation(null, raiseEvent: true);
             }
@@ -365,8 +389,10 @@ public sealed class TopologyCanvasControl : Control
     private void BeginPan(Point point)
     {
         _panning = true;
+        _panDragged = false;
         _lastPanPoint = point;
         Cursor = Cursors.SizeAll;
+        _lastToolTipText = string.Empty;
         _toolTip.Hide(this);
     }
 
@@ -374,6 +400,7 @@ public sealed class TopologyCanvasControl : Control
     {
         if (node is null)
         {
+            _lastToolTipText = string.Empty;
             _toolTip.Hide(this);
             return;
         }
@@ -413,6 +440,11 @@ public sealed class TopologyCanvasControl : Control
             lines.Add($"共用物理站台：{node.PrimaryStationNo}");
         }
 
-        _toolTip.SetToolTip(this, string.Join(Environment.NewLine, lines));
+        string tipText = string.Join(Environment.NewLine, lines);
+        if (!string.Equals(tipText, _lastToolTipText, StringComparison.Ordinal))
+        {
+            _lastToolTipText = tipText;
+            _toolTip.SetToolTip(this, tipText);
+        }
     }
 }

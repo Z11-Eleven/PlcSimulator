@@ -134,6 +134,8 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
         }
     }
 
+    private const float SafeCoordLimit = 32000f;
+
     private static void DrawZones(Graphics g, TopologyViewport viewport, IReadOnlyList<TopologyZoneLayout> zones)
     {
         UiTheme.Palette p = UiTheme.Colors;
@@ -146,17 +148,16 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
         foreach (TopologyZoneLayout zone in zones)
         {
             TopologyRect s = viewport.WorldToScreen(zone.Bounds);
-            if (s.Width < 10f || s.Height < 10f)
+            if (s.Width < 10f || s.Height < 10f || !TryToSafeRectangle(s, out Rectangle rect))
             {
                 continue;
             }
 
-            Rectangle rect = Rectangle.Round(new RectangleF(s.X, s.Y, s.Width, s.Height));
             using GraphicsPath path = UiTheme.CreateRoundedRect(rect, 8);
             g.FillPath(fillBrush, path);
             g.DrawPath(borderPen, path);
 
-            if (s.Width >= 48f && s.Height >= 24f)
+            if (rect.Width >= 48 && rect.Height >= 24)
             {
                 Rectangle titleRect = new(rect.X + 8, rect.Y + 4, Math.Max(10, rect.Width - 16), 18);
                 TextRenderer.DrawText(
@@ -180,6 +181,14 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
         using var pen = new Pen(edgeColor, Math.Clamp(1.4f * viewport.Zoom, 1.0f, 2.2f));
         using var arrowBrush = new SolidBrush(edgeColor);
 
+        HashSet<(string From, string To)> edgeSet = new(edges.Count);
+        foreach (TopologyEdgeLayout e in edges)
+        {
+            edgeSet.Add((e.FromStationNo, e.ToStationNo));
+        }
+
+        float bidirectionalOffset = Math.Clamp(5.0f * viewport.Zoom, 3.0f, 8.0f);
+
         foreach (TopologyEdgeLayout edge in edges)
         {
             if (!nodeByNo.TryGetValue(edge.FromStationNo, out TopologyNodeLayout? from)
@@ -188,6 +197,7 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
                 continue;
             }
 
+            bool hasReverse = edgeSet.Contains((edge.ToStationNo, edge.FromStationNo));
             DrawDirectedSegment(
                 g,
                 viewport,
@@ -195,7 +205,8 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
                 to.Bounds,
                 pen,
                 arrowBrush,
-                arrowSize: Math.Clamp(6.5f * viewport.Zoom, 4.5f, 9f));
+                arrowSize: Math.Clamp(6.5f * viewport.Zoom, 4.5f, 9f),
+                lateralOffset: hasReverse ? bidirectionalOffset : 0f);
         }
     }
 
@@ -234,6 +245,7 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
                 DashStyle = DashStyle.Dash,
             };
             using var brush = new SolidBrush(errorColor);
+            using var crossPen = new Pen(errorColor, 2.2f);
 
             foreach (TopologyEdgeKey edge in highlight.BrokenEdges)
             {
@@ -247,9 +259,11 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
                     TopologyPoint p2 = viewport.WorldToScreen(new TopologyPoint(to.Bounds.CenterX, to.Bounds.CenterY));
                     float mx = (p1.X + p2.X) * 0.5f;
                     float my = (p1.Y + p2.Y) * 0.5f;
-                    using var crossPen = new Pen(errorColor, 2.2f);
-                    g.DrawLine(crossPen, mx - 5, my - 5, mx + 5, my + 5);
-                    g.DrawLine(crossPen, mx + 5, my - 5, mx - 5, my + 5);
+                    if (IsSafeCoord(mx) && IsSafeCoord(my))
+                    {
+                        g.DrawLine(crossPen, mx - 5, my - 5, mx + 5, my + 5);
+                        g.DrawLine(crossPen, mx + 5, my - 5, mx - 5, my + 5);
+                    }
                 }
             }
         }
@@ -260,11 +274,22 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
         UiTheme.Palette p = UiTheme.Colors;
         Rectangle viewRect = new(0, 0, state.SurfaceSize.Width, state.SurfaceSize.Height);
 
+        using var manualHatch = new HatchBrush(HatchStyle.LightUpwardDiagonal, Color.FromArgb(42, p.Warning.Fore), Color.Transparent);
+        using var warnOuterPen = new Pen(p.Warning.Fore, 2f);
+        using var accentDotBrush = new SolidBrush(p.Accent);
+        using var manualBadgeBrush = new SolidBrush(p.Warning.Fore);
+        using var fillBrush = new SolidBrush(p.Surface);
+        using var borderPen = new Pen(p.Line, 1.3f);
+
+        HashSet<string>? expectedSet = state.Highlight.ExpectedPathNodes.Count > 0
+            ? new HashSet<string>(state.Highlight.ExpectedPathNodes, StringComparer.Ordinal)
+            : null;
+
         foreach (TopologyNodeLayout node in state.Layout.Nodes)
         {
             TopologyRect s = state.Viewport.WorldToScreen(node.Bounds);
-            Rectangle rect = Rectangle.Round(new RectangleF(s.X, s.Y, Math.Max(4f, s.Width), Math.Max(4f, s.Height)));
-            if (!rect.IntersectsWith(viewRect))
+            TopologyRect clampedSize = new(s.X, s.Y, Math.Max(4f, s.Width), Math.Max(4f, s.Height));
+            if (!TryToSafeRectangle(clampedSize, out Rectangle rect) || !rect.IntersectsWith(viewRect))
             {
                 continue;
             }
@@ -277,17 +302,13 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
             int radius = Math.Clamp((int)Math.Round(Math.Min(rect.Width, rect.Height) * 0.18), 2, 8);
             using GraphicsPath path = UiTheme.CreateRoundedRect(rect, radius);
 
-            using (var fillBrush = new SolidBrush(fill))
-            {
-                g.FillPath(fillBrush, path);
-            }
+            fillBrush.Color = fill;
+            g.FillPath(fillBrush, path);
 
             // 手动模式附加浅斜纹纹理，方便色弱或远距识别。
             if (hasSnapshot && snap.Manual && rect.Width >= 14 && rect.Height >= 12)
             {
-                Color stripe = Color.FromArgb(42, p.Warning.Fore);
-                using var hatch = new HatchBrush(HatchStyle.LightUpwardDiagonal, stripe, Color.Transparent);
-                g.FillPath(hatch, path);
+                g.FillPath(manualHatch, path);
             }
 
             float borderWidth = 1.3f;
@@ -295,7 +316,7 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
             bool isHovered = string.Equals(node.StationNo, state.HoveredStationNo, StringComparison.Ordinal);
             bool isBroken = state.Highlight.BrokenNodes.Contains(node.StationNo);
             bool isBlocked = state.Highlight.BlockedNodes.Contains(node.StationNo);
-            bool isExpected = state.Highlight.ExpectedPathNodes.Contains(node.StationNo, StringComparer.Ordinal);
+            bool isExpected = expectedSet is not null && expectedSet.Contains(node.StationNo);
 
             if (isSelected)
             {
@@ -323,41 +344,33 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
                 borderWidth = 1.9f;
             }
 
-            using (var borderPen = new Pen(border, borderWidth))
-            {
-                if (isBroken)
-                {
-                    borderPen.DashStyle = DashStyle.Dash;
-                }
-
-                g.DrawPath(borderPen, path);
-            }
+            borderPen.Color = border;
+            borderPen.Width = borderWidth;
+            borderPen.DashStyle = isBroken ? DashStyle.Dash : DashStyle.Solid;
+            g.DrawPath(borderPen, path);
 
             // 堵塞点叠加外警告框；断裂点叠加红色外框。
             if (isBlocked && rect.Width >= 12)
             {
                 Rectangle outer = Rectangle.Inflate(rect, 3, 3);
-                using var warnPen = new Pen(p.Warning.Fore, 2f);
                 using GraphicsPath outerPath = UiTheme.CreateRoundedRect(outer, radius + 2);
-                g.DrawPath(warnPen, outerPath);
+                g.DrawPath(warnOuterPen, outerPath);
             }
 
             // 右上角有货托盘圆点或手动徽标
-            if (hasSnapshot && rect.Width >= 16 && rect.Height >= 14)
+            if (hasSnapshot && rect.Width >= 18 && rect.Height >= 14)
             {
                 if (snap.Loaded)
                 {
                     int dot = Math.Clamp(rect.Height / 5, 5, 9);
                     Rectangle dotRect = new(rect.Right - dot - 4, rect.Top + 4, dot, dot);
-                    using var dotBrush = new SolidBrush(p.Accent);
-                    g.FillEllipse(dotBrush, dotRect);
+                    g.FillEllipse(accentDotBrush, dotRect);
                 }
 
-                if (snap.Manual && rect.Width >= 28)
+                if (snap.Manual && rect.Width >= 32 && rect.Height >= 18)
                 {
                     Rectangle mRect = new(rect.Right - 16, rect.Bottom - 15, 13, 12);
-                    using var mBack = new SolidBrush(p.Warning.Fore);
-                    g.FillRectangle(mBack, mRect);
+                    g.FillRectangle(manualBadgeBrush, mRect);
                     TextRenderer.DrawText(
                         g,
                         "M",
@@ -368,10 +381,10 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
                 }
             }
 
-            // 站台号与第二行状态/任务摘要
-            if (rect.Width >= 26 && rect.Height >= 14)
+            // 站台号与第二行状态/任务摘要（600+ 节点缩小时跳过不可读小字以降低绘制开销）
+            if (rect.Width >= 34 && rect.Height >= 16)
             {
-                bool showSubLine = hasSnapshot && rect.Width >= 46 && rect.Height >= 28;
+                bool showSubLine = hasSnapshot && rect.Width >= 56 && rect.Height >= 32;
                 Rectangle titleRect = showSubLine
                     ? new Rectangle(rect.X + 3, rect.Y + 3, rect.Width - 6, rect.Height / 2)
                     : new Rectangle(rect.X + 2, rect.Y + 2, rect.Width - 4, rect.Height - 4);
@@ -379,7 +392,7 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
                 TextRenderer.DrawText(
                     g,
                     node.StationNo,
-                    rect.Width >= 60 ? UiTheme.UiFontBold : UiTheme.SmallFont,
+                    rect.Width >= 64 ? UiTheme.UiFontBold : UiTheme.SmallFont,
                     titleRect,
                     text,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -451,15 +464,21 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
         TopologyRect toWorld,
         Pen pen,
         Brush arrowBrush,
-        float arrowSize)
+        float arrowSize,
+        float lateralOffset = 0f)
     {
         TopologyPoint startCenter = viewport.WorldToScreen(new TopologyPoint(fromWorld.CenterX, fromWorld.CenterY));
         TopologyPoint endCenter = viewport.WorldToScreen(new TopologyPoint(toWorld.CenterX, toWorld.CenterY));
+        if (!IsSafeCoord(startCenter.X) || !IsSafeCoord(startCenter.Y)
+            || !IsSafeCoord(endCenter.X) || !IsSafeCoord(endCenter.Y))
+        {
+            return;
+        }
 
         float dx = endCenter.X - startCenter.X;
         float dy = endCenter.Y - startCenter.Y;
         float dist = MathF.Sqrt((dx * dx) + (dy * dy));
-        if (dist < 2f)
+        if (dist < 2f || !float.IsFinite(dist))
         {
             return;
         }
@@ -470,10 +489,24 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
         PointF pStart = ClipFromCenter(startCenter, fromScreen, dx, dy);
         PointF pEnd = ClipFromCenter(endCenter, toScreen, -dx, -dy);
 
+        if (lateralOffset != 0f)
+        {
+            float nx = -dy / dist;
+            float ny = dx / dist;
+            pStart = new PointF(pStart.X + (nx * lateralOffset), pStart.Y + (ny * lateralOffset));
+            pEnd = new PointF(pEnd.X + (nx * lateralOffset), pEnd.Y + (ny * lateralOffset));
+        }
+
+        if (!IsSafeCoord(pStart.X) || !IsSafeCoord(pStart.Y)
+            || !IsSafeCoord(pEnd.X) || !IsSafeCoord(pEnd.Y))
+        {
+            return;
+        }
+
         float segDx = pEnd.X - pStart.X;
         float segDy = pEnd.Y - pStart.Y;
         float segDist = MathF.Sqrt((segDx * segDx) + (segDy * segDy));
-        if (segDist < 4f)
+        if (segDist < 4f || !float.IsFinite(segDist))
         {
             return;
         }
@@ -491,6 +524,31 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
             tip.Y - (uy * arrowSize) - (ux * arrowSize * 0.45f));
 
         g.FillPolygon(arrowBrush, [tip, left, right]);
+    }
+
+    private static bool IsSafeCoord(float value)
+        => float.IsFinite(value) && value is >= -SafeCoordLimit and <= SafeCoordLimit;
+
+    private static bool TryToSafeRectangle(TopologyRect s, out Rectangle rect)
+    {
+        if (!float.IsFinite(s.X) || !float.IsFinite(s.Y) || !float.IsFinite(s.Width) || !float.IsFinite(s.Height))
+        {
+            rect = Rectangle.Empty;
+            return false;
+        }
+
+        float left = Math.Clamp(s.X, -SafeCoordLimit, SafeCoordLimit);
+        float top = Math.Clamp(s.Y, -SafeCoordLimit, SafeCoordLimit);
+        float right = Math.Clamp(s.Right, -SafeCoordLimit, SafeCoordLimit);
+        float bottom = Math.Clamp(s.Bottom, -SafeCoordLimit, SafeCoordLimit);
+        if (right <= left || bottom <= top)
+        {
+            rect = Rectangle.Empty;
+            return false;
+        }
+
+        rect = Rectangle.Round(new RectangleF(left, top, right - left, bottom - top));
+        return rect.Width > 0 && rect.Height > 0;
     }
 
     private static PointF ClipFromCenter(TopologyPoint center, TopologyRect box, float dx, float dy)
