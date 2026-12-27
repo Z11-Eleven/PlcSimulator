@@ -1,6 +1,8 @@
 using PlcSimulator.Core.ByteOrder;
 using PlcSimulator.Core.Configuration;
+using PlcSimulator.Core.Faults;
 using PlcSimulator.Core.Protocols;
+using PlcSimulator.Core.Timing;
 using PlcSimulator.Devices.Srm;
 using PlcSimulator.Devices.Stations;
 
@@ -324,5 +326,272 @@ public class StationCargoAndSrmAlarmTests
         Assert.NotEmpty(error);
         Assert.Equal(string.Empty, machine.Snapshot().TaskDisplay);
         Assert.Equal(0, machine.Station.ReadOutgoingU16("tasknum"));
+    }
+
+    [Fact]
+    public void Catl_StaysInDoneUntilAckCleared_AndDestinationDoesNotGhostReExecute()
+    {
+        // BUG-B-01 & BUG-B-04
+        var config = new DeviceConfig
+        {
+            Id = "cv-catl-done",
+            Name = "CATL握手测试线",
+            Ip = "127.0.0.1",
+            Port = 502,
+            Protocol = "Modbus",
+            ProtocolType = CatlProtocol.ProtocolName,
+            Blocks = [new RegisterBlockConfig { BaseByteOffset = 0, LengthBytes = 128 }],
+            Stations =
+            [
+                new StationConfig
+                {
+                    StationNo = "1001",
+                    Name = "1001",
+                    ByteOffset = 0,
+                    LengthBytes = 38,
+                    Simulation = new SimulationConfig { ActionDelayMs = 40, TransferDelayMs = 40, JitterMs = 0, ClearTimeoutMs = 5000 },
+                },
+                new StationConfig
+                {
+                    StationNo = "1002",
+                    Name = "1002",
+                    ByteOffset = 38,
+                    LengthBytes = 38,
+                    Simulation = new SimulationConfig { ActionDelayMs = 40, TransferDelayMs = 40, JitterMs = 0, ClearTimeoutMs = 5000 },
+                },
+            ],
+        };
+
+        var runtime = new DeviceRuntime(config, BuiltInProtocols.Catl, ByteOrderPolicy.Identity, ByteOrderPolicy.Identity);
+        StationInitializer.Apply(runtime);
+
+        var machines = new Dictionary<string, ConveyorStationMachine>(StringComparer.Ordinal);
+        foreach (StationRuntime st in runtime.PhysicalStations)
+        {
+            machines[st.StationNo] = new ConveyorStationMachine(
+                st,
+                stationLookup: no => machines.GetValueOrDefault(no),
+                randomSeed: 1);
+        }
+
+        ConveyorStationMachine src = machines["1001"];
+        ConveyorStationMachine dst = machines["1002"];
+
+        Assert.True(src.TryInjectCargo("CATL-ACK-01", 1, "6001", "1002", out string err), err);
+
+        for (int i = 0; i < 12; i++)
+        {
+            src.Tick(TimeSpan.FromMilliseconds(30));
+            dst.Tick(TimeSpan.FromMilliseconds(30));
+        }
+
+        // BUG-B-01：未写入 ack=0 前，起点必须稳定停留在 Done 态且 ack==1
+        Assert.Equal(StationState.Done, src.State);
+        Assert.True(src.Station.TryReadInt64("read", "ack", out long ackVal, allowFallback: false));
+        Assert.Equal(1, ackVal);
+
+        // BUG-B-04：终点站台到货后跨多拍保持 Loaded，不因 read.fault@5(=1) 幽灵二次执行
+        Assert.Equal(StationState.Loaded, dst.State);
+        for (int i = 0; i < 10; i++)
+        {
+            dst.Tick(TimeSpan.FromMilliseconds(30));
+            Assert.Equal(StationState.Loaded, dst.State);
+        }
+
+        // 外部 WCS 写 ack=0 后，起点正常回到 Idle
+        Assert.True(src.Station.TryWriteOutgoingInt64("ack", 0));
+        src.Tick(TimeSpan.FromMilliseconds(30));
+        Assert.Equal(StationState.Idle, src.State);
+    }
+
+    [Fact]
+    public void Catl_HeartbeatStopFault_StaysInDoneAndTriggersTimeout()
+    {
+        // BUG-B-02
+        var faultConfig = new FaultInjectionConfig
+        {
+            Enabled = true,
+            Rules =
+            [
+                new FaultRuleConfig
+                {
+                    Name = "suppress-catl-ack",
+                    Enabled = true,
+                    Effect = "HeartbeatStop",
+                    StationNo = "1001",
+                },
+            ],
+        };
+        var injector = new ConfiguredFaultInjector(faultConfig);
+
+        var config = new DeviceConfig
+        {
+            Id = "cv-catl-hs",
+            Name = "CATL心跳抑制线",
+            Ip = "127.0.0.1",
+            Port = 502,
+            Protocol = "Modbus",
+            ProtocolType = CatlProtocol.ProtocolName,
+            Blocks = [new RegisterBlockConfig { BaseByteOffset = 0, LengthBytes = 128 }],
+            Stations =
+            [
+                new StationConfig
+                {
+                    StationNo = "1001",
+                    Name = "1001",
+                    ByteOffset = 0,
+                    LengthBytes = 38,
+                    Simulation = new SimulationConfig { ActionDelayMs = 40, TransferDelayMs = 40, JitterMs = 0, ClearTimeoutMs = 150 },
+                },
+                new StationConfig
+                {
+                    StationNo = "1002",
+                    Name = "1002",
+                    ByteOffset = 38,
+                    LengthBytes = 38,
+                    Simulation = new SimulationConfig { ActionDelayMs = 40, TransferDelayMs = 40, JitterMs = 0 },
+                },
+            ],
+        };
+
+        var runtime = new DeviceRuntime(config, BuiltInProtocols.Catl, ByteOrderPolicy.Identity, ByteOrderPolicy.Identity);
+        StationInitializer.Apply(runtime);
+
+        var machines = new Dictionary<string, ConveyorStationMachine>(StringComparer.Ordinal);
+        foreach (StationRuntime st in runtime.PhysicalStations)
+        {
+            machines[st.StationNo] = new ConveyorStationMachine(
+                st,
+                randomSeed: 1,
+                faultInjector: injector,
+                stationLookup: no => machines.GetValueOrDefault(no));
+        }
+
+        ConveyorStationMachine src = machines["1001"];
+        ConveyorStationMachine dst = machines["1002"];
+        bool timedOut = false;
+        src.ClearTimedOut += (_, _) => timedOut = true;
+
+        Assert.True(src.TryInjectCargo("CATL-HS-01", 1, "6002", "1002", out string err), err);
+
+        for (int i = 0; i < 15; i++)
+        {
+            src.Tick(TimeSpan.FromMilliseconds(30));
+            dst.Tick(TimeSpan.FromMilliseconds(30));
+        }
+
+        Assert.Equal(StationState.Done, src.State);
+        Assert.True(timedOut);
+    }
+
+    [Fact]
+    public void SrmMachine_FireAlarmRejectsCommands_AndHugeDelayOverrideDoesNotOverflow()
+    {
+        // BUG-B-03 & BUG-B-05
+        var timing = new SimulationTimingController();
+        timing.SetDelayOverrides(new SimulationDelayOverrides(
+            ActionDelayMs: int.MaxValue,
+            TransferDelayMs: int.MaxValue,
+            TravelDelayMs: int.MaxValue,
+            JitterMs: int.MaxValue));
+
+        SimulationDelayOverrides normalized = timing.Snapshot().DelayOverrides;
+        Assert.Equal(SimulationTimingController.MaxDelayMs, normalized.ActionDelayMs);
+        Assert.Equal(SimulationTimingController.MaxDelayMs, normalized.TravelDelayMs);
+
+        SrmDeviceRuntime runtime = SrmFixtures.CreateRuntime();
+        var machine = new SrmMachine(runtime, randomSeed: 1, timing: timing);
+
+        // 火警下拒绝动作指令
+        machine.FireAlarm = true;
+        machine.SubmitCommand(SrmFixtures.Command(SrmCommandType.GetC, taskNum: 101));
+        machine.Tick(TimeSpan.FromMilliseconds(50));
+        Assert.Equal(SrmForkState.Idle, machine.Snapshot().Forks[0].State);
+
+        // 清除火警后下发指令：极大延时覆写不会整型溢出导致 1 tick 瞬完
+        machine.FireAlarm = false;
+        machine.SubmitCommand(SrmFixtures.Command(SrmCommandType.GetC, taskNum: 102));
+        machine.Tick(TimeSpan.FromMilliseconds(100));
+        Assert.Equal(SrmForkState.PickLocating, machine.Snapshot().Forks[0].State);
+    }
+
+    [Fact]
+    public void StationLevelS7_Reset_ClearsWriteSpaceTaskNumAndPreventsAutoRerun()
+    {
+        // BUG-B-06
+        var config = new DeviceConfig
+        {
+            Id = "cv-s7-station",
+            Name = "站台级S7线",
+            Ip = "127.0.0.1",
+            Port = 102,
+            Protocol = "S7",
+            ProtocolType = CatlProtocol.ProtocolName,
+            S7 = new S7OptionsConfig { Port = 102 },
+            Blocks = [new RegisterBlockConfig { BaseByteOffset = 0, LengthBytes = 128 }],
+            Stations =
+            [
+                new StationConfig
+                {
+                    StationNo = "1001",
+                    Name = "1001",
+                    ByteOffset = 0,
+                    WriteByteOffset = 0,
+                    LengthBytes = 38,
+                    S7 = new ConveyorS7StationConfig
+                    {
+                        Read = new S7DbRegionConfig { DbNumber = 50, ByteOffset = 0 },
+                        Write = new S7DbRegionConfig { DbNumber = 51, ByteOffset = 0 },
+                        WriteLength = 34,
+                        Alarm = new S7DbRegionConfig { DbNumber = 71, ByteOffset = 0 },
+                        AlarmLength = 4,
+                    },
+                    Simulation = new SimulationConfig { ActionDelayMs = 40, TransferDelayMs = 40, JitterMs = 0 },
+                },
+                new StationConfig
+                {
+                    StationNo = "1002",
+                    Name = "1002",
+                    ByteOffset = 38,
+                    WriteByteOffset = 34,
+                    LengthBytes = 38,
+                    S7 = new ConveyorS7StationConfig
+                    {
+                        Read = new S7DbRegionConfig { DbNumber = 50, ByteOffset = 38 },
+                        Write = new S7DbRegionConfig { DbNumber = 51, ByteOffset = 34 },
+                        WriteLength = 34,
+                        Alarm = new S7DbRegionConfig { DbNumber = 71, ByteOffset = 4 },
+                        AlarmLength = 4,
+                    },
+                    Simulation = new SimulationConfig { ActionDelayMs = 40, TransferDelayMs = 40, JitterMs = 0 },
+                },
+            ],
+        };
+
+        var runtime = new DeviceRuntime(config, BuiltInProtocols.Catl, ByteOrderPolicy.Identity, ByteOrderPolicy.Identity);
+        StationInitializer.Apply(runtime);
+
+        var machines = new Dictionary<string, ConveyorStationMachine>(StringComparer.Ordinal);
+        foreach (StationRuntime st in runtime.PhysicalStations)
+        {
+            machines[st.StationNo] = new ConveyorStationMachine(st, stationLookup: no => machines.GetValueOrDefault(no), randomSeed: 1);
+        }
+
+        ConveyorStationMachine src = machines["1001"];
+        Assert.True(src.TryInjectCargo("S7-RST-01", 1, "8888", "1002", out string err), err);
+        Assert.Equal(1, src.Station.ReadS7Command());
+
+        // 复位后，WriteSpace 中 tasknum 与 S7Command 必须归零，再置有货不会自动重跑旧任务
+        src.Reset();
+        Assert.Equal(0, src.Station.ReadS7Command());
+        Assert.Equal(string.Empty, src.Station.ReadIncomingCode("tasknum") == "0" ? string.Empty : src.Station.ReadIncomingCode("tasknum"));
+
+        src.SetLoaded(true);
+        for (int i = 0; i < 6; i++)
+        {
+            src.Tick(TimeSpan.FromMilliseconds(30));
+        }
+
+        Assert.Equal(StationState.Loaded, src.State);
     }
 }

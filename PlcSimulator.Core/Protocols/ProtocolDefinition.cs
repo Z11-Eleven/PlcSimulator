@@ -476,7 +476,6 @@ public sealed class ProtocolDefinition
 
         if (Areas.TryGetValue(area, out ProtocolAreaConfig? areaConfig)
             && !string.IsNullOrWhiteSpace(areaConfig.SharedWith)
-            && GetFields(area).Count == 0
             && TryGetField(areaConfig.SharedWith, fieldName, out field))
         {
             resolvedArea = areaConfig.SharedWith;

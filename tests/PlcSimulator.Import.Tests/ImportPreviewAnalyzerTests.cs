@@ -189,4 +189,29 @@ public class ImportPreviewAnalyzerTests
         Assert.False(result.Succeeded);
         Assert.Contains(result.Errors, e => e.Contains("1002", StringComparison.Ordinal) && e.Contains("四个", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void ConveyorS7_MixedFourSegmentAndSingleSegmentRow_FailsEvenWhenReadDbNumberIsOne()
+    {
+        // NEW-P3-01：混合 1 行 4 段 + 1 行 1 段（无逗号）且显式 ReadDbNumber=1 仍强制报错不降级
+        const string mixedCsv = """
+            stationno,userid,objects,signaltype,value,belong,field1
+            1001,127.0.0.1,"50,51,56,71","30,28,16,12","0,0,0,0",1,1
+            1002,127.0.0.1,50,30,30,1,1
+            """;
+
+        ImportPreviewResult result = AnalyzeCsv(
+            mixedCsv,
+            new ImportOptions
+            {
+                DeviceKind = ImportDeviceKind.Conveyor,
+                ConveyorTransport = "S7",
+                ValueIsRegister = false,
+                S7Conveyor = new S7ConveyorOptionsConfig { Port = 102, ReadDbNumber = 1 },
+            },
+            localAddresses: new HashSet<IPAddress> { IPAddress.Loopback });
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Errors, e => e.Contains("1002", StringComparison.Ordinal) && e.Contains("四个", StringComparison.Ordinal));
+    }
 }

@@ -559,8 +559,32 @@ public sealed class SimulatorHost : IAsyncDisposable
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         };
         string outputJson = rootObject.ToJsonString(writeOptions) + Environment.NewLine;
+        string? directory = Path.GetDirectoryName(fullPath);
+        string tempPath = Path.Combine(
+            string.IsNullOrEmpty(directory) ? "." : directory,
+            $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
 
-        File.WriteAllText(fullPath, outputJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        try
+        {
+            File.WriteAllText(tempPath, outputJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tempPath, fullPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+            }
+
+            throw;
+        }
+
         _config.FaultInjection = snapshot;
 
         Log?.Invoke(

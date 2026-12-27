@@ -230,7 +230,17 @@ public sealed class SrmStateView : UserControl
             DataGridViewRow? first = _grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(static r => r.Visible);
             if (first is not null)
             {
-                _grid.FirstDisplayedScrollingRowIndex = first.Index;
+                if (_grid.DisplayedRowCount(true) > 0 && first.Index >= 0 && first.Index < _grid.RowCount)
+                {
+                    try
+                    {
+                        _grid.FirstDisplayedScrollingRowIndex = first.Index;
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }
+
                 _grid.CurrentCell = first.Cells[ColumnDevice];
             }
         }

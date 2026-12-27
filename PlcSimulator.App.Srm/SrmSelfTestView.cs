@@ -750,9 +750,12 @@ public sealed class SrmSelfTestView : UserControl
         _levelInput.Enabled = enableLocation;
         _depthInput.Enabled = enableLocation;
 
-        _sendSingleButton.Enabled = hasDevice;
+        _sendSingleButton.Enabled = hasDevice && !IsSelectedDeviceRunningCycle();
         _quickClearButton.Enabled = hasDevice;
     }
+
+    private bool IsSelectedDeviceRunningCycle()
+        => _activeCycle is not null && ReferenceEquals(_activeCycle.Machine, SelectedMachine);
 
     private void UpdateCycleInputStates()
     {
@@ -780,6 +783,7 @@ public sealed class SrmSelfTestView : UserControl
         _cycleAutoClearCheck.Enabled = editable;
         _startCycleButton.Enabled = hasDevice && !running;
         _stopCycleButton.Enabled = running;
+        _sendSingleButton.Enabled = hasDevice && !IsSelectedDeviceRunningCycle();
     }
 
     private void SendSingleCommand()
@@ -814,6 +818,18 @@ public sealed class SrmSelfTestView : UserControl
         if (machine.Manual)
         {
             ShowWarning($"堆垛机 {machine.DeviceId} 当前处于手动模式，请先恢复自动后再下发指令。");
+            return;
+        }
+
+        if (machine.FireAlarm)
+        {
+            ShowWarning($"堆垛机 {machine.DeviceId} 当前处于火警状态，请先清除火警后再下发指令。");
+            return;
+        }
+
+        if (IsSelectedDeviceRunningCycle())
+        {
+            ShowWarning($"堆垛机 {machine.DeviceId} 正在执行一键取放循环，请先停止循环再下发单步指令。");
             return;
         }
 
@@ -917,9 +933,10 @@ public sealed class SrmSelfTestView : UserControl
             return;
         }
 
-        if (machine.Faulted || machine.Manual)
+        if (machine.Faulted || machine.Manual || machine.FireAlarm)
         {
-            ShowWarning($"堆垛机 {machine.DeviceId} 当前处于{(machine.Faulted ? "故障" : "手动")}状态，无法启动取放循环。");
+            string reason = machine.Faulted ? "故障" : (machine.FireAlarm ? "火警" : "手动");
+            ShowWarning($"堆垛机 {machine.DeviceId} 当前处于{reason}状态，无法启动取放循环。");
             return;
         }
 
@@ -1004,6 +1021,12 @@ public sealed class SrmSelfTestView : UserControl
         if (machine.Manual)
         {
             CancelActiveCycle($"堆垛机 {machine.DeviceId} 切换为手动模式，循环中止");
+            return;
+        }
+
+        if (machine.FireAlarm)
+        {
+            CancelActiveCycle($"堆垛机 {machine.DeviceId} 触发火警状态，循环中止");
             return;
         }
 

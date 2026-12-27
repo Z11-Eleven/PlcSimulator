@@ -21,10 +21,26 @@ public static class StationInitializer
         InitialValuesConfig initial = station.Simulation.Initial;
         ConveyorSemanticsConfig sem = device.ProtocolDefinition.ConveyorSemantics ?? new ConveyorSemanticsConfig();
 
-        station.TryWriteOutgoingCode(sem.TaskNumField, initial.TaskNum == 0 ? string.Empty : initial.TaskNum.ToString());
+        // 先彻底清空 read 与 write 两侧任务字段（解决站台级 S7 复位后 WriteSpace.tasknum 残留重跑）。
+        station.ClearTaskFields();
+
+        if (initial.TaskNum != 0)
+        {
+            station.TryWriteOutgoingCode(sem.TaskNumField, initial.TaskNum.ToString());
+        }
+
         station.TryWriteOutgoingInt64(sem.GoodsTypeField, initial.GoodsType);
-        station.TryWriteOutgoingCode(sem.FromField, initial.FromStation == 0 ? string.Empty : initial.FromStation.ToString());
-        station.TryWriteOutgoingCode(sem.ToField, initial.ToStation == 0 ? string.Empty : initial.ToStation.ToString());
+
+        if (initial.FromStation != 0)
+        {
+            station.TryWriteOutgoingCode(sem.FromField, initial.FromStation.ToString());
+        }
+
+        if (initial.ToStation != 0)
+        {
+            station.TryWriteOutgoingCode(sem.ToField, initial.ToStation.ToString());
+        }
+
         station.TryWriteOutgoingText(sem.BarcodeField, initial.Barcode);
         station.TryWriteOutgoingInt64(sem.HandshakeField, initial.Heartbeat);
 

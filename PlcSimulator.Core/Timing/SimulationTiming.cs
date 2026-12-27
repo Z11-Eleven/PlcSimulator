@@ -36,10 +36,10 @@ public readonly record struct SimulationDelayOverrides(
 
     public SimulationDelayOverrides Normalize()
         => new(
-            ActionDelayMs.HasValue ? Math.Max(0, ActionDelayMs.Value) : null,
-            TransferDelayMs.HasValue ? Math.Max(0, TransferDelayMs.Value) : null,
-            TravelDelayMs.HasValue ? Math.Max(0, TravelDelayMs.Value) : null,
-            JitterMs.HasValue ? Math.Max(0, JitterMs.Value) : null);
+            ActionDelayMs.HasValue ? Math.Clamp(ActionDelayMs.Value, 0, SimulationTimingController.MaxDelayMs) : null,
+            TransferDelayMs.HasValue ? Math.Clamp(TransferDelayMs.Value, 0, SimulationTimingController.MaxDelayMs) : null,
+            TravelDelayMs.HasValue ? Math.Clamp(TravelDelayMs.Value, 0, SimulationTimingController.MaxDelayMs) : null,
+            JitterMs.HasValue ? Math.Clamp(JitterMs.Value, 0, SimulationTimingController.MaxDelayMs) : null);
 }
 
 /// <summary>配置中各延时参数的基准默认值摘要（供延时热调弹窗参考展示）。</summary>
@@ -69,6 +69,9 @@ public sealed class SimulationTimingController
 
     /// <summary>极速模式下非零延时的最小安全等效步长（ms）。</summary>
     public const int MinTurboDelayMs = 10;
+
+    /// <summary>单段延时允许的最大安全上限（ms，与 UI 弹窗一致，防 32 位整型溢出）。</summary>
+    public const int MaxDelayMs = 600_000;
 
     private readonly Lock _sync = new();
     private SimulationTimeScaleMode _scaleMode = SimulationTimeScaleMode.Normal;

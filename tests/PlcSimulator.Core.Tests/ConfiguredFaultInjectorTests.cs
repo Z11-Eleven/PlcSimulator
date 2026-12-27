@@ -61,6 +61,23 @@ public class ConfiguredFaultInjectorTests
     }
 
     [Fact]
+    public void Decide_InvalidRole_NeverMatchesReadOrWriteAndExposesInvalidSummary()
+    {
+        // IMP-B-03
+        ConfiguredFaultInjector injector = Injector(new FaultRuleConfig
+        {
+            Name = "非法角色值",
+            Effect = "SilentDrop",
+            Match = new FaultMatchConfig { Role = "InvalidRole" },
+        });
+
+        Assert.True(injector.Decide(Context(role: ConnectionRole.Read)).IsPass);
+        Assert.True(injector.Decide(Context(role: ConnectionRole.Write)).IsPass);
+        FaultRuleStatus status = Assert.Single(injector.Rules);
+        Assert.Contains("角色=无效(InvalidRole)", status.MatchSummary, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Decide_AddressRange_LimitsScope()
     {
         ConfiguredFaultInjector injector = Injector(new FaultRuleConfig

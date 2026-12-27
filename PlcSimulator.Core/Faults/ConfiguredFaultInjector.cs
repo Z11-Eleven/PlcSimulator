@@ -405,13 +405,24 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
         if (!string.IsNullOrWhiteSpace(match.Role))
         {
             string roleText = match.Role.Trim();
-            ConnectionRole role = roleText.Equals("W", StringComparison.OrdinalIgnoreCase)
-                || roleText.Equals("Write", StringComparison.OrdinalIgnoreCase)
-                ? ConnectionRole.Write
-                : ConnectionRole.Read;
-
-            predicates.Add(c => c.Role == role);
-            parts.Add($"角色={(role == ConnectionRole.Write ? "写" : "读")}");
+            if (roleText.Equals("W", StringComparison.OrdinalIgnoreCase)
+                || roleText.Equals("Write", StringComparison.OrdinalIgnoreCase))
+            {
+                predicates.Add(static c => c.Role == ConnectionRole.Write);
+                parts.Add("角色=写");
+            }
+            else if (roleText.Equals("R", StringComparison.OrdinalIgnoreCase)
+                || roleText.Equals("Read", StringComparison.OrdinalIgnoreCase))
+            {
+                predicates.Add(static c => c.Role == ConnectionRole.Read);
+                parts.Add("角色=读");
+            }
+            else
+            {
+                // 非法角色值不静默归为 Read，显式标记为永不匹配避免误伤读链路。
+                predicates.Add(static _ => false);
+                parts.Add($"角色=无效({roleText})");
+            }
         }
 
         if (match.FunctionCodes.Count > 0)

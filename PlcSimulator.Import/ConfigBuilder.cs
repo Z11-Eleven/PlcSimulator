@@ -145,6 +145,30 @@ public static class ConfigBuilder
         int skippedNoStationNo = 0;
         Dictionary<string, int> skippedNonConveyor = new(StringComparer.OrdinalIgnoreCase);
 
+        // 预扫描全表是否存在任一有效 S7 输送机行包含逗号多段 DB（站台级四段 DB 特征）：
+        // 若存在，所有有效 S7 输送机行一律按站台级四段 DB 严格校验，严禁将缺段/单段行静默降级为设备级 DB。
+        bool tableHasStationMultiSegmentDb = s7 && table.Rows.Any(raw =>
+        {
+            if (raw.Length == 0 || raw.All(string.IsNullOrWhiteSpace))
+            {
+                return false;
+            }
+
+            if (TryGetNonConveyorKind(Normalize(ImportTable.Cell(raw, iEquipmentType)), Normalize(ImportTable.Cell(raw, iGroupName)), out _))
+            {
+                return false;
+            }
+
+            if (ImportTable.Cell(raw, iBelong) == "0" || string.IsNullOrWhiteSpace(ImportTable.Cell(raw, iStationNo)))
+            {
+                return false;
+            }
+
+            return ImportTable.Cell(raw, iObjects).Contains(',')
+                || ImportTable.Cell(raw, iValue).Contains(',')
+                || ImportTable.Cell(raw, iSignal).Contains(',');
+        });
+
         foreach (string[] raw in table.Rows)
         {
             if (raw.Length == 0 || raw.All(string.IsNullOrWhiteSpace))
@@ -177,7 +201,7 @@ public static class ConfigBuilder
             string objectsRaw = ImportTable.Cell(raw, iObjects);
             string valueRaw = ImportTable.Cell(raw, iValue);
             string signalRaw = ImportTable.Cell(raw, iSignal);
-            bool hasMultiSegmentDb = s7 && (objectsRaw.Contains(',') || valueRaw.Contains(',') || signalRaw.Contains(','));
+            bool hasMultiSegmentDb = s7 && (tableHasStationMultiSegmentDb || objectsRaw.Contains(',') || valueRaw.Contains(',') || signalRaw.Contains(','));
             bool hasStationS7Mapping = s7 && HasStationS7Tuple(objectsRaw) && HasStationS7Tuple(valueRaw) && HasStationS7Tuple(signalRaw);
             bool usesDefaultS7Conveyor = options.S7Conveyor.ReadDbNumber == 100
                 && options.S7Conveyor.WriteDbNumber is null

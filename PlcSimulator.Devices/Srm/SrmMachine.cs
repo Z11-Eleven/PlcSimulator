@@ -91,6 +91,7 @@ public sealed class SrmMachine : IDeviceMachine
             }
 
             _fireAlarm = value;
+            if (value) { CancelWaitingHandoffs(); }
             LastEvent = value ? "置火警" : "清火警";
             Publish();
         }
@@ -173,6 +174,12 @@ public sealed class SrmMachine : IDeviceMachine
         if (command.IsClear(_semantics))
         {
             ClearForks(command);
+            return;
+        }
+
+        if (_fireAlarm)
+        {
+            LastEvent = "堆垛机处于火警状态，已拒绝新动作指令";
             return;
         }
 
@@ -340,9 +347,9 @@ public sealed class SrmMachine : IDeviceMachine
         // 解析后的动作点为 1 时是货架，大于 1 才对应输送机站台；0 保留独立动作行为。
         if (!_options.Interaction.Enabled || fork.Target.ActionPoint <= 1
             || fork.State is not (SrmForkState.PickLocating or SrmForkState.PutLocating)) { return true; }
-        if (_manual || _faulted)
+        if (_manual || _faulted || _fireAlarm)
         {
-            LastEvent = $"货叉{fork.ForkNo} 等待交接：堆垛机处于手动或故障";
+            LastEvent = $"货叉{fork.ForkNo} 等待交接：堆垛机处于手动、故障或火警状态";
             return false;
         }
         List<string> allowed = fork.State == SrmForkState.PickLocating ? _options.PickStations : _options.PutStations;
@@ -400,13 +407,13 @@ public sealed class SrmMachine : IDeviceMachine
     {
         int travelMs = _timing.ResolveTravelDelayMs(_options.TravelDelayMs);
         int actionMs = _timing.ResolveActionDelayMs(_options.ActionDelayMs);
-        int baseMs = target == SrmForkState.MoveLocating
+        long baseMs = target == SrmForkState.MoveLocating
             ? travelMs
-            : travelMs + actionMs;
+            : (long)travelMs + actionMs;
 
         int jitterLimit = _timing.ResolveJitterMs(_options.JitterMs);
         int jitter = jitterLimit <= 0 ? 0 : Math.Clamp(sampledJitterMs, -jitterLimit, jitterLimit);
-        return Math.Max(0, baseMs + jitter);
+        return Math.Max(0L, baseMs + jitter);
     }
 
     private int NextJitter()

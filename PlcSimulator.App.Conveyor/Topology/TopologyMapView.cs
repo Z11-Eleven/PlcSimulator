@@ -1,4 +1,5 @@
 using PlcSimulator.App.Shared;
+using PlcSimulator.Core.Protocols;
 using PlcSimulator.Devices;
 using PlcSimulator.Devices.Stations;
 using PlcSimulator.Devices.Topology;
@@ -567,7 +568,21 @@ public sealed class TopologyMapView : UserControl
             .Distinct(StringComparer.Ordinal)
             .ToArray();
 
-        using var dialog = new CargoInjectDialog($"站台 {machine.Station.StationNo}", choices, machine.Snapshot().Barcode);
+        ProtocolDefinition protocol = machine.Station.Device.ProtocolDefinition;
+        ConveyorSemanticsConfig sem = protocol.ConveyorSemantics ?? new ConveyorSemanticsConfig();
+        bool taskNumRequiresInteger = !string.IsNullOrWhiteSpace(sem.TaskNumField)
+            && protocol.TryGetField("read", sem.TaskNumField, out ProtocolFieldConfig taskField)
+            && taskField.DataType is not FieldKind.Ascii and not FieldKind.Hex;
+        bool toStationRequiresInteger = !string.IsNullOrWhiteSpace(sem.ToField)
+            && protocol.TryGetField("read", sem.ToField, out ProtocolFieldConfig toField)
+            && toField.DataType is not FieldKind.Ascii and not FieldKind.Hex;
+
+        using var dialog = new CargoInjectDialog(
+            $"站台 {machine.Station.StationNo}",
+            choices,
+            machine.Snapshot().Barcode,
+            taskNumRequiresInteger,
+            toStationRequiresInteger);
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;
@@ -577,7 +592,24 @@ public sealed class TopologyMapView : UserControl
         long goodsType = dialog.GoodsType;
         string taskCode = dialog.TaskCode;
         string toStationNo = dialog.ToStationNo;
-        _host.Engine.Enqueue(() => machine.InjectCargo(barcode, goodsType, taskCode, toStationNo));
+        _host.Engine.Enqueue(() =>
+        {
+            if (!machine.TryInjectCargo(barcode, goodsType, taskCode, toStationNo, out string error)
+                && !IsDisposed
+                && IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke(() => MessageBox.Show(this, error, "无法上货", MessageBoxButtons.OK, MessageBoxIcon.Warning));
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        });
     }
 
     private sealed record NeighborItem(string StationNo, string Label)

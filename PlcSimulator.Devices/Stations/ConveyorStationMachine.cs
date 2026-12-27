@@ -49,6 +49,7 @@ public sealed class ConveyorStationMachine
     /// 标志保持为真——此时它表示「站上是别人送来的、等 WCS 处置的货」。
     /// </summary>
     private bool _cargoStays;
+    private bool _heartbeatSuppressed;
     private bool _awaitingSrmDispatch;
     private string _srmIncomingTask = string.Empty;
     private string _srmIncomingTarget = string.Empty;
@@ -239,6 +240,7 @@ public sealed class ConveyorStationMachine
         }
 
         _awaitingSrmDispatch = false;
+        _heartbeatSuppressed = false;
         _autoForward = false;
         _cargoStays = false;
         ClearCargo();
@@ -295,6 +297,7 @@ public sealed class ConveyorStationMachine
             && _station.Device.ProtocolDefinition.TryGetField("read", _semantics.ToField, out _);
 
         _awaitingSrmDispatch = false;
+        _heartbeatSuppressed = false;
         _autoForward = false;
         _cargoStays = false;
         ClearCargo();
@@ -531,8 +534,10 @@ public sealed class ConveyorStationMachine
     public void Reset()
     {
         _awaitingSrmDispatch = false;
+        _heartbeatSuppressed = false;
         StationInitializer.Apply(_station.Device, _station);
         _activeTaskCode = string.Empty;
+        _acceptedTargetNo = string.Empty;
         _clearWaitMs = 0;
         _autoForward = false;
         _cargoStays = false;
@@ -557,6 +562,7 @@ public sealed class ConveyorStationMachine
         string toStationNo)
     {
         _awaitingSrmDispatch = false;
+        _heartbeatSuppressed = false;
         _station.AcceptCargo(taskCode, barcode, goodsType, fromStationNo, toStationNo);
 
         _cargoTaskCode = NormalizeCode(taskCode);
@@ -629,7 +635,15 @@ public sealed class ConveyorStationMachine
 
         if (_cargoStays
             && string.Equals(taskCode, _cargoTaskCode, StringComparison.Ordinal)
-            && string.Equals(_cargoFinalTargetNo, incomingTo, StringComparison.Ordinal))
+            && (string.Equals(_cargoFinalTargetNo, incomingTo, StringComparison.Ordinal)
+                || IsStaticStatusOverlapTarget(incomingTo)))
+        {
+            return;
+        }
+
+        // CATL 等 write.to 与 read.fault 字节重叠协议：终点留盘后 read.fault 常态值 1 会让 write.to 读出 "1"，
+        // 严禁把未下发的静态状态字当成新目标触发幽灵二次执行。
+        if (_cargoStays && IsStaticStatusOverlapTarget(incomingTo) && _stationLookup?.Invoke(incomingTo) is null)
         {
             return;
         }
@@ -822,10 +836,12 @@ public sealed class ConveyorStationMachine
 
         if (_faultInjector.SuppressHeartbeat(_station.Device.Config.Id, _station.StationNo))
         {
+            _heartbeatSuppressed = true;
             Transition(StationState.Done, $"{reason}；心跳被故障注入抑制");
             return;
         }
 
+        _heartbeatSuppressed = false;
         long setValue = HandshakeSetValue;
         WriteHandshake(setValue);
         Transition(StationState.Done, $"{reason}；心跳已置 {setValue}，等待 WCS 清零");
@@ -856,23 +872,28 @@ public sealed class ConveyorStationMachine
 
     private void WaitForWcsClear(TimeSpan delta)
     {
-        long heartbeat = ReadHandshake();
-
-        if (heartbeat == (UsesStationS7AckHandshake ? 0 : HandshakeClearValue))
+        // 心跳被故障注入抑制时，协议中初始清零值（如 CATL 的 0）不是 WCS 写入的应答，
+        // 必须停留在 Done 态直到超时或人工复位。
+        if (!_heartbeatSuppressed)
         {
-            WriteHandshake(0);
-            _clearWaitMs = 0;
+            long heartbeat = ReadHandshake();
 
-            if (_cargoStays)
+            if (heartbeat == (UsesStationS7AckHandshake ? 0 : HandshakeClearValue))
             {
-                Transition(StationState.Loaded, "WCS 已清零，货物留在本站");
-            }
-            else
-            {
-                Transition(StationState.Idle, "WCS 已清零，站台复位");
-            }
+                WriteHandshake(0);
+                _clearWaitMs = 0;
 
-            return;
+                if (_cargoStays)
+                {
+                    Transition(StationState.Loaded, "WCS 已清零，货物留在本站");
+                }
+                else
+                {
+                    Transition(StationState.Idle, "WCS 已清零，站台复位");
+                }
+
+                return;
+            }
         }
 
         _clearWaitMs += (int)delta.TotalMilliseconds;
@@ -909,7 +930,32 @@ public sealed class ConveyorStationMachine
         int baseMs = _timing.ResolveActionDelayMs(_simulation.ActionDelayMs);
         int jitterLimit = _timing.ResolveJitterMs(_simulation.JitterMs);
         int jitter = jitterLimit <= 0 ? 0 : Math.Clamp(_actionJitterMs, -jitterLimit, jitterLimit);
-        return Math.Max(0, baseMs + jitter);
+        long total = (long)baseMs + jitter;
+        return (int)Math.Clamp(total, 0L, SimulationTimingController.MaxDelayMs);
+    }
+
+    private bool IsStaticStatusOverlapTarget(string incomingTo)
+    {
+        if (!HasStatusOverlappingWriteTo())
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(incomingTo))
+        {
+            return true;
+        }
+
+        if (_station.Device.ProtocolDefinition.TryGetField("read", _semantics.FaultField ?? string.Empty, out ProtocolFieldConfig faultField))
+        {
+            long normalFaultVal = faultField.FalseValue ?? 0;
+            if (normalFaultVal > 0 && string.Equals(incomingTo, normalFaultVal.ToString(), StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private int NextJitter()

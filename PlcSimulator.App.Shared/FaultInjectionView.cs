@@ -602,7 +602,7 @@ public sealed class FaultInjectionView : UserControl
             Notify(msg);
             MessageBox.Show(
                 FindForm(),
-                $"{msg}\n\n原配置文件中的其余字段与结构已完整保留，重新加载配置后会自动恢复当前规则。",
+                $"{msg}\n\n原配置文件中的其余字段与结构已完整保留（注：原文件中的 JSON 注释不会保留），重新加载配置后会自动恢复当前规则。",
                 "保存成功",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
