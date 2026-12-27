@@ -4,6 +4,7 @@ using PlcSimulator.App.Shared;
 using PlcSimulator.App.Shared.Help;
 using PlcSimulator.App.Shared.Protocols;
 using PlcSimulator.App.Srm;
+using PlcSimulator.App.Workbench;
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Protocols;
 using PlcSimulator.Hosting;
@@ -11,13 +12,13 @@ using PlcSimulator.Hosting;
 namespace PlcSimulator.App;
 
 /// <summary>
-/// 调试台主窗口——**只做会话总览**：列出已加载的配置与运行状态，支持双击/回车开窗与右键单项启停。
+/// 调试台主窗口——**只做会话总览**：列出已加载的配置与运行状态，支持双击/回车开窗、一键进入单工作台模式与右键单项启停。
 /// <para>
 /// 设备明细不在这一层：输送线的站台在「输送机模拟器」窗口的点位监视表里，
-/// 堆垛机在「堆垛机模拟器」窗口的面板里。两类功能各自成窗，互不参杂。
+/// 堆垛机在「堆垛机模拟器」窗口的面板里。两类功能各自成窗，亦可在统一单工作台中并排嵌入联调。
 /// </para>
 /// </summary>
-internal sealed class MainForm : Form
+internal sealed class MainForm : Form, IWorkbenchHost
 {
     private const int UiRefreshMs = 300;
 
@@ -38,7 +39,8 @@ internal sealed class MainForm : Form
     private readonly ToolStripButton _startAllButton = new("全部启动") { ToolTipText = "启动总览中所有尚未运行的配置" };
     private readonly ToolStripButton _stopAllButton = new("全部停止") { ToolTipText = "停止总览中所有运行中的配置" };
     private readonly ToolStripButton _openConfigButton = new("打开配置…") { ToolTipText = "加载一份新的 JSON 配置文件 (Ctrl+O)" };
-    private readonly ToolStripButton _openWindowButton = new("打开窗口") { ToolTipText = "打开或切到当前选中配置的模拟器窗口 (Enter)" };
+    private readonly ToolStripButton _openWindowButton = new("打开窗口") { ToolTipText = "以独立窗口打开或切到当前选中配置的模拟器 (Enter)" };
+    private readonly ToolStripButton _workbenchButton = new("工作台模式") { ToolTipText = "打开统一单工作台（左侧会话导航树 + 左右分屏对照 + 底部全局日志抽屉）" };
     private readonly ToolStripButton _closeConfigButton = new("关闭配置") { ToolTipText = "卸载当前选中的配置并停止其服务 (Delete)" };
     private readonly ToolStripButton _generateConfigButton = new("配置生成…") { ToolTipText = "从点位表/设备表生成模拟器 JSON 配置" };
     private readonly ToolStripButton _manageProtocolsButton = new("协议管理…") { ToolTipText = "浏览内置协议或可视化编辑自定义协议模板" };
@@ -56,6 +58,7 @@ internal sealed class MainForm : Form
 
     private readonly ContextMenuStrip _overviewMenu = new();
     private readonly ToolStripMenuItem _menuOpenWindow = new("打开窗口");
+    private readonly ToolStripMenuItem _menuOpenWorkbench = new("在工作台中打开");
     private readonly ToolStripMenuItem _menuToggleRun = new("启动");
     private readonly ToolStripMenuItem _menuReloadConfig = new("重新加载");
     private readonly ToolStripMenuItem _menuEditJson = new("打开 JSON 编辑");
@@ -71,6 +74,9 @@ internal sealed class MainForm : Form
 
     /// <summary>已经开出来的子窗口，按配置路径索引（不区分大小写，与判重口径一致）。</summary>
     private readonly Dictionary<string, SimulatorWindowBase> _windows = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>当前已打开的统一单工作台窗口（可随时与独立子窗口模式无缝切换）。</summary>
+    private WorkbenchForm? _workbench;
 
     private readonly List<SimulatorSession> _pendingPresent = [];
     /// <summary>新开窗口的层叠序号，让多个子窗口在屏幕上错开而不是完全重叠。</summary>
@@ -152,9 +158,15 @@ internal sealed class MainForm : Form
         {
             e.Cancel = true;
 
-            // 先显式关掉各个子窗口（只是收界面，不停服务），再统一停掉所有引擎——
+            // 先关闭统一单工作台与各个独立子窗口（只是收界面，不停服务），再统一停掉所有引擎——
             // 子窗口关闭不停服务，停引擎这件事只在这里做一次。不依赖「owner 关闭时
             // 连带关闭 owned form」与 e.Cancel 的隐晦交互。
+            if (_workbench is { IsDisposed: false })
+            {
+                _workbench.Close();
+                _workbench = null;
+            }
+
             foreach (SimulatorWindowBase window in _windows.Values.ToList())
             {
                 window.Close();
@@ -189,6 +201,17 @@ internal sealed class MainForm : Form
         base.OnFormClosed(e);
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _uiTimer.Dispose();
+            _overviewMenu.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
     private void BuildLayout()
     {
         BuildAppearanceMenu();
@@ -200,6 +223,7 @@ internal sealed class MainForm : Form
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_openConfigButton);
         _toolStrip.Items.Add(_openWindowButton);
+        _toolStrip.Items.Add(_workbenchButton);
         _toolStrip.Items.Add(_closeConfigButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_generateConfigButton);
@@ -217,6 +241,7 @@ internal sealed class MainForm : Form
         _stopAllButton.Click += OnStopAllClick;
         _openConfigButton.Click += OnOpenConfigClick;
         _openWindowButton.Click += OnOpenWindowClick;
+        _workbenchButton.Click += (_, _) => OpenWorkbench(SelectedSession());
         _closeConfigButton.Click += OnCloseConfigClick;
         _generateConfigButton.Click += OnGenerateConfigClick;
         _manageProtocolsButton.Click += OnManageProtocolsClick;
@@ -275,6 +300,7 @@ internal sealed class MainForm : Form
     {
         _menuOpenWindow.Font = UiTheme.UiFontBold;
         _menuOpenWindow.Click += OnOpenWindowClick;
+        _menuOpenWorkbench.Click += (_, _) => OpenWorkbench(SelectedSession());
         _menuToggleRun.Click += OnToggleSelectedSessionClick;
         _menuReloadConfig.Click += OnReloadSelectedSessionClick;
         _menuEditJson.Click += OnEditConfigJsonClick;
@@ -283,6 +309,7 @@ internal sealed class MainForm : Form
         _menuCloseConfig.Click += OnCloseConfigClick;
 
         _overviewMenu.Items.Add(_menuOpenWindow);
+        _overviewMenu.Items.Add(_menuOpenWorkbench);
         _overviewMenu.Items.Add(_menuToggleRun);
         _overviewMenu.Items.Add(_menuReloadConfig);
         _overviewMenu.Items.Add(new ToolStripSeparator());
@@ -458,23 +485,76 @@ internal sealed class MainForm : Form
             return;
         }
 
-        // 纯堆垛机开堆垛机窗口，其余（输送线、空配置）开输送机窗口——
-        // 空配置时那个窗口会带一条横幅说明。
-        SimulatorWindowBase window = session.Composition == DeviceComposition.SrmOnly
+        // 若该会话正嵌入在单工作台中，则平滑弹出为独立窗口而非重复建第二份视图。
+        if (_workbench is { IsDisposed: false })
+        {
+            _workbench.PopOutSession(session);
+            if (_windows.ContainsKey(session.Path))
+            {
+                return;
+            }
+        }
+
+        SimulatorWindowBase window = CreateSessionWindow(session);
+        AttachStandaloneWindow(session, window, NextWindowLocation());
+        SetStatus($"已打开：{session.DisplayName}（{session.DeviceSummary}）");
+    }
+
+    private void OpenWorkbench(SimulatorSession? focusSession)
+    {
+        if (_workbench is null || _workbench.IsDisposed)
+        {
+            _workbench = new WorkbenchForm(this);
+            _workbench.FormClosed += (_, _) => _workbench = null;
+            _workbench.Show();
+        }
+        else
+        {
+            if (_workbench.WindowState == FormWindowState.Minimized)
+            {
+                _workbench.WindowState = FormWindowState.Normal;
+            }
+
+            _workbench.SyncSessions();
+            _workbench.Activate();
+        }
+
+        if (focusSession is not null)
+        {
+            _workbench.OpenSessionInPrimary(focusSession);
+        }
+        else if (_configs.Count > 0)
+        {
+            _workbench.OpenSessionInPrimary(_configs[0]);
+        }
+
+        SetStatus("已进入单工作台模式（支持左右分屏对照与一键弹出独立窗口）");
+    }
+
+    private SimulatorWindowBase CreateSessionWindow(SimulatorSession session)
+        => session.Composition == DeviceComposition.SrmOnly
             ? new SrmSimulatorForm(session)
             : new ConveyorSimulatorForm(session);
 
-        window.FormClosed += (_, _) => OnSessionWindowClosed(session);
-
+    private void AttachStandaloneWindow(SimulatorSession session, SimulatorWindowBase window, Point? location)
+    {
+        window.FormClosed += OnStandaloneWindowClosed;
         _windows[session.Path] = window;
+        if (location is Point pt)
+        {
+            window.Location = pt;
+        }
 
-        // 不用 Show(this)：给了 owner 之后子窗口会**永远**浮在主窗口之上，
-        // 用户想让主窗口或别的窗口盖住它就做不到，开两个状态机时互相挡着。
-        // 落点在屏幕上依次错开，免得新窗口正好压在已有的那个上面。
-        window.Location = NextWindowLocation();
         window.Show();
+    }
 
-        SetStatus($"已打开：{session.DisplayName}（{session.DeviceSummary}）");
+    private void OnStandaloneWindowClosed(object? sender, FormClosedEventArgs e)
+    {
+        if (sender is SimulatorWindowBase window)
+        {
+            window.FormClosed -= OnStandaloneWindowClosed;
+            OnSessionWindowClosed(window.Session);
+        }
     }
 
     /// <summary>新窗口的落点：沿屏幕左上方向右下层叠错开。</summary>
@@ -542,11 +622,17 @@ internal sealed class MainForm : Form
         _overview.EndUpdate();
         RefreshOverview();
         ResizePathColumn();
+        _workbench?.SyncSessions();
     }
 
     /// <summary>只更新会变的列，不重建——重建会丢选中项。</summary>
     private void RefreshOverview()
     {
+        if (WindowState == FormWindowState.Minimized)
+        {
+            return;
+        }
+
         int totalConnections = 0;
 
         foreach (ListViewItem item in _overview.Items)
@@ -1314,5 +1400,209 @@ internal sealed class MainForm : Form
         {
             return null;
         }
+    }
+
+    // ---- IWorkbenchHost 实现 ----
+
+    IReadOnlyList<SimulatorSession> IWorkbenchHost.Sessions => _configs;
+
+    bool IWorkbenchHost.IsBusy => _busy;
+
+    SimulatorWindowBase IWorkbenchHost.CreateSessionWindow(SimulatorSession session)
+        => CreateSessionWindow(session);
+
+    SimulatorWindowBase? IWorkbenchHost.DetachStandaloneWindow(SimulatorSession session)
+    {
+        if (!_windows.Remove(session.Path, out SimulatorWindowBase? window))
+        {
+            return null;
+        }
+
+        window.FormClosed -= OnStandaloneWindowClosed;
+        return window;
+    }
+
+    void IWorkbenchHost.AttachPoppedOutWindow(SimulatorSession session, SimulatorWindowBase window)
+    {
+        window.FormClosed -= OnStandaloneWindowClosed;
+        window.FormClosed += OnStandaloneWindowClosed;
+        _windows[session.Path] = window;
+    }
+
+    void IWorkbenchHost.OpenStandaloneWindow(SimulatorSession session)
+        => OpenSessionWindow(session);
+
+    Point IWorkbenchHost.AllocateNextWindowLocation() => NextWindowLocation();
+
+    async Task IWorkbenchHost.ToggleSessionAsync(SimulatorSession session, IWin32Window owner, Action<string> report)
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        _busy = true;
+        try
+        {
+            await SessionCommands.ToggleAsync(session, owner, report).ConfigureAwait(true);
+            RefreshOverview();
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    async Task IWorkbenchHost.ReloadSessionAsync(SimulatorSession session, IWin32Window owner, Action<string> report)
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        _busy = true;
+        try
+        {
+            report($"正在重新加载：{session.DisplayName} …");
+            ReloadResult result = await session.ReloadAsync().ConfigureAwait(true);
+            RefreshOverview();
+
+            if (!result.Success)
+            {
+                MessageBox.Show(owner, result.Failure, "重新加载失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                report($"重新加载失败：{session.DisplayName}");
+                return;
+            }
+
+            report($"已重新加载：{session.DisplayName}");
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    async Task IWorkbenchHost.UnloadSessionAsync(SimulatorSession session, Action<string> report)
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        _busy = true;
+        try
+        {
+            if (_windows.TryGetValue(session.Path, out SimulatorWindowBase? window))
+            {
+                window.Close();
+            }
+
+            await session.DisposeAsync().ConfigureAwait(true);
+            _windows.Remove(session.Path);
+            _configs.Remove(session);
+            SaveOpenConfigs();
+            RebuildOverview();
+            report($"已卸载：{session.DisplayName}");
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    async Task IWorkbenchHost.StartAllAsync(IWin32Window owner, Action<string> report)
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        _busy = true;
+        try
+        {
+            foreach (SimulatorSession session in _configs.Where(static c => !c.IsRunning).ToList())
+            {
+                await SessionCommands.StartAsync(session, owner, report).ConfigureAwait(true);
+            }
+
+            RefreshOverview();
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    async Task IWorkbenchHost.StopAllAsync(Action<string> report)
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        _busy = true;
+        try
+        {
+            foreach (SimulatorSession session in _configs.Where(static c => c.IsRunning).ToList())
+            {
+                await SessionCommands.StopAsync(session, report).ConfigureAwait(true);
+            }
+
+            RefreshOverview();
+            report("已停止全部配置");
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    SimulatorSession? IWorkbenchHost.PromptOpenConfig(IWin32Window owner)
+    {
+        if (_busy)
+        {
+            return null;
+        }
+
+        using OpenFileDialog dialog = FileDialogs.Open(
+            "选择模拟器配置（可多份并存）",
+            "配置文件 (*.json)|*.json|所有文件 (*.*)|*.*");
+
+        string startFrom = _configs.FirstOrDefault()?.Path
+            ?? _settings.OpenConfigPaths.FirstOrDefault(SafeFileExists)
+            ?? Path.Combine("config", "simulator.json");
+
+        string? directory = TryGetExistingDirectory(startFrom);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            dialog.InitialDirectory = directory;
+        }
+
+        if (dialog.ShowDialog(owner) != DialogResult.OK)
+        {
+            return null;
+        }
+
+        if (!TryAddConfiguration(dialog.FileName, out SimulatorSession? added) || added is null)
+        {
+            return null;
+        }
+
+        SaveOpenConfigs();
+        RebuildOverview();
+        WarnIfUnbindableAddresses(added.Result.Config, added.DisplayName);
+        return added;
+    }
+
+    void IWorkbenchHost.SelectTheme(AppTheme theme) => SelectTheme(theme);
+
+    void IWorkbenchHost.ActivateOverview()
+    {
+        if (WindowState == FormWindowState.Minimized)
+        {
+            WindowState = FormWindowState.Normal;
+        }
+
+        Activate();
     }
 }

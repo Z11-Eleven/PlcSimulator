@@ -61,6 +61,9 @@ public abstract class SimulatorWindowBase : Form
     private bool _frameLogTabAdded;
     private DeviceComposition _lastComposition;
 
+    /// <summary>当前窗口是否处于单工作台嵌入态（非独立顶层窗口）。</summary>
+    public bool IsEmbedded { get; private set; }
+
     protected SimulatorWindowBase(SimulatorSession session)
     {
         ArgumentNullException.ThrowIfNull(session);
@@ -156,10 +159,46 @@ public abstract class SimulatorWindowBase : Form
         _uiTimer.Start();
     }
 
+    /// <summary>切换到工作台内嵌模式前调用：清除最小尺寸约束并设为非顶层无边框控件。</summary>
+    public void PrepareForEmbedding()
+    {
+        if (IsHandleCreated && TopLevel)
+        {
+            Hide();
+        }
+
+        IsEmbedded = true;
+        TopLevel = false;
+        FormBorderStyle = FormBorderStyle.None;
+        MinimumSize = Size.Empty;
+        Dock = DockStyle.Fill;
+    }
+
+    /// <summary>从工作台弹出为独立顶层窗口前调用（调用前须先从原父容器中移除）。</summary>
+    public void PrepareForPopOut(Point location)
+    {
+        if (Parent is not null)
+        {
+            Parent.Controls.Remove(this);
+        }
+
+        IsEmbedded = false;
+        Dock = DockStyle.None;
+        TopLevel = true;
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MinimumSize = new Size(920, 600);
+        Size = new Size(1240, 800);
+        StartPosition = FormStartPosition.Manual;
+        Location = location;
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        UiTheme.ApplyWindowChrome(this);
+        if (TopLevel)
+        {
+            UiTheme.ApplyWindowChrome(this);
+        }
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -275,15 +314,26 @@ public abstract class SimulatorWindowBase : Form
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        if (WindowState != FormWindowState.Minimized && IsHandleCreated && !IsDisposed)
+        if (!IsUiPausedForMinimize() && IsHandleCreated && !IsDisposed)
         {
             OnUiTick(this, EventArgs.Empty);
         }
     }
 
+    private bool IsUiPausedForMinimize()
+    {
+        if (TopLevel)
+        {
+            return WindowState == FormWindowState.Minimized;
+        }
+
+        Form? hostForm = FindForm();
+        return !Visible || (hostForm is not null && hostForm.WindowState == FormWindowState.Minimized);
+    }
+
     private void OnUiTick(object? sender, EventArgs e)
     {
-        if (WindowState == FormWindowState.Minimized)
+        if (IsUiPausedForMinimize())
         {
             return;
         }
