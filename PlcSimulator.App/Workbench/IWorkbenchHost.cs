@@ -40,4 +40,6 @@ internal interface IWorkbenchHost
     void SelectTheme(AppTheme theme);
 
     void ActivateOverview();
+
+    void OpenScenarioAndApiWindow();
 }

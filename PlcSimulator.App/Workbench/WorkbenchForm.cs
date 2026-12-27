@@ -23,6 +23,7 @@ internal sealed class WorkbenchForm : Form
     private readonly ToolStripButton _openConfigButton = new("打开配置…") { ToolTipText = "加载一份新的 JSON 配置文件 (Ctrl+O)" };
     private readonly ToolStripButton _splitCompareButton = new("左右分屏对照") { CheckOnClick = true, Checked = false, ToolTipText = "并排展示两份配置（如堆垛机 + 输送机同屏联调）" };
     private readonly ToolStripButton _drawerToggleButton = new("全局日志抽屉") { CheckOnClick = true, Checked = false, ToolTipText = "折叠或展开底部跨会话实时日志与摘要抽屉" };
+    private readonly ToolStripButton _scenarioApiButton = new("剧本 / HTTP API…") { ToolTipText = "打开轻量测试剧本引擎与可选本地回环 HTTP 控制 API" };
     private readonly ToolStripButton _overviewButton = new("总览窗口") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "切回会话总览窗口" };
     private readonly ToolStripDropDownButton _themeButton = new("外观") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "切换经典蓝 / 浅色绿 / 深色值守主题" };
     private readonly ToolStripButton _helpButton = new("帮助") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "打开帮助中心 (F1)" };
@@ -363,6 +364,7 @@ internal sealed class WorkbenchForm : Form
         _openConfigButton.Click += OnOpenConfigClick;
         _splitCompareButton.CheckedChanged += (_, _) => SetSplitCompareMode(_splitCompareButton.Checked);
         _drawerToggleButton.CheckedChanged += (_, _) => SetDrawerVisible(_drawerToggleButton.Checked);
+        _scenarioApiButton.Click += (_, _) => _host.OpenScenarioAndApiWindow();
         _overviewButton.Click += (_, _) => _host.ActivateOverview();
         _helpButton.Click += (_, _) => HelpCenter.Open(this, HelpTopic.QuickStart);
 
@@ -374,6 +376,7 @@ internal sealed class WorkbenchForm : Form
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_splitCompareButton);
         _toolStrip.Items.Add(_drawerToggleButton);
+        _toolStrip.Items.Add(_scenarioApiButton);
         _toolStrip.Items.Add(_helpButton);
         _toolStrip.Items.Add(_themeButton);
         _toolStrip.Items.Add(_overviewButton);

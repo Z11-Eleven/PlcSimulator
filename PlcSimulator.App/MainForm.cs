@@ -4,10 +4,12 @@ using PlcSimulator.App.Shared;
 using PlcSimulator.App.Shared.Help;
 using PlcSimulator.App.Shared.Protocols;
 using PlcSimulator.App.Srm;
+using PlcSimulator.App.Views;
 using PlcSimulator.App.Workbench;
 using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Protocols;
 using PlcSimulator.Hosting;
+using PlcSimulator.Hosting.ControlApi;
 
 namespace PlcSimulator.App;
 
@@ -44,6 +46,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
     private readonly ToolStripButton _closeConfigButton = new("关闭配置") { ToolTipText = "卸载当前选中的配置并停止其服务 (Delete)" };
     private readonly ToolStripButton _generateConfigButton = new("配置生成…") { ToolTipText = "从点位表/设备表生成模拟器 JSON 配置" };
     private readonly ToolStripButton _manageProtocolsButton = new("协议管理…") { ToolTipText = "浏览内置协议或可视化编辑自定义协议模板" };
+    private readonly ToolStripButton _scenarioApiButton = new("剧本 / HTTP API…") { ToolTipText = "打开轻量测试剧本引擎与可选本地回环 HTTP 控制 API" };
     private readonly ToolStripDropDownButton _settingsButton = new("设置") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "界面外观与偏好设置" };
     private readonly ToolStripDropDownButton _helpButton = new("帮助") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "使用帮助 (F1) 与上手示例" };
     private readonly ToolStripMenuItem _appearanceMenu = new("外观");
@@ -78,6 +81,12 @@ internal sealed class MainForm : Form, IWorkbenchHost
     /// <summary>当前已打开的统一单工作台窗口（可随时与独立子窗口模式无缝切换）。</summary>
     private WorkbenchForm? _workbench;
 
+    /// <summary>轻量剧本引擎与本地 HTTP 控制 API 窗口。</summary>
+    private ScenarioRunnerForm? _scenarioForm;
+
+    /// <summary>可选本地 HTTP 控制 API 服务（默认关闭，仅绑定 127.0.0.1 回环）。</summary>
+    private readonly LocalControlApiServer _controlApi;
+
     private readonly List<SimulatorSession> _pendingPresent = [];
     /// <summary>新开窗口的层叠序号，让多个子窗口在屏幕上错开而不是完全重叠。</summary>
     private int _windowCascade;
@@ -98,6 +107,9 @@ internal sealed class MainForm : Form, IWorkbenchHost
         AllowDrop = true;
 
         UiTheme.Select(UiTheme.ParseOrDefault(_settings.Theme));
+        _controlApi = new LocalControlApiServer(
+            () => [.. _configs.Select(static s => new ControlApiSessionBinding(s.DisplayName, s.Path, s.Host))],
+            new ControlApiOptions { Enabled = false, Port = ControlApiOptions.DefaultPort });
         BuildLayout();
         ApplyTheme();
         UiTheme.Changed += OnThemeChanged;
@@ -154,9 +166,20 @@ internal sealed class MainForm : Form, IWorkbenchHost
     {
         _uiTimer.Stop();
 
-        if (_configs.Count > 0)
+        if (_configs.Count > 0 || _controlApi.IsRunning)
         {
             e.Cancel = true;
+
+            if (_scenarioForm is { IsDisposed: false })
+            {
+                _scenarioForm.Close();
+                _scenarioForm = null;
+            }
+
+            if (_controlApi.IsRunning)
+            {
+                await _controlApi.DisposeAsync().ConfigureAwait(true);
+            }
 
             // 先关闭统一单工作台与各个独立子窗口（只是收界面，不停服务），再统一停掉所有引擎——
             // 子窗口关闭不停服务，停引擎这件事只在这里做一次。不依赖「owner 关闭时
@@ -228,6 +251,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_generateConfigButton);
         _toolStrip.Items.Add(_manageProtocolsButton);
+        _toolStrip.Items.Add(_scenarioApiButton);
         _toolStrip.Items.Add(_helpButton);
         _toolStrip.Items.Add(_settingsButton);
 
@@ -245,6 +269,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
         _closeConfigButton.Click += OnCloseConfigClick;
         _generateConfigButton.Click += OnGenerateConfigClick;
         _manageProtocolsButton.Click += OnManageProtocolsClick;
+        _scenarioApiButton.Click += (_, _) => OpenScenarioAndApiWindow();
 
         var headerBar = new Panel { Dock = DockStyle.Top, Height = 30, Padding = new Padding(2, 0, 2, 6) };
         _sectionTitleLabel.Dock = DockStyle.Left;
@@ -623,6 +648,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
         RefreshOverview();
         ResizePathColumn();
         _workbench?.SyncSessions();
+        _scenarioForm?.SyncSessions();
     }
 
     /// <summary>只更新会变的列，不重建——重建会丢选中项。</summary>
@@ -1604,5 +1630,27 @@ internal sealed class MainForm : Form, IWorkbenchHost
         }
 
         Activate();
+    }
+
+    void IWorkbenchHost.OpenScenarioAndApiWindow() => OpenScenarioAndApiWindow();
+
+    private void OpenScenarioAndApiWindow()
+    {
+        if (_scenarioForm is null || _scenarioForm.IsDisposed)
+        {
+            _scenarioForm = new ScenarioRunnerForm(() => _configs, _controlApi);
+            _scenarioForm.FormClosed += (_, _) => _scenarioForm = null;
+            _scenarioForm.Show();
+        }
+        else
+        {
+            if (_scenarioForm.WindowState == FormWindowState.Minimized)
+            {
+                _scenarioForm.WindowState = FormWindowState.Normal;
+            }
+
+            _scenarioForm.SyncSessions();
+            _scenarioForm.Activate();
+        }
     }
 }
