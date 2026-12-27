@@ -22,6 +22,8 @@ public sealed class SrmDeviceRuntime : ISocketDeviceSession, IS7DeviceSession
     private readonly bool[] _modbusReceived;
     private readonly int _socketPayloadOffset;
     private long _alarmRevision;
+    private long _cachedHasActiveAlarmRev = -1;
+    private bool _cachedHasActiveAlarms;
 
     private SrmDeviceRuntime(
         DeviceConfig config,
@@ -157,6 +159,35 @@ public sealed class SrmDeviceRuntime : ISocketDeviceSession, IS7DeviceSession
 
     /// <summary>报警位图单调递增版本号，供 UI 轻量检测变化而不与脏区队列争抢。</summary>
     public long AlarmRevision => Volatile.Read(ref _alarmRevision);
+
+    /// <summary>当前是否存在任意活跃报警位（按版本号缓存，高频刷新零分配）。</summary>
+    public bool HasActiveAlarms
+    {
+        get
+        {
+            long rev = AlarmRevision;
+            if (Volatile.Read(ref _cachedHasActiveAlarmRev) == rev)
+            {
+                return Volatile.Read(ref _cachedHasActiveAlarms);
+            }
+
+            Span<byte> buffer = AlarmAreaLength <= 256 ? stackalloc byte[AlarmAreaLength] : new byte[AlarmAreaLength];
+            Space.TryReadBytes(AlarmAreaBase, buffer);
+            bool any = false;
+            for (int i = 0; i < buffer.Length; i++)
+            {
+                if (buffer[i] != 0)
+                {
+                    any = true;
+                    break;
+                }
+            }
+
+            Volatile.Write(ref _cachedHasActiveAlarms, any);
+            Volatile.Write(ref _cachedHasActiveAlarmRev, rev);
+            return any;
+        }
+    }
 
     public static SrmDeviceRuntime Create(
         DeviceConfig config,

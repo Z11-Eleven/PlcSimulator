@@ -359,6 +359,47 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
         return TryWriteFieldText("read", field, value, out _);
     }
 
+    public bool TryWriteIncomingCode(string? fieldName, string code)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !Device.ProtocolDefinition.TryGetField("write", fieldName, out ProtocolFieldConfig field))
+        {
+            return false;
+        }
+
+        (DeviceRegisterSpace space, int baseOffset, ByteOrderPolicy policy) = ResolveSpace("write");
+        int spanLen = Math.Max(1, field.MaxEndByteOffset);
+        Span<byte> buffer = spanLen <= 512 ? stackalloc byte[spanLen] : new byte[spanLen];
+        space.TryReadBytes(baseOffset, buffer);
+        if (!FieldCodec.TryWriteCodeString(buffer, field, policy, code))
+        {
+            return false;
+        }
+
+        return WriteFieldBytesBack(space, baseOffset, field, buffer);
+    }
+
+    public bool TryWriteIncomingInt64(string? fieldName, long value)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+        {
+            return false;
+        }
+
+        return TryWriteInt64("write", fieldName, value, allowFallback: false);
+    }
+
+    public bool TryWriteIncomingText(string? fieldName, string value)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !Device.ProtocolDefinition.TryGetField("write", fieldName, out ProtocolFieldConfig field))
+        {
+            return false;
+        }
+
+        return TryWriteFieldText("write", field, value, out _);
+    }
+
     public bool WriteOutgoingFlag(string? fieldName, bool value)
     {
         if (string.IsNullOrWhiteSpace(fieldName)
@@ -534,6 +575,12 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
         Span<byte> bytes = stackalloc byte[2];
         Device.WriteSpace.TryReadBytes(WriteByteOffset + 2, bytes);
         return (ushort)((bytes[0] << 8) | bytes[1]);
+    }
+
+    public void WriteS7Command(ushort value)
+    {
+        Span<byte> bytes = [(byte)(value >> 8), (byte)(value & 0xFF)];
+        Device.WriteSpace.TryWriteBytes(WriteByteOffset + 2, bytes);
     }
 
     /// <summary>将客户端写字段投影到上报布局（站台级 S7 输送线），保留状态字及其他只读字段。</summary>

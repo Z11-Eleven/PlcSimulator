@@ -115,6 +115,18 @@ public static class ConfigLoader
                 errors.Add($"设备 {label} 的 ip \"{device.Ip}\" 不是合法地址。");
             }
 
+            if (!string.IsNullOrWhiteSpace(device.ReadByteOrderPolicy)
+                && !config.ByteOrder.Policies.ContainsKey(device.ReadByteOrderPolicy))
+            {
+                errors.Add($"设备 {label} 引用了未定义的读取字节序策略 \"{device.ReadByteOrderPolicy}\"。");
+            }
+
+            if (!string.IsNullOrWhiteSpace(device.SingleFieldWriteByteOrderPolicy)
+                && !config.ByteOrder.Policies.ContainsKey(device.SingleFieldWriteByteOrderPolicy))
+            {
+                errors.Add($"设备 {label} 引用了未定义的单字段写入字节序策略 \"{device.SingleFieldWriteByteOrderPolicy}\"。");
+            }
+
             if (!ProtocolCatalog.TryResolve(device.ProtocolType, config, configBaseDir, out ProtocolDefinition protocol))
             {
                 IReadOnlyList<ProtocolDefinition> available = ProtocolCatalog.ListAll(config: config, configBaseDir: configBaseDir);

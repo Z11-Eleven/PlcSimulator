@@ -164,4 +164,165 @@ public class StationCargoAndSrmAlarmTests
         Assert.Equal(runtime.AlarmAreaLength, runtime.ReadAreaBytes("alarm").Length);
         Assert.Empty(runtime.ReadAreaBytes("unknown"));
     }
+
+    [Fact]
+    public void SrmAlarmBitmap_HasActiveAlarms_TracksBitChangesWithoutAllocations()
+    {
+        SrmDeviceRuntime runtime = SrmFixtures.CreateRuntime();
+
+        Assert.False(runtime.HasActiveAlarms);
+        Assert.True(runtime.SetAlarmBit(5, 2, true));
+        Assert.True(runtime.HasActiveAlarms);
+        Assert.True(runtime.SetAlarmBit(5, 2, false));
+        Assert.False(runtime.HasActiveAlarms);
+        Assert.True(runtime.SetAlarmBit(99, 7, true));
+        Assert.True(runtime.HasActiveAlarms);
+        runtime.ClearAlarmBitmap();
+        Assert.False(runtime.HasActiveAlarms);
+    }
+
+    [Fact]
+    public void InjectCargo_CatlAsymmetricLayout_AdvancesAndDeliversToTargetStation()
+    {
+        var config = new DeviceConfig
+        {
+            Id = "cv-catl",
+            Name = "CATL测试线",
+            Ip = "127.0.0.1",
+            Port = 502,
+            Protocol = "Modbus",
+            ProtocolType = CatlProtocol.ProtocolName,
+            Blocks = [new RegisterBlockConfig { BaseByteOffset = 0, LengthBytes = 128 }],
+            Stations =
+            [
+                new StationConfig
+                {
+                    StationNo = "1001",
+                    Name = "1001",
+                    ByteOffset = 0,
+                    LengthBytes = 38,
+                    Simulation = new SimulationConfig { ActionDelayMs = 50, TransferDelayMs = 50, JitterMs = 0 },
+                },
+                new StationConfig
+                {
+                    StationNo = "1002",
+                    Name = "1002",
+                    ByteOffset = 38,
+                    LengthBytes = 38,
+                    Simulation = new SimulationConfig { ActionDelayMs = 50, TransferDelayMs = 50, JitterMs = 0 },
+                },
+            ],
+        };
+
+        var runtime = new DeviceRuntime(config, BuiltInProtocols.Catl, ByteOrderPolicy.Identity, ByteOrderPolicy.Identity);
+        StationInitializer.Apply(runtime);
+
+        var machines = new Dictionary<string, ConveyorStationMachine>(StringComparer.Ordinal);
+        foreach (StationRuntime st in runtime.PhysicalStations)
+        {
+            machines[st.StationNo] = new ConveyorStationMachine(
+                st,
+                stationLookup: no => machines.GetValueOrDefault(no),
+                randomSeed: 1);
+        }
+
+        ConveyorStationMachine src = machines["1001"];
+        ConveyorStationMachine dst = machines["1002"];
+
+        bool ok = src.TryInjectCargo("CATL-001", goodsType: 2, taskCode: "5001", toStationNo: "1002", out string err);
+        Assert.True(ok, err);
+        Assert.Equal(StationState.Loaded, src.State);
+
+        // 推进动作、在途与送达：不能因为 CATL read.fault@5 覆盖 write.to@4..5 而丢掉目标站台 1002
+        for (int i = 0; i < 8; i++)
+        {
+            src.Tick(TimeSpan.FromMilliseconds(30));
+            dst.Tick(TimeSpan.FromMilliseconds(30));
+        }
+
+        Assert.Equal(StationState.Loaded, dst.State);
+        Assert.Equal("CATL-001", dst.Snapshot().Barcode);
+        Assert.Equal("5001", dst.Snapshot().TaskDisplay);
+    }
+
+    [Fact]
+    public void InjectCargo_S7SeparateWriteDb_AdvancesAndDeliversToTargetStation()
+    {
+        var config = new DeviceConfig
+        {
+            Id = "cv-s7-sep",
+            Name = "S7分离DB线",
+            Ip = "127.0.0.1",
+            Port = 102,
+            Protocol = "S7",
+            ProtocolType = "NTI",
+            S7Conveyor = new S7ConveyorOptionsConfig
+            {
+                Port = 102,
+                ReadDbNumber = 100,
+                WriteDbNumber = 101,
+            },
+            Blocks = [new RegisterBlockConfig { BaseByteOffset = 0, LengthBytes = 128 }],
+            Stations =
+            [
+                new StationConfig
+                {
+                    StationNo = "2001",
+                    Name = "2001",
+                    ByteOffset = 0,
+                    LengthBytes = 30,
+                    Simulation = new SimulationConfig { ActionDelayMs = 50, TransferDelayMs = 50, JitterMs = 0 },
+                },
+                new StationConfig
+                {
+                    StationNo = "2002",
+                    Name = "2002",
+                    ByteOffset = 30,
+                    LengthBytes = 30,
+                    Simulation = new SimulationConfig { ActionDelayMs = 50, TransferDelayMs = 50, JitterMs = 0 },
+                },
+            ],
+        };
+
+        var runtime = new DeviceRuntime(config, BuiltInProtocols.Nti, ByteOrderPolicy.Identity, ByteOrderPolicy.Identity);
+        StationInitializer.Apply(runtime);
+
+        var machines = new Dictionary<string, ConveyorStationMachine>(StringComparer.Ordinal);
+        foreach (StationRuntime st in runtime.PhysicalStations)
+        {
+            machines[st.StationNo] = new ConveyorStationMachine(
+                st,
+                stationLookup: no => machines.GetValueOrDefault(no),
+                randomSeed: 1);
+        }
+
+        ConveyorStationMachine src = machines["2001"];
+        ConveyorStationMachine dst = machines["2002"];
+
+        bool ok = src.TryInjectCargo("S7-SEP-01", goodsType: 1, taskCode: "7007", toStationNo: "2002", out string err);
+        Assert.True(ok, err);
+
+        for (int i = 0; i < 8; i++)
+        {
+            src.Tick(TimeSpan.FromMilliseconds(30));
+            dst.Tick(TimeSpan.FromMilliseconds(30));
+        }
+
+        Assert.Equal(StationState.Loaded, dst.State);
+        Assert.Equal("S7-SEP-01", dst.Snapshot().Barcode);
+        Assert.Equal("7007", dst.Snapshot().TaskDisplay);
+    }
+
+    [Fact]
+    public void TryInjectCargo_NonNumericTaskCodeOnU16Protocol_FailsAndKeepsUiAndMemoryConsistent()
+    {
+        ConveyorStationMachine machine = CreateNtiMachine("9001");
+
+        bool ok = machine.TryInjectCargo("PLT-001", goodsType: 1, taskCode: "ABC-NOT-NUM", toStationNo: "9002", out string error);
+
+        Assert.False(ok);
+        Assert.NotEmpty(error);
+        Assert.Equal(string.Empty, machine.Snapshot().TaskDisplay);
+        Assert.Equal(0, machine.Station.ReadOutgoingU16("tasknum"));
+    }
 }

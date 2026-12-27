@@ -112,7 +112,7 @@ internal sealed class ConfigImportView : UserControl
     private readonly NumericUpDown _alarmLength = new() { Minimum = 1, Maximum = 100, Value = 100 };
 
     private readonly Label _readDbLabel = new() { Text = "读 DB", AutoSize = true };
-    private readonly NumericUpDown _readDb = new() { Minimum = 1, Maximum = 65535, Value = 1 };
+    private readonly NumericUpDown _readDb = new() { Minimum = 1, Maximum = 65535, Value = 100 };
     private readonly Label _writeDbLabel = new() { Text = "写 DB(0共用)", AutoSize = true };
     private readonly NumericUpDown _writeDb = new() { Minimum = 0, Maximum = 65535, Value = 0 };
     private readonly Label _readDbOffsetLabel = new() { Text = "读偏移", AutoSize = true };
@@ -152,6 +152,7 @@ internal sealed class ConfigImportView : UserControl
     private bool _previousSrm = true;
     private string _previousTransport = string.Empty;
     private bool _splitInitialized;
+    private bool _autoDetectKindOnNextPreview;
     private int _previewGeneration;
     private PreviewStateKind _previewState = PreviewStateKind.Idle;
 
@@ -287,8 +288,6 @@ internal sealed class ConfigImportView : UserControl
         _logSection.Controls.Add(_logCard);
         _logSection.Controls.Add(logHeader);
 
-        _split.Panel1MinSize = 260;
-        _split.Panel2MinSize = 110;
         _split.Panel1.Controls.Add(_topScrollHost);
         _split.Panel2.Controls.Add(_logSection);
 
@@ -311,11 +310,9 @@ internal sealed class ConfigImportView : UserControl
     {
         base.OnLayout(levent);
 
-        if (!_splitInitialized && _split.Height > 400)
+        if (UiTheme.ApplySafeSplit(_split, 260, 110, ratio: 0.72, applyRatio: !_splitInitialized))
         {
             _splitInitialized = true;
-            int target = Math.Clamp((int)(_split.Height * 0.72), _split.Panel1MinSize, _split.Height - _split.Panel2MinSize - _split.SplitterWidth);
-            _split.SplitterDistance = target;
         }
 
         LayoutCards();
@@ -324,16 +321,12 @@ internal sealed class ConfigImportView : UserControl
     /// <summary>生成成功后触发，参数是生成的配置文件路径。</summary>
     public event EventHandler<string>? ConfigGenerated;
 
-    /// <summary>启动或拖拽时回填路径；<paramref name="autoDetectDeviceKind"/> 为真时尝试按表头自动匹配设备类型。</summary>
+    /// <summary>启动或拖拽时回填路径；<paramref name="autoDetectDeviceKind"/> 为真时在后台异步预检阶段自动匹配设备类型。</summary>
     public void PrefillPaths(string csvPath, string outputPath, bool autoDetectDeviceKind = false)
     {
+        _autoDetectKindOnNextPreview = autoDetectDeviceKind;
         _csvPath.Text = csvPath;
         _outputPath.Text = outputPath;
-
-        if (autoDetectDeviceKind && !string.IsNullOrWhiteSpace(csvPath) && File.Exists(csvPath))
-        {
-            TryAutoSelectDeviceKindFromFile(csvPath);
-        }
     }
 
     /// <summary>读回当前填的路径，供退出/生成后记录到设置里。</summary>
@@ -381,6 +374,8 @@ internal sealed class ConfigImportView : UserControl
         }
 
         int generation = Interlocked.Increment(ref _previewGeneration);
+        bool allowAutoDetect = _autoDetectKindOnNextPreview;
+        _autoDetectKindOnNextPreview = false;
         SetPreviewDisplay(PreviewStateKind.Running, "预检中…", $"正在读取并校验 {Path.GetFileName(csvPath)} …");
 
         _ = Task.Run(() => ImportPreviewAnalyzer.AnalyzeFile(csvPath, options))
@@ -399,10 +394,26 @@ internal sealed class ConfigImportView : UserControl
                 {
                     BeginInvoke(() =>
                     {
-                        if (!IsDisposed && generation == Volatile.Read(ref _previewGeneration))
+                        if (IsDisposed || generation != Volatile.Read(ref _previewGeneration))
                         {
-                            RenderPreviewResult(result);
+                            return;
                         }
+
+                        if (allowAutoDetect
+                            && result.SuggestedDeviceKind is { } suggested
+                            && ((suggested == ImportDeviceKind.Srm) != IsSrm))
+                        {
+                            _kind.SelectedIndex = suggested == ImportDeviceKind.Srm ? 1 : 0;
+                            if (string.IsNullOrWhiteSpace(_outputPath.Text))
+                            {
+                                _outputPath.Text = DefaultOutputPath();
+                            }
+
+                            TriggerPreviewNow();
+                            return;
+                        }
+
+                        RenderPreviewResult(result);
                     });
                 }
                 catch (InvalidOperationException)
@@ -776,6 +787,14 @@ internal sealed class ConfigImportView : UserControl
                 _readDb.SetBounds(x, y, 66, 24); x += 80;
                 MoveLabel(_readDbOffsetLabel, ref x, y);
                 _readDbOffset.SetBounds(x, y, 66, 24); x += 80;
+
+                int writeRowMinWidth = _writeDbLabel.PreferredWidth + 8 + 80 + _writeDbOffsetLabel.PreferredWidth + 8 + 66 + Pad;
+                if (x + writeRowMinWidth > innerWidth)
+                {
+                    y += RowHeight;
+                    x = Pad;
+                }
+
                 MoveLabel(_writeDbLabel, ref x, y);
                 _writeDb.SetBounds(x, y, 66, 24); x += 80;
                 MoveLabel(_writeDbOffsetLabel, ref x, y);
@@ -919,8 +938,8 @@ internal sealed class ConfigImportView : UserControl
 
         if (dialog.ShowDialog(this) == DialogResult.OK)
         {
+            _autoDetectKindOnNextPreview = true;
             _csvPath.Text = dialog.FileName;
-            TryAutoSelectDeviceKindFromFile(dialog.FileName);
 
             if (string.IsNullOrWhiteSpace(_outputPath.Text))
             {
@@ -928,29 +947,6 @@ internal sealed class ConfigImportView : UserControl
             }
 
             TriggerPreviewNow();
-        }
-    }
-
-    private void TryAutoSelectDeviceKindFromFile(string filePath)
-    {
-        try
-        {
-            ImportTable table = ImportTable.Load(filePath);
-            ImportDeviceKind? detected = ImportPreviewAnalyzer.DetectSuggestedDeviceKind(table);
-            if (detected is null)
-            {
-                return;
-            }
-
-            int targetIndex = detected == ImportDeviceKind.Srm ? 1 : 0;
-            if (_kind.SelectedIndex != targetIndex)
-            {
-                _kind.SelectedIndex = targetIndex;
-            }
-        }
-        catch (Exception)
-        {
-            // 文件解析错误交给预检卡片统一展示。
         }
     }
 
@@ -1132,7 +1128,7 @@ internal sealed class ConfigImportView : UserControl
                 if (choice == DialogResult.Yes)
                 {
                     loopbackRewrites = LocalNetworkChecker.ReplaceUnbindableWithLoopback(config);
-                    validation = ConfigLoader.Validate(config);
+                    validation = ConfigLoader.Validate(config, Path.GetDirectoryName(Path.GetFullPath(outputPath)));
                     if (!validation.IsValid)
                     {
                         throw new InvalidDataException(string.Join("；", validation.Errors));

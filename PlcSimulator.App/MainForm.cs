@@ -85,8 +85,8 @@ internal sealed class MainForm : Form
     {
         Text = "PLC 模拟器";
         Font = UiTheme.UiFont;
-        MinimumSize = new Size(1060, 540);
-        Size = new Size(1360, 660);
+        MinimumSize = new Size(1120, 540);
+        Size = new Size(1420, 680);
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = true;
         AllowDrop = true;
@@ -242,12 +242,12 @@ internal sealed class MainForm : Form
 
         _overview.Columns.Add("配置", 190);
         _overview.Columns.Add("构成", 145);
-        _overview.Columns.Add("状态", 110, HorizontalAlignment.Center);
+        _overview.Columns.Add("状态", 112, HorizontalAlignment.Center);
         _overview.Columns.Add("监听地址", 185);
         _overview.Columns.Add("连接", 58, HorizontalAlignment.Right);
         _overview.Columns.Add("速率(msg/s)", 92, HorizontalAlignment.Right);
-        _overview.Columns.Add("联动", 114, HorizontalAlignment.Center);
-        _overview.Columns.Add("路径", 320);
+        _overview.Columns.Add("联动", 132, HorizontalAlignment.Center);
+        _overview.Columns.Add("路径", 340);
 
         _overview.DoubleClick += OnOverviewDoubleClick;
         _overview.SelectedIndexChanged += OnOverviewSelectionChanged;
@@ -386,13 +386,25 @@ internal sealed class MainForm : Form
     {
         added = null;
 
-        if (_configs.Exists(c => string.Equals(c.Path, configPath, StringComparison.OrdinalIgnoreCase)))
+        string normalizedPath;
+        try
         {
-            SetStatus($"这份配置已经打开了：{configPath}");
+            normalizedPath = Path.GetFullPath(configPath);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"配置路径无效：{ex.Message}", "配置错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            SetStatus("配置路径无效");
             return false;
         }
 
-        if (!SessionFactory.TryLoad(configPath, out SimulatorSession session, out string failure, _interactionCoordinator))
+        if (_configs.Exists(c => string.Equals(Path.GetFullPath(c.Path), normalizedPath, StringComparison.OrdinalIgnoreCase)))
+        {
+            SetStatus($"这份配置已经打开了：{normalizedPath}");
+            return false;
+        }
+
+        if (!SessionFactory.TryLoad(normalizedPath, out SimulatorSession session, out string failure, _interactionCoordinator))
         {
             MessageBox.Show(this, failure, "配置错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
             SetStatus("配置加载失败");
@@ -416,8 +428,8 @@ internal sealed class MainForm : Form
             return;
         }
 
-        string path = Path.Combine(AppContext.BaseDirectory, "config", "examples", "quick-start.conveyor.json");
-        if (_configs.Find(session => string.Equals(session.Path, path, StringComparison.OrdinalIgnoreCase))
+        string path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "config", "examples", "quick-start.conveyor.json"));
+        if (_configs.Find(session => string.Equals(Path.GetFullPath(session.Path), path, StringComparison.OrdinalIgnoreCase))
             is SimulatorSession existing)
         {
             OpenSessionWindow(existing);
@@ -1132,17 +1144,22 @@ internal sealed class MainForm : Form
                     WarnIfUnbindableAddresses(session.Result.Config, session.DisplayName);
                 }
 
-                if (newlyAdded.Count == 1)
+                if (newlyAdded.Count == 1 && tableFiles.Length == 0)
                 {
                     OpenSessionWindow(newlyAdded[0]);
                 }
                 else
                 {
-                    SetStatus($"已拖入并加载 {newlyAdded.Count} 份配置");
+                    SetStatus(tableFiles.Length > 0
+                        ? $"已拖入并加载 {newlyAdded.Count} 份 JSON 配置，随后打开表格配置生成：{Path.GetFileName(tableFiles[0])}"
+                        : $"已拖入并加载 {newlyAdded.Count} 份配置");
                 }
             }
 
-            return;
+            if (tableFiles.Length == 0)
+            {
+                return;
+            }
         }
 
         if (tableFiles.Length > 0)

@@ -9,6 +9,7 @@ public enum HelpTopic
     PathDiagnostic,
     SrmState,
     SrmPoints,
+    SrmAlarm,
     FrameLog,
     Troubleshooting,
     FaultInjection,
@@ -96,6 +97,13 @@ internal static class HelpTopics
 
             指令未被处理时，检查当前模式、任务号、动作码和站台动作点，再到报文日志核对客户端使用的通信方式和指令布局。
             """, "SRM command status alarm S7 Socket Modbus"),
+        new(HelpTopic.SrmAlarm, "堆垛机 · 报警注入", """
+            先选择要演练的堆垛机，勾选左侧预置 NTI 报警项，或在顶部直接输入字节偏移（0..99）与位索引（0..7）点击「置位报警」。
+
+            报警位图写入后会实时同步到当前传输通道（S7 DB70、Socket 6000 端口或 Modbus 报警区），WCS 下一周期轮询即可读到对应报警位。
+
+            在右侧活跃报警列表双击单条可快速清除该位；点击「一键清空报警」将整段报警位图归零。
+            """, "SRM 报警 位图 DB70 6000 注入 清空"),
         new(HelpTopic.FrameLog, "查看和导出报文", """
             按时间、方向、连接和设备定位一次交互，结合摘要与原始字节核对地址和值。
 

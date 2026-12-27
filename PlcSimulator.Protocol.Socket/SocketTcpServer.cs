@@ -141,7 +141,14 @@ public sealed class SocketTcpServer : IProtocolServer
         Task[] remainingClients = [.. _activeClients.Values.Select(static c => c.Task).Where(static t => t is not null)!];
         if (remainingClients.Length > 0)
         {
-            await Task.WhenAny(Task.WhenAll(remainingClients), Task.Delay(500)).ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAll(remainingClients).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 客户端关闭收尾中的预期取消或超时。
+            }
         }
 
         _backgroundTasks.Clear();

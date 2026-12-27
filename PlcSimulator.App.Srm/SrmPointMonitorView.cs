@@ -64,6 +64,10 @@ public sealed class SrmPointMonitorView : UserControl
 
     private bool _splitInitialized;
     private byte[] _lastRawBytes = [];
+    private SrmDeviceRuntime? _lastRawDevice;
+    private string _lastRawArea = string.Empty;
+    private long _lastRawSpaceVersion = -1;
+    private long _lastRawAlarmRevision = -1;
 
     public SrmPointMonitorView()
     {
@@ -76,10 +80,9 @@ public sealed class SrmPointMonitorView : UserControl
     {
         base.OnLayout(levent);
 
-        if (!_splitInitialized && _split.Height > 300)
+        if (UiTheme.ApplySafeSplit(_split, 150, 110, ratio: 0.66, applyRatio: !_splitInitialized))
         {
             _splitInitialized = true;
-            _split.SplitterDistance = Math.Clamp((int)(_split.Height * 0.66), 160, _split.Height - 130);
         }
     }
 
@@ -131,8 +134,6 @@ public sealed class SrmPointMonitorView : UserControl
             return;
         }
 
-        bool anyDirty = false;
-
         foreach (SrmDeviceRange range in _deviceRanges)
         {
             List<(int Start, int End)> dirty = range.Device.Space.TakeDirtyRanges();
@@ -141,7 +142,6 @@ public sealed class SrmPointMonitorView : UserControl
                 continue;
             }
 
-            anyDirty = true;
             DateTime now = DateTime.Now;
             int end = range.RowStart + range.RowCount;
 
@@ -157,10 +157,8 @@ public sealed class SrmPointMonitorView : UserControl
             }
         }
 
-        if (anyDirty)
-        {
-            RefreshRawDump(force: false);
-        }
+        // 独立检测原始字节预览目标设备的 Space.Version / AlarmRevision，不受上方过滤结果为空影响。
+        RefreshRawDump(force: false);
     }
 
     private void BuildToolbarAndGrid()
@@ -264,8 +262,6 @@ public sealed class SrmPointMonitorView : UserControl
         _rawPanel.Controls.Add(_rawCard);
         _rawPanel.Controls.Add(_rawStrip);
 
-        _split.Panel1MinSize = 150;
-        _split.Panel2MinSize = 110;
         _split.Panel1.Controls.Add(_grid);
         _split.Panel2.Controls.Add(_rawPanel);
 
@@ -291,16 +287,36 @@ public sealed class SrmPointMonitorView : UserControl
 
     private void RefreshRawDump(bool force)
     {
-        SrmDeviceRuntime? device = ResolveTargetDevice();
+        SrmDeviceRuntime? device = ResolveRawPreviewDevice();
         string area = _rawAreaCombo.SelectedItem?.ToString() ?? "status";
 
         if (device is null)
         {
+            _lastRawDevice = null;
+            _lastRawArea = string.Empty;
+            _lastRawSpaceVersion = -1;
+            _lastRawAlarmRevision = -1;
             _lastRawBytes = [];
             _rawTitle.Text = "原始字节（请先选择一台堆垛机）";
             _rawBox.Clear();
             return;
         }
+
+        long spaceVersion = device.Space.Version;
+        long alarmRevision = device.AlarmRevision;
+        if (!force
+            && ReferenceEquals(device, _lastRawDevice)
+            && string.Equals(area, _lastRawArea, StringComparison.OrdinalIgnoreCase)
+            && spaceVersion == _lastRawSpaceVersion
+            && alarmRevision == _lastRawAlarmRevision)
+        {
+            return;
+        }
+
+        _lastRawDevice = device;
+        _lastRawArea = area;
+        _lastRawSpaceVersion = spaceVersion;
+        _lastRawAlarmRevision = alarmRevision;
 
         byte[] bytes = device.ReadAreaBytes(area);
         if (!force && bytes.AsSpan().SequenceEqual(_lastRawBytes))
@@ -474,10 +490,10 @@ public sealed class SrmPointMonitorView : UserControl
 
     private void OnSubmitCommandClick(object? sender, EventArgs e)
     {
-        SrmDeviceRuntime? target = ResolveTargetDevice();
+        SrmDeviceRuntime? target = ResolveCommandTargetDevice();
         if (target is null)
         {
-            MessageBox.Show(this, "请先在左上角下拉框选择一台堆垛机（或在列表中选中它的任意行）。", "未选择设备", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, "多台堆垛机模式下请先在左上角下拉框明确选择一台设备，或在表格中选中该设备的任意行。", "未明确选择设备", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -487,7 +503,8 @@ public sealed class SrmPointMonitorView : UserControl
         }
     }
 
-    private SrmDeviceRuntime? ResolveTargetDevice()
+    /// <summary>指令下发目标：多设备且未明确选择时不静默回退到首台，防止误发指令。</summary>
+    private SrmDeviceRuntime? ResolveCommandTargetDevice()
     {
         if (_deviceFilter.SelectedIndex > 0 && _deviceFilter.SelectedItem is string deviceId)
         {
@@ -499,8 +516,12 @@ public sealed class SrmPointMonitorView : UserControl
             return _rows[_grid.CurrentCell.RowIndex].Device;
         }
 
-        return _devices.Count > 0 ? _devices[0] : null;
+        return _devices.Count == 1 ? _devices[0] : null;
     }
+
+    /// <summary>原始字节只读预览目标：未明确选中时默认预览首台设备。</summary>
+    private SrmDeviceRuntime? ResolveRawPreviewDevice()
+        => ResolveCommandTargetDevice() ?? (_devices.Count > 0 ? _devices[0] : null);
 
     private static string FormatOffset(SrmPointRow row)
     {
@@ -527,7 +548,10 @@ public sealed class SrmPointMonitorView : UserControl
                 "alarm" => (s7.Alarm.DbNumber, s7.Alarm.ByteOffset),
                 _ => (s7.Status.DbNumber, s7.Status.ByteOffset),
             };
-            return $"DB{db}.DBB{baseOff + rel}";
+            int addrByte = baseOff + rel;
+            return row.Field.DataType == FieldKind.Bit && row.Field.BitIndex is int bit
+                ? $"DB{db}.DBX{addrByte}.{bit}"
+                : $"DB{db}.DBB{addrByte}";
         }
 
         if (row.Device.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase))

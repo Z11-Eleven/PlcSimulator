@@ -54,7 +54,7 @@ public static class FrameInspector
         List<FrameDecodeNode> roots = [];
         int pduOffset = 0;
 
-        if (FrameLogEntry.HasMbapHeader(raw))
+        if (FrameLogEntry.HasMbapHeader(raw, direction))
         {
             ushort txId = BinaryPrimitives.ReadUInt16BigEndian(raw[0..2]);
             ushort protoId = BinaryPrimitives.ReadUInt16BigEndian(raw[2..4]);

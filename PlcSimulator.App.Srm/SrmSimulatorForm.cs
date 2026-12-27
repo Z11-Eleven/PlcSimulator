@@ -20,7 +20,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
     {
         AddTab("堆垛机面板", _stateView, HelpTopic.SrmState);
         AddTab("点位监视", _pointView, HelpTopic.SrmPoints);
-        AddTab("报警注入", _alarmView, HelpTopic.SrmState);
+        AddTab("报警注入", _alarmView, HelpTopic.SrmAlarm);
         AddTab("故障注入", _faultView, HelpTopic.FaultInjection);
 
         if (session.Composition == DeviceComposition.Empty)

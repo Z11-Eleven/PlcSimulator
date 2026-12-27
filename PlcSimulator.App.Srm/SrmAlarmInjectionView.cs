@@ -77,11 +77,11 @@ public sealed class SrmAlarmInjectionView : UserControl
     {
         base.OnLayout(levent);
 
-        if (!_splitsInitialized && _split.Width > 420 && _rightSplit.Height > 260)
+        bool mainFitted = UiTheme.ApplySafeSplit(_split, 240, 200, ratio: 0.56, applyRatio: !_splitsInitialized);
+        bool rightFitted = UiTheme.ApplySafeSplit(_rightSplit, 100, 100, ratio: 0.52, applyRatio: !_splitsInitialized);
+        if (mainFitted && rightFitted)
         {
             _splitsInitialized = true;
-            _split.SplitterDistance = Math.Clamp((int)(_split.Width * 0.56), 260, _split.Width - 220);
-            _rightSplit.SplitterDistance = Math.Clamp((int)(_rightSplit.Height * 0.52), 120, _rightSplit.Height - 120);
         }
     }
 
@@ -223,13 +223,9 @@ public sealed class SrmAlarmInjectionView : UserControl
         _rawCard.Controls.Add(_rawBox);
         _rawCard.Controls.Add(_rawHeader);
 
-        _rightSplit.Panel1MinSize = 100;
-        _rightSplit.Panel2MinSize = 100;
         _rightSplit.Panel1.Controls.Add(_activeCard);
         _rightSplit.Panel2.Controls.Add(_rawCard);
 
-        _split.Panel1MinSize = 240;
-        _split.Panel2MinSize = 200;
         _split.Panel1.Controls.Add(_presetCard);
         _split.Panel2.Controls.Add(_rightSplit);
 
@@ -327,7 +323,7 @@ public sealed class SrmAlarmInjectionView : UserControl
 
     private void UpdateStatusTone()
     {
-        bool hasActive = _current is not null && _current.GetActiveAlarmBits().Count > 0;
+        bool hasActive = _current is not null && _current.HasActiveAlarms;
         _statusLabel.ForeColor = hasActive ? UiTheme.Colors.Error.Fore : UiTheme.Colors.Muted;
     }
 

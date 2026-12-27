@@ -71,7 +71,8 @@ public sealed class FrameLogView : UserControl
 
     private string _activeKeyword = string.Empty;
     private bool _paused;
-    private bool _splitsInitialized;
+    private bool _mainSplitInitialized;
+    private bool _detailSplitInitialized;
     private bool _updatingFilterControls;
     private FrameLogEntry? _selectedEntry;
 
@@ -96,13 +97,14 @@ public sealed class FrameLogView : UserControl
     {
         base.OnLayout(levent);
 
-        if (!_splitsInitialized && _mainSplit.Height > 300 && _detailSplit.Width > 360)
+        if (UiTheme.ApplySafeSplit(_mainSplit, 120, 150, ratio: 0.58, applyRatio: !_mainSplitInitialized))
         {
-            _splitsInitialized = true;
-            int mainTarget = Math.Clamp((int)(_mainSplit.Height * 0.58), 140, Math.Max(140, _mainSplit.Height - 170));
-            _mainSplit.SplitterDistance = mainTarget;
-            int detailTarget = Math.Clamp((int)(_detailSplit.Width * 0.52), 200, Math.Max(200, _detailSplit.Width - 200));
-            _detailSplit.SplitterDistance = detailTarget;
+            _mainSplitInitialized = true;
+        }
+
+        if (UiTheme.ApplySafeSplit(_detailSplit, 180, 180, ratio: 0.52, applyRatio: !_detailSplitInitialized))
+        {
+            _detailSplitInitialized = true;
         }
     }
 
@@ -239,6 +241,8 @@ public sealed class FrameLogView : UserControl
 
     private void RebuildVisibleEntries()
     {
+        FrameLogEntry? previousSelection = _selectedEntry;
+
         _visibleEntries.Clear();
         for (int i = 0; i < _entries.Count; i++)
         {
@@ -249,6 +253,7 @@ public sealed class FrameLogView : UserControl
             }
         }
 
+        _list.SelectedIndices.Clear();
         _list.VirtualListSize = _visibleEntries.Count;
         _list.Invalidate();
 
@@ -257,7 +262,24 @@ public sealed class FrameLogView : UserControl
             _selectedEntry = null;
             ClearInspector();
         }
-        else if (_autoScrollButton.Checked && !_paused)
+        else if (previousSelection is { } prev)
+        {
+            int newIndex = _visibleEntries.FindIndex(e => Equals(e, prev));
+            if (newIndex >= 0)
+            {
+                _list.SelectedIndices.Add(newIndex);
+                FrameLogEntry matched = _visibleEntries[newIndex];
+                _selectedEntry = matched;
+                RenderInspector(in matched);
+            }
+            else
+            {
+                _selectedEntry = null;
+                ClearInspector();
+            }
+        }
+
+        if (_visibleEntries.Count > 0 && _autoScrollButton.Checked && !_paused)
         {
             _list.EnsureVisible(_visibleEntries.Count - 1);
         }
@@ -439,16 +461,12 @@ public sealed class FrameLogView : UserControl
         _treeCard.Controls.Add(_decodeTree);
         _treeCard.Controls.Add(_treeHeader);
 
-        _detailSplit.Panel1MinSize = 180;
-        _detailSplit.Panel2MinSize = 180;
         _detailSplit.Panel1.Controls.Add(_hexCard);
         _detailSplit.Panel2.Controls.Add(_treeCard);
 
         _detailPanel.Controls.Add(_detailSplit);
         _detailPanel.Controls.Add(_detailStrip);
 
-        _mainSplit.Panel1MinSize = 120;
-        _mainSplit.Panel2MinSize = 150;
         _mainSplit.Panel1.Controls.Add(_list);
         _mainSplit.Panel2.Controls.Add(_detailPanel);
 

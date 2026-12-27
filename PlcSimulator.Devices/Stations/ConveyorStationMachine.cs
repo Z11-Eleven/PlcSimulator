@@ -29,6 +29,7 @@ public sealed class ConveyorStationMachine
     private int _actionJitterMs;
     private int _clearWaitMs;
     private string _activeTaskCode = string.Empty;
+    private string _acceptedTargetNo = string.Empty;
     private long _tickCount;
 
     /// <summary>货物来自上游站台：本站只负责把它继续往下传，不置心跳。</summary>
@@ -259,17 +260,39 @@ public sealed class ConveyorStationMachine
 
     /// <summary>
     /// 富信息上货：按当前协议字段原子写入条码、货物类型、任务号与目标站台并置为有货待命。
+    /// 当任务号与目标站台均非空时同步写入指令侧（兼容 CATL 读写不对称与 S7 分离 DB），使仿真可推进至目标站台。
     /// 某协议未配置的可选字段安全跳过，不抛出异常。
     /// </summary>
     public void InjectCargo(string? barcode, long goodsType, string? taskCode, string? toStationNo)
+        => _ = TryInjectCargo(barcode, goodsType, taskCode, toStationNo, out _);
+
+    public bool TryInjectCargo(
+        string? barcode,
+        long goodsType,
+        string? taskCode,
+        string? toStationNo,
+        out string error)
     {
+        error = string.Empty;
+
         if (_state is StationState.Executing
             or StationState.WaitingDownstream
             or StationState.Transferring
             or StationState.Done)
         {
-            return;
+            error = $"站台 {_station.StationNo} 正在作业中（{Snapshot().StateText}），无法注入新货物。";
+            return false;
         }
+
+        string cleanBarcode = (barcode ?? string.Empty).Trim();
+        string cleanTask = NormalizeCode(taskCode);
+        string cleanTo = NormalizeCode(toStationNo);
+
+        // 先校验协议定义的任务号写入格式（如 U16 协议下非数字任务号），避免 UI 与协议读区不一致。
+        bool hasReadTaskField = !string.IsNullOrWhiteSpace(_semantics.TaskNumField)
+            && _station.Device.ProtocolDefinition.TryGetField("read", _semantics.TaskNumField, out _);
+        bool hasReadToField = !string.IsNullOrWhiteSpace(_semantics.ToField)
+            && _station.Device.ProtocolDefinition.TryGetField("read", _semantics.ToField, out _);
 
         _awaitingSrmDispatch = false;
         _autoForward = false;
@@ -277,10 +300,6 @@ public sealed class ConveyorStationMachine
         ClearCargo();
         _activeTaskCode = string.Empty;
         _clearWaitMs = 0;
-
-        string cleanBarcode = (barcode ?? string.Empty).Trim();
-        string cleanTask = NormalizeCode(taskCode);
-        string cleanTo = NormalizeCode(toStationNo);
 
         if (!string.IsNullOrWhiteSpace(_semantics.BarcodeField))
         {
@@ -299,12 +318,21 @@ public sealed class ConveyorStationMachine
             _station.TryWriteOutgoingInt64(_semantics.GoodsTypeField, Math.Max(0, goodsType));
         }
 
-        if (!string.IsNullOrWhiteSpace(_semantics.TaskNumField))
+        bool taskWritten = false;
+        if (hasReadTaskField)
         {
             if (cleanTask.Length > 0)
             {
-                _station.TryWriteOutgoingCode(_semantics.TaskNumField, cleanTask);
-                _activeTaskCode = cleanTask;
+                taskWritten = _station.TryWriteOutgoingCode(_semantics.TaskNumField, cleanTask);
+                if (taskWritten)
+                {
+                    _activeTaskCode = cleanTask;
+                }
+                else
+                {
+                    _station.ClearFieldInArea("read", _semantics.TaskNumField);
+                    error = $"任务号 \"{cleanTask}\" 不符合协议字段 {_semantics.TaskNumField} 的格式要求。";
+                }
             }
             else
             {
@@ -312,11 +340,20 @@ public sealed class ConveyorStationMachine
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(_semantics.ToField))
+        bool toWritten = false;
+        if (hasReadToField)
         {
             if (cleanTo.Length > 0)
             {
-                _station.TryWriteOutgoingCode(_semantics.ToField, cleanTo);
+                toWritten = _station.TryWriteOutgoingCode(_semantics.ToField, cleanTo);
+                if (!toWritten)
+                {
+                    _station.ClearFieldInArea("read", _semantics.ToField);
+                    if (error.Length == 0)
+                    {
+                        error = $"目标站台 \"{cleanTo}\" 不符合协议字段 {_semantics.ToField} 的格式要求。";
+                    }
+                }
             }
             else
             {
@@ -329,17 +366,138 @@ public sealed class ConveyorStationMachine
             _station.TryWriteOutgoingCode(_semantics.FromField, _station.StationNo);
         }
 
+        bool dispatchRequested = cleanTask.Length > 0 && cleanTo.Length > 0
+            && (!hasReadTaskField || taskWritten)
+            && (!hasReadToField || toWritten);
+
         List<string> details = [];
         if (cleanBarcode.Length > 0) details.Add($"条码={cleanBarcode}");
         if (goodsType > 0) details.Add($"货型={goodsType}");
-        if (cleanTask.Length > 0) details.Add($"任务={cleanTask}");
-        if (cleanTo.Length > 0) details.Add($"目标={cleanTo}");
+        if (!string.IsNullOrEmpty(_activeTaskCode)) details.Add($"任务={_activeTaskCode}");
+        if (cleanTo.Length > 0 && (!hasReadToField || toWritten)) details.Add($"目标={cleanTo}");
 
         string reason = details.Count > 0
             ? $"手动上货：{string.Join("，", details)}"
             : "手动上货：站台有货";
 
         Transition(StationState.Loaded, reason);
+
+        // 在 Transition（含 UpdateStatusBits）之后写入指令侧（write 区），避免读写不对称且共享空间的协议
+        // （如 CATL 中 read.fault@5 与 write.to@4..5 重叠）被状态位刷新覆写目标站台字节。
+        if (dispatchRequested)
+        {
+            if (!string.IsNullOrWhiteSpace(_semantics.TaskNumField))
+            {
+                bool writeTaskOk = _station.TryWriteIncomingCode(_semantics.TaskNumField, cleanTask);
+                if (!writeTaskOk && !hasReadTaskField)
+                {
+                    error = $"任务号 \"{cleanTask}\" 无法写入指令侧字段 {_semantics.TaskNumField}。";
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_semantics.ToField))
+            {
+                _station.TryWriteIncomingCode(_semantics.ToField, cleanTo);
+            }
+
+            if (!string.IsNullOrWhiteSpace(_semantics.FromField))
+            {
+                _station.TryWriteIncomingCode(_semantics.FromField, _station.StationNo);
+            }
+
+            if (!string.IsNullOrWhiteSpace(_semantics.GoodsTypeField))
+            {
+                _station.TryWriteIncomingInt64(_semantics.GoodsTypeField, Math.Max(0, goodsType));
+            }
+
+            if (!string.IsNullOrWhiteSpace(_semantics.BarcodeField) && cleanBarcode.Length > 0)
+            {
+                _station.TryWriteIncomingText(_semantics.BarcodeField, cleanBarcode);
+            }
+
+            if (UsesStationS7AckHandshake)
+            {
+                _station.WriteS7Command(1);
+            }
+        }
+        else if (!ReferenceEquals(_station.Device.WriteSpace, _station.Device.Space)
+            || HasAsymmetricWriteFields())
+        {
+            _station.ClearFieldInArea("write", _semantics.TaskNumField);
+            if (!ReferenceEquals(_station.Device.WriteSpace, _station.Device.Space))
+            {
+                _station.ClearFieldInArea("write", _semantics.ToField);
+            }
+
+            if (UsesStationS7AckHandshake)
+            {
+                _station.WriteS7Command(0);
+            }
+        }
+
+        return error.Length == 0;
+    }
+
+    private bool HasAsymmetricWriteFields()
+    {
+        if (!string.IsNullOrWhiteSpace(_semantics.TaskNumField)
+            && _station.Device.ProtocolDefinition.TryGetField("read", _semantics.TaskNumField, out ProtocolFieldConfig rTask)
+            && _station.Device.ProtocolDefinition.TryGetField("write", _semantics.TaskNumField, out ProtocolFieldConfig wTask)
+            && rTask.ByteOffset != wTask.ByteOffset)
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_semantics.ToField)
+            && _station.Device.ProtocolDefinition.TryGetField("read", _semantics.ToField, out ProtocolFieldConfig rTo)
+            && _station.Device.ProtocolDefinition.TryGetField("write", _semantics.ToField, out ProtocolFieldConfig wTo)
+            && rTo.ByteOffset != wTo.ByteOffset)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 检测协议中 write.to 是否与 read 状态位（loaded/auto/fault）在同一内存区发生字节重叠
+    /// （如 CATL 的 write.to@4..5 与 read.fault@5）。重叠时 Transition(Executing) 的 UpdateStatusBits
+    /// 会覆写 write.to 的低字节，因此 FinishAction 须沿用受理瞬间捕获的 _acceptedTargetNo。
+    /// </summary>
+    private bool HasStatusOverlappingWriteTo()
+    {
+        if (!ReferenceEquals(_station.Device.WriteSpace, _station.Device.Space)
+            || string.IsNullOrWhiteSpace(_semantics.ToField)
+            || !_station.Device.ProtocolDefinition.TryGetField("write", _semantics.ToField, out ProtocolFieldConfig wTo))
+        {
+            return false;
+        }
+
+        HashSet<int> writeOffsets = [.. wTo.ResolvePhysicalByteOffsets()];
+        if (writeOffsets.Count == 0)
+        {
+            return false;
+        }
+
+        string?[] statusFields = [_semantics.LoadedField, _semantics.AutoField, _semantics.FaultField];
+        foreach (string? statusName in statusFields)
+        {
+            if (string.IsNullOrWhiteSpace(statusName)
+                || !_station.Device.ProtocolDefinition.TryGetField("read", statusName, out ProtocolFieldConfig rStatus))
+            {
+                continue;
+            }
+
+            foreach (int offset in rStatus.ResolvePhysicalByteOffsets())
+            {
+                if (writeOffsets.Contains(offset))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /// <summary>WCS 写零任务号后，由引擎线程清除本站任务和在途货物，保留手/自动设置。</summary>
@@ -477,6 +635,7 @@ public sealed class ConveyorStationMachine
         }
 
         _activeTaskCode = taskCode;
+        _acceptedTargetNo = incomingTo;
         _actionJitterMs = NextJitter();
         _actionDelayMs = CurrentActionThresholdMs();
         _clearWaitMs = 0;
@@ -517,7 +676,9 @@ public sealed class ConveyorStationMachine
             _cargoTaskCode = _activeTaskCode;
             _cargoGoodsType = _station.ReadIncomingInt64(_semantics.GoodsTypeField);
             _cargoBarcode = _station.ReadOutgoingText(_semantics.BarcodeField);
-            _cargoFinalTargetNo = NormalizeCode(_station.ReadIncomingCode(_semantics.ToField));
+            _cargoFinalTargetNo = HasStatusOverlappingWriteTo() && !string.IsNullOrEmpty(_acceptedTargetNo)
+                ? _acceptedTargetNo
+                : NormalizeCode(_station.ReadIncomingCode(_semantics.ToField));
         }
 
         _cargoFromStationNo = _station.StationNo;

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Frames;
 using PlcSimulator.Core.Protocols;
 
@@ -230,5 +231,98 @@ public class FrameInspectorTests
 
         FrameLogEntry truncatedS7 = Entry(FrameDirection.Received, "[S7] 截断帧", [0x03, 0x00, 0x00], "s7-1", "SC01");
         Assert.NotEmpty(FrameInspector.Decode(in truncatedS7));
+    }
+
+    [Fact]
+    public void S7_WriteMultiItemPartialFailureAndReadItemError_TriggerIsFaultOrError()
+    {
+        // Write Var Ack_Data：2 项，第 1 项 0xFF 成功、第 2 项 0x05 地址越界
+        byte[] writePartialErr =
+        [
+            0x03, 0x00, 0x00, 0x17, 0x02, 0xF0, 0x80,
+            0x32, 0x03, 0x00, 0x00, 0x00, 0x05, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
+            0x05, 0x02,
+            0xFF, 0x05,
+        ];
+        FrameLogEntry writePartialEntry = Entry(FrameDirection.Sent, "[S7] 写入应答（2 项）", writePartialErr, "s7-1", "CV01");
+        Assert.True(writePartialEntry.IsFaultOrError);
+
+        // Write Var Ack_Data：全部 0xFF 正常
+        byte[] writeAllOk = [.. writePartialErr];
+        writeAllOk[^1] = 0xFF;
+        FrameLogEntry writeOkEntry = Entry(FrameDirection.Sent, "[S7] 写入应答（2 项）", writeAllOk, "s7-1", "CV01");
+        Assert.False(writeOkEntry.IsFaultOrError);
+
+        // Read Var Ack_Data：第 1 项成功（2 字节数据），第 2 项返回 0x0A（对象不存在）
+        byte[] readItemErr =
+        [
+            0x03, 0x00, 0x00, 0x1F, 0x02, 0xF0, 0x80,
+            0x32, 0x03, 0x00, 0x00, 0x00, 0x06, 0x00, 0x02, 0x00, 0x0A, 0x00, 0x00,
+            0x04, 0x02,
+            0xFF, 0x04, 0x00, 0x10, 0x12, 0x34,
+            0x0A, 0x00, 0x00, 0x00,
+        ];
+        FrameLogEntry readErrEntry = Entry(FrameDirection.Sent, "[S7] 读取应答（2 项）", readItemErr, "s7-1", "CV01");
+        Assert.True(readErrEntry.IsFaultOrError);
+
+        // 无效 TPKT/COTP 摘要触发 IsFaultOrError
+        FrameLogEntry invalidHeaderEntry = Entry(FrameDirection.Received, "[S7] 收到无效的 TPKT 头，已断开连接", [0x00, 0x00, 0x00, 0x04], "s7-1", "CV01");
+        Assert.True(invalidHeaderEntry.IsFaultOrError);
+    }
+
+    [Fact]
+    public void Modbus_Fc17_262BytePurePdu_IsNotMisclassifiedAsMbap()
+    {
+        // FC=0x17 纯请求 PDU：总长 262 字节；令 raw[2..3]=0x0000，raw[4..5]=0x0100 (256 = 262 - 6)
+        // 若未识别纯请求 PDU 会偶合撞上 MBAP 判断条件（protoId==0 && length==raw.Length-6）
+        byte[] pdu = new byte[262];
+        pdu[0] = 0x17;
+        pdu[1] = 0x00;
+        pdu[2] = 0x00; // readAddr low = 0
+        pdu[3] = 0x00; // readQty high = 0
+        pdu[4] = 0x01; // readQty low = 1, writeAddr high = 0 -> U16 at [4..5] = 0x0100 = 256
+        pdu[5] = 0x00;
+        pdu[6] = 0x00;
+        pdu[7] = 0x00;
+        pdu[8] = 126;  // writeQty = 126 registers
+        pdu[9] = 252;  // byteCount = 252 -> total = 10 + 252 = 262
+
+        FrameLogEntry entry = Entry(FrameDirection.Received, "FC=0x17 读写多寄存器", pdu);
+        Assert.True(entry.IsWriteFrame);
+
+        IReadOnlyList<FrameDecodeNode> roots = FrameInspector.Decode(in entry);
+        FrameDecodeNode pduNode = Assert.Single(roots);
+        Assert.Equal("Modbus PDU", pduNode.Name);
+        Assert.Equal(0, pduNode.ByteOffset);
+        Assert.Equal(262, pduNode.ByteLength);
+    }
+
+    [Fact]
+    public void ConfigLoaderValidate_RejectsUnknownByteOrderPolicyReference()
+    {
+        var config = new SimulatorConfig
+        {
+            Devices =
+            [
+                new DeviceConfig
+                {
+                    Id = "cv-bad-policy",
+                    Name = "异常字节序配置",
+                    Ip = "127.0.0.1",
+                    Port = 502,
+                    Protocol = "Modbus",
+                    ProtocolType = "NTI",
+                    ReadByteOrderPolicy = "non_existent_read_policy",
+                    SingleFieldWriteByteOrderPolicy = "non_existent_write_policy",
+                    Blocks = [new RegisterBlockConfig { BaseByteOffset = 0, LengthBytes = 32 }],
+                    Stations = [new StationConfig { StationNo = "1001", ByteOffset = 0, LengthBytes = 30 }],
+                },
+            ],
+        };
+
+        ConfigLoadResult validation = ConfigLoader.Validate(config);
+        Assert.False(validation.IsValid);
+        Assert.Contains(validation.Errors, e => e.Contains("non_existent_read_policy", StringComparison.Ordinal));
+        Assert.Contains(validation.Errors, e => e.Contains("non_existent_write_policy", StringComparison.Ordinal));
     }
 }

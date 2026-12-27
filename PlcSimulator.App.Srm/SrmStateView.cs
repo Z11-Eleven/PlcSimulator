@@ -97,7 +97,7 @@ public sealed class SrmStateView : UserControl
             DataGridViewRow row = _grid.Rows[i];
 
             bool isIdle = snapshot.FunctionReport == sem.Idle;
-            bool isAlert = machine.Faulted || machine.FireAlarm || machine.Runtime.GetActiveAlarmBits().Count > 0;
+            bool isAlert = machine.Faulted || machine.FireAlarm || machine.Runtime.HasActiveAlarms;
             if (isIdle) idleCount++; else workingCount++;
             if (machine.Manual) manualCount++;
             if (isAlert) alertCount++;

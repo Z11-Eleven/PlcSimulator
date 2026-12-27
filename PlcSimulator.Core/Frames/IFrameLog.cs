@@ -60,7 +60,7 @@ public readonly record struct FrameLogEntry(
             return "S7";
         }
 
-        if (TryGetModbusFunctionCode(Raw, out _))
+        if (TryGetModbusFunctionCode(Raw, Direction, out _))
         {
             return "Modbus";
         }
@@ -94,7 +94,7 @@ public readonly record struct FrameLogEntry(
 
         if (protocol == "Modbus")
         {
-            if (TryGetModbusFunctionCode(Raw, out byte fc))
+            if (TryGetModbusFunctionCode(Raw, Direction, out byte fc))
             {
                 byte baseFc = (byte)(fc & 0x7F);
                 return baseFc is 0x05 or 0x06 or 0x0F or 0x10 or 0x17;
@@ -125,6 +125,7 @@ public readonly record struct FrameLogEntry(
             || summary.Contains("错误", StringComparison.Ordinal)
             || summary.Contains("失败", StringComparison.Ordinal)
             || summary.Contains("非法", StringComparison.Ordinal)
+            || summary.Contains("无效", StringComparison.Ordinal)
             || summary.Contains("断开连接", StringComparison.Ordinal)
             || summary.Contains("静默不响应", StringComparison.Ordinal)
             || summary.Contains("已达上限", StringComparison.Ordinal))
@@ -133,7 +134,7 @@ public readonly record struct FrameLogEntry(
         }
 
         string protocol = ProtocolTag;
-        if (protocol == "Modbus" && TryGetModbusFunctionCode(Raw, out byte fc) && (fc & 0x80) != 0)
+        if (protocol == "Modbus" && TryGetModbusFunctionCode(Raw, Direction, out byte fc) && (fc & 0x80) != 0)
         {
             return true;
         }
@@ -146,22 +147,93 @@ public readonly record struct FrameLogEntry(
                 return true;
             }
 
-            if (raw.Length > 21 && raw[19] == 5 && raw[21] != 0xFF)
+            int paramLen = BinaryPrimitives.ReadUInt16BigEndian(raw.AsSpan(13));
+            int dataLen = BinaryPrimitives.ReadUInt16BigEndian(raw.AsSpan(15));
+            int paramOffset = 19;
+            int dataOffset = paramOffset + paramLen;
+
+            if (paramLen > 0 && paramOffset < raw.Length && dataLen > 0 && dataOffset < raw.Length)
             {
-                return true;
+                int availData = Math.Min(dataLen, raw.Length - dataOffset);
+                byte s7Func = raw[paramOffset];
+
+                if (s7Func == 5)
+                {
+                    // Write Var 响应：逐项检查全部写入项返回码，任一项非 0xFF 即为失败。
+                    for (int i = 0; i < availData; i++)
+                    {
+                        if (raw[dataOffset + i] != 0xFF)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                else if (s7Func == 4)
+                {
+                    // Read Var 响应：逐项解析数据项返回码，任一项非 0xFF 即为失败。
+                    int pos = 0;
+                    while (pos + 4 <= availData)
+                    {
+                        byte returnCode = raw[dataOffset + pos];
+                        if (returnCode != 0xFF)
+                        {
+                            return true;
+                        }
+
+                        byte transport = raw[dataOffset + pos + 1];
+                        int rawLen = BinaryPrimitives.ReadUInt16BigEndian(raw.AsSpan(dataOffset + pos + 2, 2));
+                        int byteLen = transport == 9 ? rawLen : (rawLen + 7) / 8;
+                        pos += 4 + Math.Max(0, byteLen);
+                        if (byteLen % 2 != 0 && pos < availData)
+                        {
+                            pos++;
+                        }
+                    }
+                }
             }
         }
 
         return false;
     }
 
-    internal static bool HasMbapHeader(ReadOnlySpan<byte> raw)
-        => raw.Length >= 9
-            && raw[2] == 0
-            && raw[3] == 0
-            && BinaryPrimitives.ReadUInt16BigEndian(raw[4..]) == raw.Length - 6;
+    internal static bool HasMbapHeader(ReadOnlySpan<byte> raw, FrameDirection direction = FrameDirection.Sent)
+    {
+        if (raw.Length < 9 || raw[2] != 0 || raw[3] != 0)
+        {
+            return false;
+        }
 
-    private static bool TryGetModbusFunctionCode(byte[]? raw, out byte functionCode)
+        if (BinaryPrimitives.ReadUInt16BigEndian(raw[4..]) != raw.Length - 6)
+        {
+            return false;
+        }
+
+        // 接收方向且精确匹配纯 Modbus 请求 PDU（例如 FC=0x17 262B）时，绝不误判为 MBAP 头。
+        if (direction == FrameDirection.Received && LooksLikePureModbusRequestPdu(raw))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool LooksLikePureModbusRequestPdu(ReadOnlySpan<byte> pdu)
+    {
+        if (pdu.Length == 0)
+        {
+            return false;
+        }
+
+        return pdu[0] switch
+        {
+            0x01 or 0x02 or 0x03 or 0x04 or 0x05 or 0x06 => pdu.Length == 5,
+            0x0F or 0x10 => pdu.Length >= 6 && pdu.Length == 6 + pdu[5],
+            0x17 => pdu.Length >= 10 && pdu.Length == 10 + pdu[9],
+            _ => false,
+        };
+    }
+
+    private static bool TryGetModbusFunctionCode(byte[]? raw, FrameDirection direction, out byte functionCode)
     {
         functionCode = 0;
         if (raw is null || raw.Length == 0)
@@ -169,7 +241,7 @@ public readonly record struct FrameLogEntry(
             return false;
         }
 
-        int pduOffset = HasMbapHeader(raw) ? 7 : 0;
+        int pduOffset = HasMbapHeader(raw, direction) ? 7 : 0;
         if (raw.Length <= pduOffset)
         {
             return false;

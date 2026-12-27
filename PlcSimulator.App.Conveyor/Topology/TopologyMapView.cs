@@ -77,10 +77,13 @@ public sealed class TopologyMapView : UserControl
     {
         base.OnLayout(levent);
 
-        if (!_splitInitialized && _split.Width > 540)
+        if (!_split.Panel2Collapsed)
         {
-            _splitInitialized = true;
-            _split.SplitterDistance = Math.Max(300, _split.Width - 290);
+            bool fitted = UiTheme.ApplySafeSplit(_split, 260, 230, ratio: 0.72, applyRatio: !_splitInitialized);
+            if (fitted)
+            {
+                _splitInitialized = true;
+            }
         }
     }
 
@@ -337,8 +340,6 @@ public sealed class TopologyMapView : UserControl
         };
         _canvas.ZoomChanged += (_, zoom) => _zoomLabel.Text = $"{Math.Round(zoom * 100):F0}%";
 
-        _split.Panel1MinSize = 260;
-        _split.Panel2MinSize = 230;
         _split.Panel1.Controls.Add(_canvas);
         _split.Panel2.Controls.Add(_detailCard);
 

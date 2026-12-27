@@ -190,8 +190,15 @@ public sealed class ProtocolManagerForm : Form
         {
             Dock = DockStyle.Fill,
             FixedPanel = FixedPanel.Panel1,
-            SplitterDistance = 285,
-            Panel1MinSize = 240,
+        };
+
+        bool splitInitialized = false;
+        split.Layout += (_, _) =>
+        {
+            if (UiTheme.ApplySafeSplit(split, 240, 260, ratio: 0.25, applyRatio: !splitInitialized))
+            {
+                splitInitialized = true;
+            }
         };
 
         BuildLeftPanel(split.Panel1);

@@ -261,6 +261,58 @@ public static class UiTheme
         }
     }
 
+    /// <summary>
+    /// 安全设置 <see cref="SplitContainer"/> 的最小面板尺寸与分隔位置，
+    /// 彻底规避控件默认 150×100 尺寸或缩小时抛出 <see cref="InvalidOperationException"/>。
+    /// 返回 true 表示容器已满足期望尺寸并完成初始化。
+    /// </summary>
+    public static bool ApplySafeSplit(
+        SplitContainer split,
+        int desiredPanel1Min,
+        int desiredPanel2Min,
+        double ratio,
+        bool applyRatio)
+    {
+        ArgumentNullException.ThrowIfNull(split);
+
+        int total = split.Orientation == Orientation.Horizontal ? split.Height : split.Width;
+        int splitter = Math.Max(1, split.SplitterWidth);
+        int available = total - splitter;
+
+        if (available <= 4)
+        {
+            return false;
+        }
+
+        int min1 = Math.Max(0, desiredPanel1Min);
+        int min2 = Math.Max(0, desiredPanel2Min);
+        bool fitsDesired = available >= min1 + min2;
+
+        if (!fitsDesired)
+        {
+            min1 = Math.Max(0, Math.Min(min1, available / 3));
+            min2 = Math.Max(0, Math.Min(min2, available / 3));
+        }
+
+        split.Panel1MinSize = 0;
+        split.Panel2MinSize = 0;
+
+        int maxDistance = Math.Max(min1, available - min2);
+        int target = applyRatio
+            ? (int)Math.Round(total * Math.Clamp(ratio, 0.1, 0.9))
+            : split.SplitterDistance;
+        target = Math.Clamp(target, min1, maxDistance);
+
+        if (target >= 0 && target <= available)
+        {
+            split.SplitterDistance = target;
+        }
+
+        split.Panel1MinSize = min1;
+        split.Panel2MinSize = min2;
+        return fitsDesired;
+    }
+
     public static Color Blend(Color from, Color to, float amount)
     {
         amount = Math.Clamp(amount, 0f, 1f);

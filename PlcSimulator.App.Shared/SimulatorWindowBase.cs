@@ -309,8 +309,16 @@ public abstract class SimulatorWindowBase : Form
 
         if (!running)
         {
-            _runLabel.Text = "已停止";
-            _runLabel.ForeColor = UiTheme.Colors.Muted;
+            if (!string.IsNullOrWhiteSpace(Session.LastStartError))
+            {
+                _runLabel.Text = "端口异常";
+                _runLabel.ForeColor = UiTheme.Colors.Error.Fore;
+            }
+            else
+            {
+                _runLabel.Text = "已停止";
+                _runLabel.ForeColor = UiTheme.Colors.Muted;
+            }
         }
         else if (timing.Paused)
         {
@@ -479,8 +487,17 @@ public abstract class SimulatorWindowBase : Form
 
             if (!result.Success)
             {
-                MessageBox.Show(this, result.Failure, "配置错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                SetStatus("重新加载失败，正在跑的这份没有受影响");
+                UpdateRunState();
+                bool portError = !Session.IsRunning && !string.IsNullOrWhiteSpace(Session.LastStartError);
+                MessageBox.Show(
+                    this,
+                    result.Failure,
+                    portError ? "重启失败（端口异常）" : "配置错误",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                SetStatus(portError
+                    ? $"配置已重载，但重启失败（端口异常）：{Session.LastStartError}"
+                    : "重新加载失败，正在跑的这份没有受影响");
             }
         }
         finally

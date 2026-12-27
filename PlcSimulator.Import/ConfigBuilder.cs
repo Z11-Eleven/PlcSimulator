@@ -177,12 +177,14 @@ public static class ConfigBuilder
             string objectsRaw = ImportTable.Cell(raw, iObjects);
             string valueRaw = ImportTable.Cell(raw, iValue);
             string signalRaw = ImportTable.Cell(raw, iSignal);
+            bool hasMultiSegmentDb = s7 && (objectsRaw.Contains(',') || valueRaw.Contains(',') || signalRaw.Contains(','));
             bool hasStationS7Mapping = s7 && HasStationS7Tuple(objectsRaw) && HasStationS7Tuple(valueRaw) && HasStationS7Tuple(signalRaw);
             bool usesDefaultS7Conveyor = options.S7Conveyor.ReadDbNumber == 100
                 && options.S7Conveyor.WriteDbNumber is null
                 && options.S7Conveyor.ReadDbByteOffset == 0
                 && options.S7Conveyor.WriteDbByteOffset == 0;
             bool parseAsStationS7 = hasStationS7Mapping
+                || hasMultiSegmentDb
                 || (s7 && usesDefaultS7Conveyor && iObjects >= 0 && int.TryParse(FirstDbItem(objectsRaw), out _));
 
             rows.Add(new Row(

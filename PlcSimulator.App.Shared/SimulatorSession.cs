@@ -62,7 +62,7 @@ public sealed class SimulatorSession : IAsyncDisposable
 
     public SimulatorSession(string path, ConfigLoadResult result, DeviceInteractionCoordinator? coordinator = null)
     {
-        Path = path;
+        Path = string.IsNullOrWhiteSpace(path) ? path : System.IO.Path.GetFullPath(path);
         Result = result;
         FrameLog = new RingBufferFrameLog();
         _coordinator = coordinator;
@@ -279,13 +279,24 @@ public sealed class SimulatorSession : IAsyncDisposable
         bool wasRunning = _host.IsRunning;
         SimulationTimingSnapshot preservedTiming = _host.Timing.Snapshot();
 
+        // 先预构造新宿主并验证无运行时装配异常；失败时正在跑的旧宿主保持原样不动。
+        SimulatorHost replacementHost;
+        try
+        {
+            replacementHost = CreateHost(result);
+            replacementHost.Timing.ApplySnapshot(in preservedTiming);
+        }
+        catch (Exception ex)
+        {
+            return ReloadResult.Fail($"重建运行时宿主失败：{ex.Message}");
+        }
+
         // 旧宿主必须停干净再换，否则端口没释放，新宿主绑不上。
         await _host.StopAsync().ConfigureAwait(false);
         await _host.DisposeAsync().ConfigureAwait(false);
 
         Result = result;
-        _host = CreateHost(result);
-        _host.Timing.ApplySnapshot(in preservedTiming);
+        _host = replacementHost;
         LastStartError = null;
 
         if (wasRunning)

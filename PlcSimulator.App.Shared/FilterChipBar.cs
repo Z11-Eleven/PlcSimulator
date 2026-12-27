@@ -31,6 +31,7 @@ public sealed class FilterChipBar : UserControl
 
     private readonly Dictionary<string, ChipEntry> _chips = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<ChipEntry> _ordered = [];
+    private readonly ToolTip _toolTip = new();
     private string? _selectedKey;
 
     public FilterChipBar()
@@ -40,6 +41,16 @@ public sealed class FilterChipBar : UserControl
         Dock = DockStyle.Top;
         Font = UiTheme.UiFont;
         Controls.Add(_flow);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _toolTip.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 
     /// <summary>是否处于单选高亮模式（筛选芯片）；false 表示纯 KPI 摘要胶囊。</summary>
@@ -91,8 +102,7 @@ public sealed class FilterChipBar : UserControl
 
         if (!string.IsNullOrWhiteSpace(toolTip))
         {
-            var tip = new ToolTip();
-            tip.SetToolTip(button, toolTip);
+            _toolTip.SetToolTip(button, toolTip);
         }
 
         var entry = new ChipEntry(key, button, tone, clickable);

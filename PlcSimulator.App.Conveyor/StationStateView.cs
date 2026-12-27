@@ -1,4 +1,6 @@
 using PlcSimulator.App.Shared;
+using PlcSimulator.Core.Faults;
+using PlcSimulator.Core.Protocols;
 using PlcSimulator.Devices;
 using PlcSimulator.Devices.Stations;
 using PlcSimulator.Hosting;
@@ -277,9 +279,16 @@ public sealed class StationStateView : UserControl
     private void UpdateKpisAndChips(int total, int loadedOrBusy, int blocked, int manual, int fault)
     {
         int connections = _host?.ActiveConnectionCount ?? 0;
-        bool faultEnabled = _host?.FaultInjector.Enabled == true;
-        int faultRules = _host?.FaultInjector.Rules.Count ?? 0;
-        int faultHits = _host?.FaultInjector.Rules.Sum(static r => r.HitCount) ?? 0;
+        IFaultInjector? injector = _host?.FaultInjector;
+        bool globalEnabled = injector?.GlobalEnabled == true;
+        IReadOnlyList<FaultRuleStatus> rules = injector?.Rules ?? [];
+        int activeRules = rules.Count(static r => r.RuntimeEnabled);
+        int faultHits = rules.Sum(static r => r.HitCount);
+        bool faultActive = globalEnabled && activeRules > 0;
+
+        string faultText = faultActive
+            ? $"故障注入 {activeRules}规则 · 命中{faultHits}"
+            : (rules.Count > 0 ? "故障注入 已暂停" : "故障注入 未启用");
 
         _kpiBar.UpdateChip(
             KpiConnections,
@@ -299,8 +308,8 @@ public sealed class StationStateView : UserControl
             manual > 0 ? ChipToneKind.Warning : ChipToneKind.Neutral);
         _kpiBar.UpdateChip(
             KpiFault,
-            faultEnabled ? $"故障注入 {faultRules}规则 · 命中{faultHits}" : "故障注入 未启用",
-            faultEnabled ? ChipToneKind.Error : ChipToneKind.Neutral);
+            faultText,
+            faultActive ? ChipToneKind.Error : ChipToneKind.Neutral);
 
         _filterChips.UpdateChip(FilterAll, $"全部 ({total})");
         _filterChips.UpdateChip(FilterActive, $"有货或作业中 ({loadedOrBusy})");
@@ -533,14 +542,18 @@ public sealed class StationStateView : UserControl
             ? $"站台 {targets[0].Station.StationNo}"
             : $"已选 {targets.Count} 个站台";
 
-        string[] stationChoices = targets[0].Station.Device.Stations
+        string[] stationChoices = targets
+            .SelectMany(static m => m.Station.Device.Stations)
             .Select(static s => s.StationNo)
             .Distinct(StringComparer.Ordinal)
             .ToArray();
 
+        bool taskRequiresInt = targets.All(static m => IsIntegerField(m.Station.Device.ProtocolDefinition, m.Station.Device.ProtocolDefinition.ConveyorSemantics?.TaskNumField));
+        bool toRequiresInt = targets.All(static m => IsIntegerField(m.Station.Device.ProtocolDefinition, m.Station.Device.ProtocolDefinition.ConveyorSemantics?.ToField));
+
         string? initialBarcode = targets.Count == 1 ? targets[0].Snapshot().Barcode : null;
 
-        using var dialog = new CargoInjectDialog(title, stationChoices, initialBarcode);
+        using var dialog = new CargoInjectDialog(title, stationChoices, initialBarcode, taskRequiresInt, toRequiresInt);
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;
@@ -551,6 +564,7 @@ public sealed class StationStateView : UserControl
         string taskCode = dialog.TaskCode;
         string toStationNo = dialog.ToStationNo;
 
+        int busyCount = targets.Count(static m => m.IsBusy);
         Post(() =>
         {
             foreach (ConveyorStationMachine machine in targets)
@@ -558,6 +572,30 @@ public sealed class StationStateView : UserControl
                 machine.InjectCargo(barcode, goodsType, taskCode, toStationNo);
             }
         });
+
+        if (busyCount > 0)
+        {
+            int applied = targets.Count - busyCount;
+            MessageBox.Show(
+                this,
+                applied > 0
+                    ? $"已对 {applied} 个站台执行上货；另有 {busyCount} 个站台正在作业中，已跳过以免中断在途任务。"
+                    : $"选中的 {busyCount} 个站台均正在作业中，已跳过上货。",
+                "批量上货提示",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+    }
+
+    private static bool IsIntegerField(ProtocolDefinition protocol, string? fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName)
+            || !protocol.TryGetField("read", fieldName, out ProtocolFieldConfig field))
+        {
+            return false;
+        }
+
+        return field.DataType is not (FieldKind.Ascii or FieldKind.Hex);
     }
 
     private void ResetAllStations()
