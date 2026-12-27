@@ -464,6 +464,43 @@ public sealed class SrmDeviceRuntime : ISocketDeviceSession, IS7DeviceSession
         return TrySubmitPayload(payload);
     }
 
+    /// <summary>
+    /// 模拟 WCS 将结构化指令写入指令区并提交状态机执行，
+    /// 同步维护数据区及 S7 / Modbus 指令缓存，确保所有传输模式与点位监视一致可见。
+    /// </summary>
+    public bool WriteAndSubmitCommand(in SrmRuntimeCommand command, string? barcode = null)
+    {
+        byte[] payload = new byte[CommandAreaLength];
+        SrmFrames.BuildCommandPayload(ProtocolDefinition, command, payload, WritePolicy);
+
+        if (!string.IsNullOrWhiteSpace(barcode)
+            && ProtocolDefinition.TryGetField("command", "barcode", out ProtocolFieldConfig barcodeField))
+        {
+            FieldCodec.TryWriteText(payload, barcodeField, WritePolicy, barcode.Trim(), out _);
+        }
+
+        lock (_commandSync)
+        {
+            Space.TryWriteBytes(CommandAreaBase, payload);
+
+            if (Config.S7 is { } s7)
+            {
+                Array.Clear(_s7Command);
+                int copyLen = Math.Min(payload.Length, Math.Max(0, _s7Command.Length - s7.CommandPayloadOffset));
+                if (copyLen > 0)
+                {
+                    payload.AsSpan(0, copyLen).CopyTo(_s7Command.AsSpan(s7.CommandPayloadOffset));
+                }
+
+                Array.Clear(_s7Received);
+            }
+
+            Array.Clear(_modbusReceived);
+        }
+
+        return TrySubmitPayload(payload);
+    }
+
     // ---- 指令交接：通信线程 → 引擎线程 ----
 
     public void SubmitCommand(in SrmCommand command)

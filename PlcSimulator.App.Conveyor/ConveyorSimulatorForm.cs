@@ -16,6 +16,7 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
     private readonly TopologyMapView _topologyView = new();
     private readonly PathDiagnosticView _pathView = new();
     private readonly FaultInjectionView _faultView = new();
+    private readonly ConveyorSelfTestView _selfTestView = new();
 
     public ConveyorSimulatorForm(SimulatorSession session)
         : base(session)
@@ -32,6 +33,7 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
         AddTab("产线拓扑", _topologyView, HelpTopic.PathDiagnostic);
         AddTab("路径诊断", _pathView, HelpTopic.PathDiagnostic);
         AddTab("故障注入", _faultView, HelpTopic.FaultInjection);
+        AddTab("模拟 WCS 自测", _selfTestView, HelpTopic.ConveyorState);
 
         ShowCompositionBannerIfNeeded(session);
     }
@@ -46,6 +48,7 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
         _topologyView.Bind(Session.Host);
         _pathView.Bind(Session.Host);
         _faultView.Bind(Session.Host.FaultInjector);
+        _selfTestView.Bind(Session.Host);
 
         SelectTab("点位监视");
     }
@@ -60,6 +63,7 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
             _topologyView.UpdateSnapshots(snapshots);
         }
         _faultView.RefreshHits();
+        _selfTestView.UpdateSnapshots(snapshots);
     }
 
     protected override void ApplyTheme()
@@ -70,6 +74,7 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
         _topologyView.ApplyTheme();
         _pathView.ApplyTheme();
         _faultView.ApplyTheme();
+        _selfTestView.ApplyTheme();
     }
 
     /// <summary>
