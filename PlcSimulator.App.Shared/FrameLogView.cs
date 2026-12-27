@@ -158,6 +158,85 @@ public sealed class FrameLogView : UserControl
         UpdateStatsLabel();
     }
 
+    /// <summary>
+    /// 按时间戳定位并选中最接近的可见报文（优先匹配同 <paramref name="deviceId"/>）。
+    /// 若目标报文被当前筛选条件隐藏，会自动清除筛选并显示非阻塞状态提示后再定位。
+    /// </summary>
+    public string JumpToTimestamp(DateTimeOffset timestamp, string? deviceId = null)
+    {
+        if (_entries.Count == 0)
+        {
+            string emptyMsg = _paused && _pausedBuffer.Count > 0
+                ? $"报文日志当前处于暂停捕获状态（暂存 {_pausedBuffer.Count} 条），请继续捕获后再定位"
+                : "当前尚无报文记录，无法按时间戳定位";
+            _detailTitleLabel.Text = emptyMsg;
+            _detailTitleLabel.ForeColor = UiTheme.Colors.Warning.Fore;
+            return emptyMsg;
+        }
+
+        DateTime targetTime = timestamp.LocalDateTime;
+        int bestAllIndex = FindClosestIndex(_entries, targetTime, deviceId);
+        if (bestAllIndex < 0)
+        {
+            const string noneMsg = "未找到可定位的报文记录";
+            _detailTitleLabel.Text = noneMsg;
+            _detailTitleLabel.ForeColor = UiTheme.Colors.Warning.Fore;
+            return noneMsg;
+        }
+
+        FrameLogEntry targetEntry = _entries[bestAllIndex];
+        int visibleIndex = FindExactOrClosestVisibleIndex(in targetEntry, targetTime, deviceId);
+        bool relaxedFilters = false;
+
+        if (visibleIndex < 0 && HasActiveFilters())
+        {
+            ResetFilterControlsCore();
+            RebuildVisibleEntries();
+            relaxedFilters = true;
+            visibleIndex = FindExactOrClosestVisibleIndex(in targetEntry, targetTime, deviceId);
+        }
+
+        if (visibleIndex < 0 || visibleIndex >= _visibleEntries.Count)
+        {
+            const string missMsg = "未能在当前报文列表中定位目标报文";
+            _detailTitleLabel.Text = missMsg;
+            _detailTitleLabel.ForeColor = UiTheme.Colors.Warning.Fore;
+            return missMsg;
+        }
+
+        FrameLogEntry matched = _visibleEntries[visibleIndex];
+
+        // 定位后暂停自动滚动，避免后续高频报文立刻把选中行滚出视野。
+        if (_autoScrollButton.Checked)
+        {
+            _autoScrollButton.Checked = false;
+        }
+
+        _list.SelectedIndices.Clear();
+        _list.SelectedIndices.Add(visibleIndex);
+        if (_list.IsHandleCreated)
+        {
+            _list.EnsureVisible(visibleIndex);
+            _list.FocusedItem = _list.Items[visibleIndex];
+        }
+
+        _selectedEntry = matched;
+        RenderInspector(in matched);
+
+        double diffMs = Math.Abs((matched.Timestamp - targetTime).TotalMilliseconds);
+        string status = relaxedFilters
+            ? $"已自动清除筛选并定位到报文 {matched.Timestamp:HH:mm:ss.fff}（时间差 {diffMs:F0} ms）"
+            : $"已定位到报文 {matched.Timestamp:HH:mm:ss.fff}（时间差 {diffMs:F0} ms）";
+
+        if (relaxedFilters)
+        {
+            _detailTitleLabel.Text = $"已自动清除筛选定位 · {_detailTitleLabel.Text}";
+            _detailTitleLabel.ForeColor = UiTheme.Colors.Warning.Fore;
+        }
+
+        return status;
+    }
+
     public void ApplyTheme()
     {
         UiTheme.Apply(this);
@@ -488,14 +567,28 @@ public sealed class FrameLogView : UserControl
 
     private void OnResetFilterClick(object? sender, EventArgs e)
     {
+        ResetFilterControlsCore();
+        RebuildVisibleEntries();
+    }
+
+    private void ResetFilterControlsCore()
+    {
         _updatingFilterControls = true;
         try
         {
             _keywordDebounce.Stop();
             _activeKeyword = string.Empty;
             _keywordBox.Clear();
-            _deviceCombo.SelectedIndex = 0;
-            _directionCombo.SelectedIndex = 0;
+            if (_deviceCombo.Items.Count > 0)
+            {
+                _deviceCombo.SelectedIndex = 0;
+            }
+
+            if (_directionCombo.Items.Count > 0)
+            {
+                _directionCombo.SelectedIndex = 0;
+            }
+
             _writesOnlyButton.Checked = false;
             _faultsOnlyButton.Checked = false;
         }
@@ -503,8 +596,71 @@ public sealed class FrameLogView : UserControl
         {
             _updatingFilterControls = false;
         }
+    }
 
-        RebuildVisibleEntries();
+    private bool HasActiveFilters()
+        => _deviceCombo.SelectedIndex > 0
+            || _directionCombo.SelectedIndex > 0
+            || _writesOnlyButton.Checked
+            || _faultsOnlyButton.Checked
+            || _activeKeyword.Length > 0;
+
+    private int FindExactOrClosestVisibleIndex(in FrameLogEntry targetEntry, DateTime targetTime, string? deviceId)
+    {
+        for (int i = 0; i < _visibleEntries.Count; i++)
+        {
+            if (Equals(_visibleEntries[i], targetEntry))
+            {
+                return i;
+            }
+        }
+
+        // 如果可见列表中有时间差同样极近且同设备的条目，优先返回它；否则交给外层放宽筛选。
+        int visibleBest = FindClosestIndex(_visibleEntries, targetTime, deviceId);
+        if (visibleBest < 0)
+        {
+            return -1;
+        }
+
+        long allDiff = Math.Abs((targetEntry.Timestamp - targetTime).Ticks);
+        long visibleDiff = Math.Abs((_visibleEntries[visibleBest].Timestamp - targetTime).Ticks);
+        return visibleDiff <= allDiff ? visibleBest : -1;
+    }
+
+    private static int FindClosestIndex(IReadOnlyList<FrameLogEntry> source, DateTime targetTime, string? deviceId)
+    {
+        if (source.Count == 0)
+        {
+            return -1;
+        }
+
+        bool filterDevice = !string.IsNullOrWhiteSpace(deviceId);
+        int bestDeviceIndex = -1;
+        long bestDeviceDiff = long.MaxValue;
+        int bestAnyIndex = -1;
+        long bestAnyDiff = long.MaxValue;
+
+        for (int i = 0; i < source.Count; i++)
+        {
+            FrameLogEntry entry = source[i];
+            long diff = Math.Abs((entry.Timestamp - targetTime).Ticks);
+
+            if (diff < bestAnyDiff)
+            {
+                bestAnyDiff = diff;
+                bestAnyIndex = i;
+            }
+
+            if (filterDevice
+                && string.Equals(entry.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)
+                && diff < bestDeviceDiff)
+            {
+                bestDeviceDiff = diff;
+                bestDeviceIndex = i;
+            }
+        }
+
+        return bestDeviceIndex >= 0 ? bestDeviceIndex : bestAnyIndex;
     }
 
     private void OnPauseCheckedChanged(object? sender, EventArgs e)

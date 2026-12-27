@@ -59,12 +59,29 @@ public sealed record FaultRuleStatus(
     int HitCount,
     bool RuntimeEnabled);
 
+/// <summary>故障规则命中时发出的轻量结构化通知。</summary>
+public readonly record struct FaultHitInfo(
+    string RuleName,
+    string Effect,
+    string DeviceId,
+    string StationNo,
+    string ConnectionId,
+    string RemoteAddress,
+    string Detail);
+
 /// <summary>
 /// 故障注入门面。支持运行时无锁热更新规则、全局开关控制、命中统计与配置快照导出。
 /// </summary>
 public interface IFaultInjector
 {
     bool Enabled { get; }
+
+    /// <summary>故障规则命中时触发（无锁调用，订阅方需保持轻量无阻塞）。</summary>
+    event Action<FaultHitInfo>? FaultHit
+    {
+        add { }
+        remove { }
+    }
 
     /// <summary>全局总开关状态。关闭时所有故障规则与心跳抑制均不生效。</summary>
     bool GlobalEnabled { get; }

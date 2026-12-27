@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using PlcSimulator.Core.Events;
 using PlcSimulator.Core.Interactions;
 using PlcSimulator.Devices.Srm;
 using PlcSimulator.Devices.Stations;
@@ -200,6 +201,7 @@ public sealed class DeviceInteractionCoordinator
         : IDeviceInteractionGateway, IDisposable
     {
         private readonly ConcurrentDictionary<Guid, HandoffTicket> _tickets = new();
+        private readonly ConcurrentDictionary<Guid, string> _lastWaitReasons = new();
         public Guid Id { get; } = Guid.NewGuid();
         public SimulatorHost Host { get; } = host;
 
@@ -217,8 +219,11 @@ public sealed class DeviceInteractionCoordinator
                 .Where(x => x.Station is not null).ToArray();
             if (matches.Length != 1)
             {
-                ticket.Wait(matches.Length == 0 ? $"站台 {ticket.Request.StationNo} 未运行或不存在"
-                    : $"站台 {ticket.Request.StationNo} 在多个运行配置中重复");
+                string waitReason = matches.Length == 0
+                    ? $"站台 {ticket.Request.StationNo} 未运行或不存在"
+                    : $"站台 {ticket.Request.StationNo} 在多个运行配置中重复";
+                ticket.Wait(waitReason);
+                RecordWait(ticket, waitReason);
                 return;
             }
 
@@ -242,26 +247,66 @@ public sealed class DeviceInteractionCoordinator
                     if (count != 1) { return HandoffResult.Wait("目标站台映射不唯一"); }
                     return target.Station!.TryHandoff(ticket.Request);
                 });
-                if (applied && ticket.Result.Status == HandoffStatus.Completed)
+                if (!applied)
                 {
+                    return;
+                }
+
+                if (ticket.Result.Status == HandoffStatus.Completed)
+                {
+                    _lastWaitReasons.TryRemove(ticket.Request.ActionId, out _);
+                    string opText = FormatOperation(ticket.Request.Operation);
                     string message = $"设备交接：{ticket.Request.DeviceId} 货叉{ticket.Request.ForkNo} "
                         + $"{ticket.Request.Operation} → 站台 {ticket.Request.StationNo}，动作 {ticket.Request.ActionId}";
+                    string summary = $"交接完成：{ticket.Request.DeviceId} 货叉{ticket.Request.ForkNo} {opText} → 站台 {ticket.Request.StationNo}";
+                    string detail = $"堆垛机={ticket.Request.DeviceId}，货叉={ticket.Request.ForkNo}，操作={opText}，"
+                        + $"站台={ticket.Request.StationNo}，动作ID={ticket.Request.ActionId}";
+
                     target.Endpoint.Host.Log?.Invoke(message);
-                    if (target.Endpoint != this) { Host.Log?.Invoke(message); }
+                    target.Endpoint.Host.EventLog.Add(
+                        SimulatorEventCategory.Handover,
+                        SimulatorEventLevel.Info,
+                        ticket.Request.DeviceId,
+                        ticket.Request.StationNo,
+                        summary,
+                        detail);
+
+                    if (target.Endpoint != this)
+                    {
+                        Host.Log?.Invoke(message);
+                        Host.EventLog.Add(
+                            SimulatorEventCategory.Handover,
+                            SimulatorEventLevel.Info,
+                            ticket.Request.DeviceId,
+                            ticket.Request.StationNo,
+                            summary,
+                            detail);
+                    }
+                }
+                else if (ticket.Result.Status == HandoffStatus.Waiting)
+                {
+                    RecordWait(ticket, ticket.Result.Reason, target.Endpoint.Host);
                 }
             });
-            if (!queued) { ticket.Wait("目标引擎已停止，等待重新启动"); }
+            if (!queued)
+            {
+                const string reason = "目标引擎已停止，等待重新启动";
+                ticket.Wait(reason);
+                RecordWait(ticket, reason);
+            }
         }
 
         public void Release(HandoffTicket ticket)
         {
             ticket.Cancel();
             _tickets.TryRemove(ticket.Request.ActionId, out _);
+            _lastWaitReasons.TryRemove(ticket.Request.ActionId, out _);
         }
 
         public void CancelPending()
         {
             foreach (HandoffTicket ticket in _tickets.Values) { Release(ticket); }
+            _lastWaitReasons.Clear();
         }
 
         public void Dispose()
@@ -269,5 +314,47 @@ public sealed class DeviceInteractionCoordinator
             CancelPending();
             owner._hosts.TryRemove(Id, out _);
         }
+
+        private void RecordWait(HandoffTicket ticket, string reason, SimulatorHost? targetHost = null)
+        {
+            // 对同一动作的相同等待原因做去重，避免 200ms 轮询刷屏写入事件时间线。
+            if (_lastWaitReasons.TryGetValue(ticket.Request.ActionId, out string? previous)
+                && string.Equals(previous, reason, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _lastWaitReasons[ticket.Request.ActionId] = reason;
+            string opText = FormatOperation(ticket.Request.Operation);
+            string summary = $"交接等待：{ticket.Request.DeviceId} 货叉{ticket.Request.ForkNo} {opText} → 站台 {ticket.Request.StationNo}（{reason}）";
+            string detail = $"堆垛机={ticket.Request.DeviceId}，货叉={ticket.Request.ForkNo}，操作={opText}，"
+                + $"站台={ticket.Request.StationNo}，等待原因={reason}，动作ID={ticket.Request.ActionId}";
+
+            Host.EventLog.Add(
+                SimulatorEventCategory.Handover,
+                SimulatorEventLevel.Warning,
+                ticket.Request.DeviceId,
+                ticket.Request.StationNo,
+                summary,
+                detail);
+
+            if (targetHost is not null && !ReferenceEquals(targetHost, Host))
+            {
+                targetHost.EventLog.Add(
+                    SimulatorEventCategory.Handover,
+                    SimulatorEventLevel.Warning,
+                    ticket.Request.DeviceId,
+                    ticket.Request.StationNo,
+                    summary,
+                    detail);
+            }
+        }
+
+        private static string FormatOperation(HandoffOperation operation) => operation switch
+        {
+            HandoffOperation.Pick => "取货",
+            HandoffOperation.Put => "放货",
+            _ => operation.ToString(),
+        };
     }
 }

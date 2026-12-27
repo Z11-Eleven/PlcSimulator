@@ -48,6 +48,8 @@ public abstract class SimulatorWindowBase : Form
     private readonly Label _bannerLabel = new();
     private readonly Panel _workspaceHost = new() { Dock = DockStyle.Fill, Padding = new Padding(8, 6, 8, 6) };
     private readonly ThemedTabControl _tabs = new();
+    private readonly ConnectionsView _connectionsView = new();
+    private readonly EventTimelineView _timelineView = new();
     private readonly FrameLogView _frameView = new();
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _runLabel = new("已停止");
@@ -82,6 +84,7 @@ public abstract class SimulatorWindowBase : Form
         Session.Reloaded += OnSessionReloaded;
         Session.Logged += OnSessionLogged;
         UiTheme.Changed += OnThemeChanged;
+        _timelineView.EventActivated += OnTimelineEventActivated;
 
         _uiTimer.Interval = UiRefreshMs;
         _uiTimer.Tick += OnUiTick;
@@ -139,9 +142,12 @@ public abstract class SimulatorWindowBase : Form
         if (!_frameLogTabAdded)
         {
             _frameLogTabAdded = true;
+            AddTab("在线连接", _connectionsView, HelpTopic.Connections);
+            AddTab("事件时间线", _timelineView, HelpTopic.EventTimeline);
             AddTab("报文日志", _frameView, HelpTopic.FrameLog);
         }
 
+        BindSharedViews();
         BindSession();
 
         // 窗口可能后开：把会话已经攒下的日志补显示一条，免得看起来像什么都没发生。
@@ -182,6 +188,8 @@ public abstract class SimulatorWindowBase : Form
         UiTheme.Apply(this);
         UiTheme.Banner(_banner, _bannerLabel);
         _pathLabel.ForeColor = UiTheme.Colors.Muted;
+        _connectionsView.ApplyTheme();
+        _timelineView.ApplyTheme();
         _frameView.ApplyTheme();
         UpdateRunState();
     }
@@ -206,6 +214,7 @@ public abstract class SimulatorWindowBase : Form
         Session.Reloaded -= OnSessionReloaded;
         Session.Logged -= OnSessionLogged;
         UiTheme.Changed -= OnThemeChanged;
+        _timelineView.EventActivated -= OnTimelineEventActivated;
         base.OnFormClosed(e);
     }
 
@@ -291,6 +300,12 @@ public abstract class SimulatorWindowBase : Form
         try
         {
             PullFrameLog();
+            _timelineView.PullEvents();
+            if (_connectionsView.Visible)
+            {
+                _connectionsView.RefreshIfAuto();
+            }
+
             UpdateRunState();
             RefreshSession();
         }
@@ -298,6 +313,20 @@ public abstract class SimulatorWindowBase : Form
         {
             SetStatus($"刷新失败：{ex.Message}");
         }
+    }
+
+    private void BindSharedViews()
+    {
+        _connectionsView.Bind(Session, SetStatus);
+        _timelineView.Bind(Session);
+    }
+
+    private void OnTimelineEventActivated(DateTimeOffset timestamp, string? deviceId)
+    {
+        PullFrameLog();
+        SelectTab("报文日志");
+        string status = _frameView.JumpToTimestamp(timestamp, deviceId);
+        SetStatus(status);
     }
 
     /// <summary>从这份会话自己的环形缓冲增量拉报文——每份配置一条流水，互不掺和。</summary>
@@ -529,6 +558,7 @@ public abstract class SimulatorWindowBase : Form
 
         BeginInvoke(() =>
         {
+            BindSharedViews();
             BindSession();
             UpdateRunState();
 

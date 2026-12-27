@@ -30,6 +30,8 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
 
     public bool GlobalEnabled => Volatile.Read(ref _snapshot).GlobalEnabled;
 
+    public event Action<FaultHitInfo>? FaultHit;
+
     public IReadOnlyList<FaultRuleStatus> Rules
     {
         get
@@ -62,6 +64,14 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
         {
             if (rule.TryMatch(in context, out FaultDecision decision))
             {
+                NotifyFaultHit(
+                    decision.RuleName ?? rule.Name,
+                    rule.EffectText,
+                    context.DeviceId,
+                    string.Empty,
+                    context.ConnectionId,
+                    context.RemoteAddress,
+                    FormatFrameHitDetail(in context, in decision));
                 return decision;
             }
         }
@@ -81,11 +91,66 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
         {
             if (rule.TryMatchHeartbeat(deviceId, stationNo))
             {
+                NotifyFaultHit(
+                    rule.Name,
+                    rule.EffectText,
+                    deviceId,
+                    stationNo,
+                    string.Empty,
+                    string.Empty,
+                    $"设备 {deviceId} 站台 {stationNo} 完成心跳被故障规则「{rule.Name}」抑制");
                 return true;
             }
         }
 
         return false;
+    }
+
+    private void NotifyFaultHit(
+        string ruleName,
+        string effect,
+        string deviceId,
+        string stationNo,
+        string connectionId,
+        string remoteAddress,
+        string detail)
+    {
+        Action<FaultHitInfo>? handler = FaultHit;
+        if (handler is null)
+        {
+            return;
+        }
+
+        try
+        {
+            handler(new FaultHitInfo(ruleName, effect, deviceId, stationNo, connectionId, remoteAddress, detail));
+        }
+        catch
+        {
+            // 协议热路径保护：事件订阅方异常不得影响请求处理。
+        }
+    }
+
+    private static string FormatFrameHitDetail(in FaultRequestContext context, in FaultDecision decision)
+    {
+        string role = context.Role switch
+        {
+            ConnectionRole.Read => "读",
+            ConnectionRole.Write => "写",
+            _ => "未知",
+        };
+        string actionDesc = decision.Action switch
+        {
+            FaultAction.SilentDrop => "静默不响应",
+            FaultAction.CloseConnection => "断开连接",
+            FaultAction.ExceptionResponse => $"异常响应 0x{decision.ExceptionCode:X2}",
+            FaultAction.DelayThenPass => $"延迟 {decision.DelayMs}ms 后放行",
+            FaultAction.DelayThenException => $"延迟 {decision.DelayMs}ms 后异常 0x{decision.ExceptionCode:X2}",
+            _ => decision.Action.ToString(),
+        };
+        return $"规则「{decision.RuleName}」命中：设备={context.DeviceId}，连接={context.ConnectionId}，"
+            + $"来源={context.RemoteAddress}，角色={role}，FC=0x{context.FunctionCode:X2}，"
+            + $"地址={context.Address}，数量={context.Quantity} → {actionDesc}";
     }
 
     public void SetGlobalEnabled(bool enabled)
@@ -482,6 +547,8 @@ public sealed class ConfiguredFaultInjector : IFaultInjector
         }
 
         public string Name { get; }
+
+        public string EffectText => _effectText;
 
         public bool RuntimeEnabled { get; }
 

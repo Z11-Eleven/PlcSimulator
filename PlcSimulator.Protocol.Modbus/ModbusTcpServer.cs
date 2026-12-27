@@ -69,6 +69,8 @@ public sealed class ModbusTcpServer : IProtocolServer
 
     public int ActiveConnectionCount => Math.Max(0, Volatile.Read(ref _activeConnections));
 
+    public event Action<ClientConnectionEvent>? ConnectionEvent;
+
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
         if (IsRunning)
@@ -177,7 +179,7 @@ public sealed class ModbusTcpServer : IProtocolServer
                 continue;
             }
 
-            if (active.TryForceDisconnect())
+            if (active.TryForceDisconnect(manualKick: false))
             {
                 disconnected++;
                 if (active.Task is { } task)
@@ -193,6 +195,83 @@ public sealed class ModbusTcpServer : IProtocolServer
         }
 
         return disconnected;
+    }
+
+    public IReadOnlyList<ClientConnectionSnapshot> GetClientConnections()
+    {
+        List<ActiveConnection> snapshot = [.. _activeClients.Values];
+        snapshot.Sort(static (a, b) => a.Sequence.CompareTo(b.Sequence));
+        return [.. snapshot.Select(static c => c.ToSnapshot())];
+    }
+
+    public async Task<bool> DisconnectClientAsync(string connectionId)
+    {
+        if (string.IsNullOrWhiteSpace(connectionId))
+        {
+            return false;
+        }
+
+        ActiveConnection? target = null;
+        foreach (ActiveConnection active in _activeClients.Values)
+        {
+            if (string.Equals(active.SnapshotConnectionId, connectionId, StringComparison.OrdinalIgnoreCase))
+            {
+                target = active;
+                break;
+            }
+        }
+
+        if (target is null || !target.TryForceDisconnect(manualKick: true))
+        {
+            return false;
+        }
+
+        if (target.Task is { } task)
+        {
+            await Task.WhenAny(task, Task.Delay(500)).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    public IReadOnlyList<ListenEndpointSnapshot> GetListenEndpoints()
+    {
+        if (_listeners.Count > 0)
+        {
+            ActiveConnection[] clients = [.. _activeClients.Values];
+            List<ListenEndpointSnapshot> results = new(_listeners.Count);
+            foreach (ListenerContext ctx in _listeners)
+            {
+                int count = clients.Count(c => ReferenceEquals(c.Context, ctx));
+                string devices = FormatDevices(ctx.Resolver);
+                results.Add(new ListenEndpointSnapshot(
+                    ProtocolName,
+                    $"{ctx.EndPoint.Address}:{ctx.EndPoint.Port}",
+                    devices,
+                    count));
+            }
+
+            return results;
+        }
+
+        return
+        [
+            .. _endpoints.Select(ep => new ListenEndpointSnapshot(
+                ProtocolName,
+                $"{ep.Address}:{ep.Port}",
+                FormatDevices(ep.Resolver),
+                0))
+        ];
+    }
+
+    private static string FormatDevices(IModbusDeviceResolver resolver)
+    {
+        if (resolver.Devices.Count == 0)
+        {
+            return "Modbus";
+        }
+
+        return string.Join(", ", resolver.Devices.Select(static d => d.DeviceId));
     }
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
@@ -220,6 +299,7 @@ public sealed class ModbusTcpServer : IProtocolServer
             }
 
             string remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown";
+            string remoteEndpoint = client.Client.RemoteEndPoint?.ToString() ?? remoteIp;
             int active = _connectionsPerIp.AddOrUpdate(remoteIp, 1, static (_, current) => current + 1);
 
             if (active > _options.MaxConnectionsPerIp)
@@ -237,8 +317,16 @@ public sealed class ModbusTcpServer : IProtocolServer
             Interlocked.Increment(ref _activeConnections);
             var connectionState = new ConnectionState();
             var disconnectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var activeConnection = new ActiveConnection(client, context, connectionId, connectionState, disconnectCts);
+            var activeConnection = new ActiveConnection(
+                sequence,
+                client,
+                context,
+                connectionId,
+                remoteEndpoint,
+                connectionState,
+                disconnectCts);
             _activeClients[sequence] = activeConnection;
+            RaiseConnectionEvent(ClientConnectionEventKind.Connected, activeConnection, "客户端建立连接");
             activeConnection.Task = Task.Run(
                 () => HandleConnectionAsync(sequence, activeConnection, remoteIp, cancellationToken),
                 CancellationToken.None);
@@ -260,6 +348,7 @@ public sealed class ModbusTcpServer : IProtocolServer
         // 每条连接自己的空闲令牌：每收到一帧就重置，卡死不发的连接会自己让出配额。
         using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(connectionToken);
         ResetIdleTimeout(idleCts);
+        string disconnectReason = "连接关闭";
 
         try
         {
@@ -280,11 +369,13 @@ public sealed class ModbusTcpServer : IProtocolServer
 
                     if (!ModbusFrames.TryReadHeader(header, out ushort transactionId, out ushort protocolId, out ushort length))
                     {
+                        disconnectReason = "无效 MBAP 头";
                         break;
                     }
 
                     if (protocolId != 0 || length < ModbusFrames.MinLengthField)
                     {
+                        disconnectReason = $"非法 MBAP 头（protocolId={protocolId}, length={length}）";
                         LogControl(context, connectionId, $"非法 MBAP 头：protocolId={protocolId} length={length}，关闭连接");
                         break;
                     }
@@ -292,6 +383,7 @@ public sealed class ModbusTcpServer : IProtocolServer
                     int pduLength = length - 1;
                     byte[] pdu = new byte[pduLength];
                     await stream.ReadExactlyAsync(pdu, idleCts.Token).ConfigureAwait(false);
+                    activeConnection.RecordReceive(ModbusFrames.MbapHeaderLength + pdu.Length);
 
                     byte unitId = header[6];
                     FrameOutcome outcome = await ProcessFrameAsync(
@@ -306,6 +398,7 @@ public sealed class ModbusTcpServer : IProtocolServer
 
                     if (outcome.CloseConnection)
                     {
+                        disconnectReason = "故障规则断开连接";
                         break;
                     }
 
@@ -316,48 +409,67 @@ public sealed class ModbusTcpServer : IProtocolServer
                     }
 
                     await stream.WriteAsync(outcome.Response, idleCts.Token).ConfigureAwait(false);
+                    activeConnection.RecordSend(outcome.Response.Length);
                 }
             }
         }
         catch (EndOfStreamException)
         {
             // 对端正常关闭。
+            disconnectReason = "客户端正常断开";
         }
         catch (OperationCanceledException) when (activeConnection.IsForceDisconnected)
         {
-            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", connectionState.LastDeviceId);
+            disconnectReason = activeConnection.IsManualKick ? "管理员手动踢断" : "故障注入强制断连";
+            LogControl(context, connectionId,
+                activeConnection.IsManualKick ? "在线连接监视器：手动踢断连接" : "故障注入「强制断开当前连接」：断开连接",
+                connectionState.LastDeviceId);
         }
         catch (OperationCanceledException) when (!serverToken.IsCancellationRequested)
         {
+            disconnectReason = $"空闲超过 {_options.IdleTimeoutMs / 1000} 秒超时关闭";
             LogControl(context, connectionId, $"空闲超过 {_options.IdleTimeoutMs / 1000} 秒，关闭连接", connectionState.LastDeviceId);
         }
         catch (OperationCanceledException)
         {
             // 服务停止。
+            disconnectReason = "服务端停止";
         }
         catch (IOException) when (activeConnection.IsForceDisconnected)
         {
-            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", connectionState.LastDeviceId);
+            disconnectReason = activeConnection.IsManualKick ? "管理员手动踢断" : "故障注入强制断连";
+            LogControl(context, connectionId,
+                activeConnection.IsManualKick ? "在线连接监视器：手动踢断连接" : "故障注入「强制断开当前连接」：断开连接",
+                connectionState.LastDeviceId);
         }
         catch (IOException)
         {
             // 连接被重置。
+            disconnectReason = "对端重置连接";
         }
         catch (SocketException) when (activeConnection.IsForceDisconnected)
         {
-            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", connectionState.LastDeviceId);
+            disconnectReason = activeConnection.IsManualKick ? "管理员手动踢断" : "故障注入强制断连";
+            LogControl(context, connectionId,
+                activeConnection.IsManualKick ? "在线连接监视器：手动踢断连接" : "故障注入「强制断开当前连接」：断开连接",
+                connectionState.LastDeviceId);
         }
         catch (SocketException)
         {
             // 连接被重置。
+            disconnectReason = "对端重置连接";
         }
         catch (ObjectDisposedException) when (activeConnection.IsForceDisconnected)
         {
-            LogControl(context, connectionId, "故障注入「强制断开当前连接」：断开连接", connectionState.LastDeviceId);
+            disconnectReason = activeConnection.IsManualKick ? "管理员手动踢断" : "故障注入强制断连";
+            LogControl(context, connectionId,
+                activeConnection.IsManualKick ? "在线连接监视器：手动踢断连接" : "故障注入「强制断开当前连接」：断开连接",
+                connectionState.LastDeviceId);
         }
         catch (Exception ex)
         {
             // 兜底：寄存器层或故障注入器抛出的意外异常不能让连接无声消失、无人知晓。
+            disconnectReason = $"连接处理异常：{ex.Message}";
             LogControl(context, connectionId, $"连接处理异常：{ex.Message}", connectionState.LastDeviceId);
         }
         finally
@@ -366,6 +478,12 @@ public sealed class ModbusTcpServer : IProtocolServer
             activeConnection.DisconnectCts.Dispose();
             Interlocked.Decrement(ref _activeConnections);
             _connectionsPerIp.AddOrUpdate(remoteIp, 0, static (_, current) => Math.Max(0, current - 1));
+            RaiseConnectionEvent(
+                activeConnection.IsForceDisconnected
+                    ? ClientConnectionEventKind.ForceDisconnected
+                    : ClientConnectionEventKind.Disconnected,
+                activeConnection,
+                disconnectReason);
         }
     }
 
@@ -586,6 +704,34 @@ public sealed class ModbusTcpServer : IProtocolServer
             null,
             0));
 
+    private void RaiseConnectionEvent(
+        ClientConnectionEventKind kind,
+        ActiveConnection connection,
+        string reason)
+    {
+        Action<ClientConnectionEvent>? handler = ConnectionEvent;
+        if (handler is null)
+        {
+            return;
+        }
+
+        try
+        {
+            handler(new ClientConnectionEvent(
+                kind,
+                connection.SnapshotConnectionId,
+                ProtocolName,
+                connection.ListenEndpointText,
+                connection.RemoteEndpointText,
+                connection.ResolveDeviceId(),
+                reason));
+        }
+        catch
+        {
+            // 协议层隔离事件订阅异常。
+        }
+    }
+
     private sealed record ListenerContext(
         TcpListener Listener,
         IModbusDeviceResolver Resolver,
@@ -594,28 +740,107 @@ public sealed class ModbusTcpServer : IProtocolServer
 
     private readonly record struct FrameOutcome(byte[]? Response, bool CloseConnection);
 
-    private sealed class ActiveConnection(
-        TcpClient client,
-        ListenerContext context,
-        string connectionId,
-        ConnectionState state,
-        CancellationTokenSource disconnectCts)
+    private sealed class ActiveConnection
     {
         private int _forceDisconnected;
+        private int _manualKick;
+        private long _bytesReceived;
+        private long _bytesSent;
+        private long _framesReceived;
+        private long _framesSent;
+        private long _lastActivityUtcTicks;
 
-        public TcpClient Client { get; } = client;
+        public ActiveConnection(
+            long sequence,
+            TcpClient client,
+            ListenerContext context,
+            string connectionId,
+            string remoteEndpointText,
+            ConnectionState state,
+            CancellationTokenSource disconnectCts)
+        {
+            Sequence = sequence;
+            Client = client;
+            Context = context;
+            ConnectionId = connectionId;
+            SnapshotConnectionId = $"modbus-{sequence}";
+            ListenEndpointText = $"{context.EndPoint.Address}:{context.EndPoint.Port}";
+            RemoteEndpointText = remoteEndpointText;
+            State = state;
+            DisconnectCts = disconnectCts;
+            ConnectedAt = DateTimeOffset.Now;
+            _lastActivityUtcTicks = ConnectedAt.UtcTicks;
+        }
 
-        public ListenerContext Context { get; } = context;
+        public long Sequence { get; }
 
-        public string ConnectionId { get; } = connectionId;
+        public TcpClient Client { get; }
 
-        public ConnectionState State { get; } = state;
+        public ListenerContext Context { get; }
 
-        public CancellationTokenSource DisconnectCts { get; } = disconnectCts;
+        public string ConnectionId { get; }
+
+        public string SnapshotConnectionId { get; }
+
+        public string ListenEndpointText { get; }
+
+        public string RemoteEndpointText { get; }
+
+        public DateTimeOffset ConnectedAt { get; }
+
+        public ConnectionState State { get; }
+
+        public CancellationTokenSource DisconnectCts { get; }
 
         public Task? Task { get; set; }
 
         public bool IsForceDisconnected => Volatile.Read(ref _forceDisconnected) != 0;
+
+        public bool IsManualKick => Volatile.Read(ref _manualKick) != 0;
+
+        public void RecordReceive(int byteCount)
+        {
+            Interlocked.Add(ref _bytesReceived, byteCount);
+            Interlocked.Increment(ref _framesReceived);
+            Interlocked.Exchange(ref _lastActivityUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
+
+        public void RecordSend(int byteCount)
+        {
+            Interlocked.Add(ref _bytesSent, byteCount);
+            Interlocked.Increment(ref _framesSent);
+            Interlocked.Exchange(ref _lastActivityUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
+
+        public string? ResolveDeviceId()
+        {
+            if (!string.IsNullOrWhiteSpace(State.LastDeviceId))
+            {
+                return State.LastDeviceId;
+            }
+
+            return Context.Resolver.Devices.Count == 1 ? Context.Resolver.Devices[0].DeviceId : null;
+        }
+
+        public ClientConnectionSnapshot ToSnapshot()
+        {
+            DateTimeOffset lastActivity = new DateTimeOffset(
+                Interlocked.Read(ref _lastActivityUtcTicks),
+                TimeSpan.Zero).ToLocalTime();
+
+            return new ClientConnectionSnapshot(
+                SnapshotConnectionId,
+                "Modbus",
+                ListenEndpointText,
+                RemoteEndpointText,
+                ConnectedAt,
+                Interlocked.Read(ref _bytesReceived),
+                Interlocked.Read(ref _bytesSent),
+                Interlocked.Read(ref _framesReceived),
+                Interlocked.Read(ref _framesSent),
+                lastActivity,
+                ResolveDeviceId());
+        }
 
         public bool MatchesDevice(string? deviceId)
         {
@@ -640,11 +865,16 @@ public sealed class ModbusTcpServer : IProtocolServer
             return false;
         }
 
-        public bool TryForceDisconnect()
+        public bool TryForceDisconnect(bool manualKick)
         {
             if (Interlocked.Exchange(ref _forceDisconnected, 1) != 0)
             {
                 return false;
+            }
+
+            if (manualKick)
+            {
+                Volatile.Write(ref _manualKick, 1);
             }
 
             CloseSilently();
