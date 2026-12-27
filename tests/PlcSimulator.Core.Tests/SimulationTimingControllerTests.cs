@@ -88,5 +88,11 @@ public class SimulationTimingControllerTests
         Assert.False(controller.DelayOverrides.HasAnyOverride);
         Assert.Equal(3000, controller.ResolveActionDelayMs(3000));
         Assert.Equal(200, controller.ResolveJitterMs(200));
+
+        // NEW-A-04：未设置热调覆写时，静态配置极大值也统一钳位到 MaxDelayMs，防止整型溢出
+        Assert.Equal(SimulationTimingController.MaxDelayMs, controller.ResolveActionDelayMs(int.MaxValue));
+        Assert.Equal(SimulationTimingController.MaxDelayMs, controller.ResolveTransferDelayMs(int.MaxValue));
+        Assert.Equal(SimulationTimingController.MaxDelayMs, controller.ResolveTravelDelayMs(int.MaxValue));
+        Assert.Equal(SimulationTimingController.MaxDelayMs, controller.ResolveJitterMs(int.MaxValue));
     }
 }

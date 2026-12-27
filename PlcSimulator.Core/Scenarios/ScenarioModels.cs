@@ -226,7 +226,7 @@ public sealed record ScenarioRunReport(
 
     public int SkippedCount => StepResults.Count(static s => s.Outcome == ScenarioStepOutcome.Skipped);
 
-    public bool AllPassed => FailedCount == 0 && CancelledCount == 0 && PassedCount == TotalSteps;
+    public bool AllPassed => TotalSteps > 0 && FailedCount == 0 && CancelledCount == 0 && PassedCount == TotalSteps;
 
     public string ToJson() => JsonSerializer.Serialize(this, ScenarioDefinition.SerializerOptions);
 

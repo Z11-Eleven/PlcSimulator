@@ -247,16 +247,16 @@ public sealed class SimulationTimingController
     // ---- 延时解析与倍率计算 ----
 
     public int ResolveActionDelayMs(int configuredMs)
-        => Math.Max(0, DelayOverrides.ActionDelayMs ?? configuredMs);
+        => Math.Clamp(DelayOverrides.ActionDelayMs ?? configuredMs, 0, MaxDelayMs);
 
     public int ResolveTransferDelayMs(int configuredMs)
-        => Math.Max(0, DelayOverrides.TransferDelayMs ?? configuredMs);
+        => Math.Clamp(DelayOverrides.TransferDelayMs ?? configuredMs, 0, MaxDelayMs);
 
     public int ResolveTravelDelayMs(int configuredMs)
-        => Math.Max(0, DelayOverrides.TravelDelayMs ?? configuredMs);
+        => Math.Clamp(DelayOverrides.TravelDelayMs ?? configuredMs, 0, MaxDelayMs);
 
     public int ResolveJitterMs(int configuredMs)
-        => Math.Max(0, DelayOverrides.JitterMs ?? configuredMs);
+        => Math.Clamp(DelayOverrides.JitterMs ?? configuredMs, 0, MaxDelayMs);
 
     /// <summary>计算一次物理 tick 在当前倍率下对应的虚拟仿真时间推进步长（安全保底 >= 1ms）。</summary>
     public TimeSpan ComputeEffectiveDelta(TimeSpan baseTick)

@@ -435,9 +435,6 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
     }
 
     public void ClearFieldInArea(string area, string? fieldName)
-        => ClearFieldInArea(area, fieldName, protectedOffsets: null);
-
-    private void ClearFieldInArea(string area, string? fieldName, HashSet<int>? protectedOffsets)
     {
         if (string.IsNullOrWhiteSpace(fieldName)
             || !Device.ProtocolDefinition.TryGetField(area, fieldName, out ProtocolFieldConfig field))
@@ -448,25 +445,10 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
         (DeviceRegisterSpace space, int baseOffset, ByteOrderPolicy policy) = ResolveSpace(area);
         if (field.DataType == FieldKind.Bit)
         {
-            if (FieldCodec.TryResolvePhysicalBit(field, policy, out int relByte, out int bitInByte)
-                && (protectedOffsets is null || !protectedOffsets.Contains(relByte)))
+            if (FieldCodec.TryResolvePhysicalBit(field, policy, out int relByte, out int bitInByte))
             {
                 byte mask = (byte)(1 << bitInByte);
                 space.TryModifyByte(baseOffset + relByte, mask, 0);
-            }
-
-            return;
-        }
-
-        if (protectedOffsets is { Count: > 0 })
-        {
-            byte[] zero = [0];
-            foreach (int idx in field.ResolvePhysicalByteOffsets())
-            {
-                if (!protectedOffsets.Contains(idx))
-                {
-                    space.TryWriteBytes(baseOffset + idx, zero);
-                }
             }
 
             return;
@@ -581,24 +563,10 @@ public sealed class StationRuntime(DeviceRuntime device, StationConfig config)
         ConveyorSemanticsConfig sem = Device.ProtocolDefinition.ConveyorSemantics ?? new ConveyorSemanticsConfig();
         string?[] fields = [sem.TaskNumField, sem.GoodsTypeField, sem.FromField, sem.ToField, sem.BarcodeField];
 
-        HashSet<int>? protectedReadOffsets = null;
-        if (!string.IsNullOrWhiteSpace(sem.HandshakeField)
-            && Device.ProtocolDefinition.TryGetField("read", sem.HandshakeField, out ProtocolFieldConfig hsField))
-        {
-            protectedReadOffsets = [.. hsField.ResolvePhysicalByteOffsets()];
-        }
-
         foreach (string? name in fields)
         {
-            ClearFieldInArea("read", name, protectedReadOffsets);
-            ClearFieldInArea("write", name, ReferenceEquals(Device.WriteSpace, Device.Space) ? protectedReadOffsets : null);
-        }
-
-        if (Config.S7 is not null
-            && Device.Config.S7Conveyor is null
-            && !ReferenceEquals(Device.WriteSpace, Device.Space))
-        {
-            WriteS7Command(0);
+            ClearFieldInArea("read", name);
+            ClearFieldInArea("write", name);
         }
     }
 

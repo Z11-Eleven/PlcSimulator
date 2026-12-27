@@ -341,6 +341,7 @@ internal sealed class WorkbenchForm : Form
     {
         if (disposing)
         {
+            UiTheme.Changed -= OnThemeChanged;
             _uiTimer.Dispose();
             _treeMenu.Dispose();
         }

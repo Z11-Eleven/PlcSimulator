@@ -87,6 +87,9 @@ public class ConveyorS7EndToEndTests
             Assert.Equal(255, await client.WriteAsync(writeDb, writeOffset + 2, new byte[] { 0, 1 }));
         }
         await Wait(() => host.Engine.Find("1001")!.State == StationState.Done);
+        // NEW-A-02：确认进入 Done 后不会因 DepartToTarget 提前清零 S7Command 而在下一拍秒回 Idle
+        await Task.Delay(180);
+        Assert.Equal(StationState.Done, host.Engine.Find("1001")!.State);
         byte[] target = await client.ReadAsync(201, 61, protocol == "CATL" ? 40 : 30);
         Assert.Equal(1234, BinaryPrimitives.ReadUInt16BigEndian(target.AsSpan(protocol == "CATL" ? 10 : 0)));
         Assert.Equal("PALLET-123", Encoding.ASCII.GetString(target, 12, 16).TrimEnd('\0'));

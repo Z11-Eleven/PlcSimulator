@@ -158,4 +158,77 @@ public class LocalControlApiServerTests
         Assert.False(server.IsRunning);
         Assert.Equal(0, server.BoundPort);
     }
+
+    [Fact]
+    public async Task ControlApi_HostHeaderValidation_RejectsIpv6PrefixBypassAndEmptyOrMissingHost()
+    {
+        // NEW-B-01：严格校验 Host 头，杜绝 [::1].evil.com 前缀绕过、畸形端口与空/缺失 Host 放行
+        await using SimulatorHost host = CreateTestHost();
+        await using var server = new LocalControlApiServer(host, "demo");
+        await server.StartAsync(portOverride: 0, forceStart: true);
+
+        static async Task<string> SendRawRequestAsync(int port, string rawHttp)
+        {
+            using var rawClient = new TcpClient();
+            await rawClient.ConnectAsync(IPAddress.Loopback, port);
+            using NetworkStream ns = rawClient.GetStream();
+            byte[] rawReq = Encoding.ASCII.GetBytes(rawHttp);
+            await ns.WriteAsync(rawReq);
+            byte[] respBuf = new byte[1024];
+            int n = await ns.ReadAsync(respBuf);
+            return Encoding.ASCII.GetString(respBuf, 0, n);
+        }
+
+        string[] rejectedHosts =
+        [
+            "[::1].evil.com:18080",
+            "[::1].evil.com",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]:65536",
+            "[::1]:abc",
+            "[::1]:80:80",
+            "127.0.0.1.evil.com:18080",
+            "localhost.evil.com:18080",
+            "localhost:0",
+            "localhost:99999",
+            "127.0.0.1:abc",
+            "::1",
+            "",
+            "   ",
+        ];
+
+        foreach (string badHost in rejectedHosts)
+        {
+            string resp = await SendRawRequestAsync(
+                server.BoundPort,
+                $"GET /health HTTP/1.1\r\nHost: {badHost}\r\nConnection: close\r\n\r\n");
+            Assert.Contains("403 Forbidden", resp, StringComparison.Ordinal);
+        }
+
+        // 完全缺失 Host 头同样返回 403 Forbidden
+        string missingHostResp = await SendRawRequestAsync(
+            server.BoundPort,
+            "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n");
+        Assert.Contains("403 Forbidden", missingHostResp, StringComparison.Ordinal);
+
+        // 合法回环 Host（含精确 IPv6 [::1] 及有效端口）均返回 200 OK
+        string[] allowedHosts =
+        [
+            "[::1]",
+            $"[::1]:{server.BoundPort}",
+            "127.0.0.1",
+            $"127.0.0.1:{server.BoundPort}",
+            "localhost",
+            $"LOCALHOST:{server.BoundPort}",
+        ];
+
+        foreach (string goodHost in allowedHosts)
+        {
+            string resp = await SendRawRequestAsync(
+                server.BoundPort,
+                $"GET /health HTTP/1.1\r\nHost: {goodHost}\r\nConnection: close\r\n\r\n");
+            Assert.Contains("200 OK", resp, StringComparison.Ordinal);
+        }
+    }
 }

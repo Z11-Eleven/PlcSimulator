@@ -226,4 +226,40 @@ public class ScenarioRunnerTests
         Assert.Equal(ScenarioStepOutcome.Cancelled, report.StepResults[1].Outcome);
         Assert.Equal(ScenarioStepOutcome.Skipped, report.StepResults[2].Outcome);
     }
+
+    [Fact]
+    public async Task ScenarioRunner_EmptyStepsAndNullStepEntries_FailGracefullyWithoutThrowing()
+    {
+        // NEW-B-04：空 steps 或含 null 步骤均在入口安全校验并返回明确失败报告，不抛 NullReferenceException 也不误报 AllPassed=true
+        await using SimulatorHost host = CreateConveyorHost();
+        var runner = new ScenarioRunner();
+
+        // 1. 空 steps
+        ScenarioDefinition emptyScenario = ScenarioDefinition.ParseJson("""{"name":"空剧本","steps":[]}""");
+        ScenarioRunReport emptyReport = await runner.RunAsync(host, emptyScenario);
+        Assert.False(emptyReport.AllPassed);
+        Assert.Equal(1, emptyReport.FailedCount);
+        Assert.Contains("为空", emptyReport.StepResults[0].Message, StringComparison.Ordinal);
+
+        // 2. 仅含 null 步骤
+        ScenarioDefinition nullOnlyScenario = ScenarioDefinition.ParseJson("""{"name":"空步骤","steps":[null]}""");
+        ScenarioRunReport nullOnlyReport = await runner.RunAsync(host, nullOnlyScenario);
+        Assert.False(nullOnlyReport.AllPassed);
+        Assert.Equal(1, nullOnlyReport.FailedCount);
+        Assert.Contains("null", nullOnlyReport.StepResults[0].Message, StringComparison.OrdinalIgnoreCase);
+
+        // 3. 混合有效步骤与 null 步骤：入口拦截，不执行任何副作用
+        ScenarioDefinition mixedScenario = ScenarioDefinition.ParseJson("""{"name":"混合空步骤","steps":[{"action":"load","stationNo":"1001"},null]}""");
+        ScenarioRunReport mixedReport = await runner.RunAsync(host, mixedScenario);
+        Assert.False(mixedReport.AllPassed);
+        Assert.Equal(1, mixedReport.FailedCount);
+        Assert.Equal(1, mixedReport.SkippedCount);
+        Assert.Equal(ScenarioStepOutcome.Skipped, mixedReport.StepResults[0].Outcome);
+        Assert.Equal(ScenarioStepOutcome.Failed, mixedReport.StepResults[1].Outcome);
+        Assert.False(host.Engine.Find("1001")!.Snapshot().Loaded);
+
+        // 4. 空报告模型本身亦不允许 AllPassed == true
+        var bareEmptyReport = new ScenarioRunReport("empty", DateTime.UtcNow, DateTime.UtcNow, 0, []);
+        Assert.False(bareEmptyReport.AllPassed);
+    }
 }

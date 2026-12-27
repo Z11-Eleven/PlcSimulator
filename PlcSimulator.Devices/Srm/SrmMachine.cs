@@ -418,7 +418,7 @@ public sealed class SrmMachine : IDeviceMachine
 
     private int NextJitter()
     {
-        int jitterMs = _timing.ResolveJitterMs(_options.JitterMs);
+        int jitterMs = Math.Clamp(_timing.ResolveJitterMs(_options.JitterMs), 0, SimulationTimingController.MaxDelayMs);
         return jitterMs <= 0 ? 0 : _random.Next(-jitterMs, jitterMs + 1);
     }
 

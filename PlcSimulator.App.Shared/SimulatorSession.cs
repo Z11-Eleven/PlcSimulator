@@ -102,7 +102,7 @@ public sealed class SimulatorSession : IAsyncDisposable
 
     public Task<bool> DisconnectClientAsync(string connectionId) => _host.DisconnectClientAsync(connectionId);
 
-    public Task<int> DisconnectAllClientsAsync() => _host.DisconnectClientsAsync();
+    public Task<int> DisconnectAllClientsAsync() => _host.DisconnectClientsAsync(manualKick: true);
 
     public IReadOnlyList<ListenEndpointSnapshot> GetListenEndpoints() => _host.GetListenEndpoints();
 

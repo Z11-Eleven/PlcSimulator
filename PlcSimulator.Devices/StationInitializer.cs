@@ -21,8 +21,14 @@ public static class StationInitializer
         InitialValuesConfig initial = station.Simulation.Initial;
         ConveyorSemanticsConfig sem = device.ProtocolDefinition.ConveyorSemantics ?? new ConveyorSemanticsConfig();
 
-        // 先彻底清空 read 与 write 两侧任务字段（解决站台级 S7 复位后 WriteSpace.tasknum 残留重跑）。
+        // 先彻底清空 read 与 write 两侧任务字段，并在站台级 S7 下清零触发命令字（解决复位后残留重跑）。
         station.ClearTaskFields();
+        if (station.Config.S7 is not null
+            && device.Config.S7Conveyor is null
+            && !ReferenceEquals(device.WriteSpace, device.Space))
+        {
+            station.WriteS7Command(0);
+        }
 
         if (initial.TaskNum != 0)
         {

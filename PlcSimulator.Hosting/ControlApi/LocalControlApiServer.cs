@@ -208,8 +208,8 @@ public sealed class LocalControlApiServer : IAsyncDisposable
 
                 HttpRequestData req = parsed.Request!;
 
-                // 双重回环防线 2：校验 Host 头仅允许本机回环主机名/IP。
-                if (req.Headers.TryGetValue("Host", out string? hostHeader) && !IsLoopbackHostHeader(hostHeader))
+                // 双重回环防线 2：严格校验 Host 头仅允许本机回环主机名/IP（拒绝缺失或空白 Host）。
+                if (!req.Headers.TryGetValue("Host", out string? hostHeader) || !IsLoopbackHostHeader(hostHeader))
                 {
                     await WriteJsonResponseAsync(stream, 403, new { ok = false, error = "仅允许本机回环地址访问（127.0.0.1 / localhost）。" }, cancellationToken).ConfigureAwait(false);
                     return;
@@ -621,23 +621,74 @@ public sealed class LocalControlApiServer : IAsyncDisposable
     private static string? GetQueryValue(Dictionary<string, string> query, string key)
         => query.TryGetValue(key, out string? value) && !string.IsNullOrWhiteSpace(value) ? value : null;
 
-    private static bool IsLoopbackHostHeader(string hostHeader)
+    internal static bool IsLoopbackHostHeader(string? hostHeader)
     {
-        string value = hostHeader.Trim();
-        if (value.Length == 0)
+        if (string.IsNullOrWhiteSpace(hostHeader))
         {
-            return true;
+            return false;
         }
 
-        if (value.StartsWith("[::1]", StringComparison.OrdinalIgnoreCase))
+        string value = hostHeader.Trim();
+
+        if (value.StartsWith('['))
         {
-            return true;
+            if (string.Equals(value, "[::1]", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (value.StartsWith("[::1]:", StringComparison.Ordinal))
+            {
+                return IsValidPort(value[6..]);
+            }
+
+            return false;
         }
 
         int colonIdx = value.IndexOf(':');
-        string hostOnly = colonIdx >= 0 ? value[..colonIdx] : value;
+        string hostOnly;
+        if (colonIdx >= 0)
+        {
+            if (value.IndexOf(':', colonIdx + 1) >= 0)
+            {
+                return false;
+            }
+
+            if (!IsValidPort(value[(colonIdx + 1)..]))
+            {
+                return false;
+            }
+
+            hostOnly = value[..colonIdx];
+        }
+        else
+        {
+            hostOnly = value;
+        }
+
         return string.Equals(hostOnly, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
             || string.Equals(hostOnly, "localhost", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsValidPort(string portText)
+    {
+        if (portText.Length == 0 || portText.Length > 5)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < portText.Length; i++)
+        {
+            char ch = portText[i];
+            if (ch < '0' || ch > '9')
+            {
+                return false;
+            }
+        }
+
+        return int.TryParse(portText, NumberStyles.None, CultureInfo.InvariantCulture, out int port)
+            && port >= 1
+            && port <= 65535;
     }
 
     private static async Task<HttpParseResult> ReadHttpRequestAsync(

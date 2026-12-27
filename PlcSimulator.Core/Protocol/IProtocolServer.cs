@@ -21,8 +21,8 @@ public interface IProtocolServer : IAsyncDisposable
 
     Task StopAsync();
 
-    /// <summary>主动断开活跃客户端连接；deviceId 为空时断开全部连接，返回实际断开数。</summary>
-    Task<int> DisconnectClientsAsync(string? deviceId = null) => Task.FromResult(0);
+    /// <summary>主动断开活跃客户端连接；deviceId 为空时断开全部连接，manualKick 区分管理员手动断开与故障注入强制断连，返回实际断开数。</summary>
+    Task<int> DisconnectClientsAsync(string? deviceId = null, bool manualKick = false) => Task.FromResult(0);
 
     /// <summary>获取当前全部在线客户端连接的快照列表。</summary>
     IReadOnlyList<ClientConnectionSnapshot> GetClientConnections() => [];

@@ -27,6 +27,49 @@ public sealed class ScenarioRunner
 
         DateTime startedAtUtc = DateTime.UtcNow;
         var totalWatch = Stopwatch.StartNew();
+        string scenarioName = string.IsNullOrWhiteSpace(scenario.Name) ? "未命名剧本" : scenario.Name;
+
+        if (scenario.Steps is null || scenario.Steps.Count == 0)
+        {
+            totalWatch.Stop();
+            ScenarioStepResult emptyFailure = new(
+                0,
+                "validate",
+                "-",
+                null,
+                0,
+                ScenarioStepOutcome.Failed,
+                "剧本步骤列表为空，至少需要 1 个有效步骤。");
+            return new ScenarioRunReport(scenarioName, startedAtUtc, DateTime.UtcNow, totalWatch.ElapsedMilliseconds, [emptyFailure]);
+        }
+
+        bool hasNullStep = false;
+        for (int i = 0; i < scenario.Steps.Count; i++)
+        {
+            if (scenario.Steps[i] is null)
+            {
+                hasNullStep = true;
+                break;
+            }
+        }
+
+        if (hasNullStep)
+        {
+            List<ScenarioStepResult> invalidResults = new(scenario.Steps.Count);
+            for (int i = 0; i < scenario.Steps.Count; i++)
+            {
+                ScenarioStep? maybeStep = scenario.Steps[i];
+                ScenarioStepResult res = maybeStep is null
+                    ? new ScenarioStepResult(i, "(null)", "-", null, 0, ScenarioStepOutcome.Failed, $"第 {i + 1} 步为空（null），剧本定义无效。")
+                    : new ScenarioStepResult(i, maybeStep.Action ?? string.Empty, BuildTargetLabel(maybeStep), maybeStep.AtMs, 0, ScenarioStepOutcome.Skipped, "剧本包含空步骤，已中止执行。");
+                invalidResults.Add(res);
+                onStepCompleted?.Invoke(i, res);
+            }
+
+            totalWatch.Stop();
+            return new ScenarioRunReport(scenarioName, startedAtUtc, DateTime.UtcNow, totalWatch.ElapsedMilliseconds, invalidResults);
+        }
+
         List<ScenarioStepResult> results = new(scenario.Steps.Count);
 
         bool aborted = false;

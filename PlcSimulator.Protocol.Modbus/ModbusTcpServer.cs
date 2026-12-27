@@ -167,7 +167,7 @@ public sealed class ModbusTcpServer : IProtocolServer
         cts.Dispose();
     }
 
-    public async Task<int> DisconnectClientsAsync(string? deviceId = null)
+    public async Task<int> DisconnectClientsAsync(string? deviceId = null, bool manualKick = false)
     {
         List<Task> closingTasks = [];
         int disconnected = 0;
@@ -179,7 +179,7 @@ public sealed class ModbusTcpServer : IProtocolServer
                 continue;
             }
 
-            if (active.TryForceDisconnect(manualKick: false))
+            if (active.TryForceDisconnect(manualKick))
             {
                 disconnected++;
                 if (active.Task is { } task)

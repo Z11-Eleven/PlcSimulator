@@ -255,6 +255,11 @@ public sealed class ConveyorStationMachine
             {
                 _station.ClearIncoming(_handshakeField);
             }
+
+            if (UsesStationS7AckHandshake)
+            {
+                _station.WriteS7Command(0);
+            }
         }
 
         Transition(loaded ? StationState.Loaded : StationState.Idle, loaded ? "手动注入：站台有货" : "手动注入：站台清空");
@@ -837,6 +842,7 @@ public sealed class ConveyorStationMachine
         if (_faultInjector.SuppressHeartbeat(_station.Device.Config.Id, _station.StationNo))
         {
             _heartbeatSuppressed = true;
+            WriteHandshake(0);
             Transition(StationState.Done, $"{reason}；心跳被故障注入抑制");
             return;
         }
@@ -910,6 +916,15 @@ public sealed class ConveyorStationMachine
         if (_handshakeField is not null)
         {
             _station.TryWriteOutgoingInt64(_handshakeField, value);
+
+            // 设备级分离 DB / 独立写偏移模式下同步写区握手位（站台级 S7 ack 使用独立命令字，不触碰写区），
+            // 确保 WaitForWcsClear 读取写区时与刚置位的握手值一致，直到外部 WCS 真正写清零值。
+            if (!UsesStationS7AckHandshake
+                && (!ReferenceEquals(_station.Device.WriteSpace, _station.Device.Space)
+                    || _station.WriteByteOffset != _station.ByteOffset))
+            {
+                _station.TryWriteInt64("write", _handshakeField, value, allowFallback: true);
+            }
         }
     }
 
@@ -960,7 +975,7 @@ public sealed class ConveyorStationMachine
 
     private int NextJitter()
     {
-        int jitterMs = _timing.ResolveJitterMs(_simulation.JitterMs);
+        int jitterMs = Math.Clamp(_timing.ResolveJitterMs(_simulation.JitterMs), 0, SimulationTimingController.MaxDelayMs);
         return jitterMs <= 0 ? 0 : _random.Next(-jitterMs, jitterMs + 1);
     }
 

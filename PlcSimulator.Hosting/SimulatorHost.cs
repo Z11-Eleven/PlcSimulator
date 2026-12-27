@@ -490,21 +490,22 @@ public sealed class SimulatorHost : IAsyncDisposable
     }
 
     /// <summary>主动断开所有协议服务端上匹配的活跃客户端连接，返回实际断开数。</summary>
-    public async Task<int> DisconnectClientsAsync(string? deviceId = null)
+    public async Task<int> DisconnectClientsAsync(string? deviceId = null, bool manualKick = false)
     {
         IProtocolServer[] servers = [.. _servers];
         int total = 0;
 
         foreach (IProtocolServer server in servers)
         {
-            total += await server.DisconnectClientsAsync(deviceId).ConfigureAwait(false);
+            total += await server.DisconnectClientsAsync(deviceId, manualKick).ConfigureAwait(false);
         }
 
         if (total > 0)
         {
+            string verb = manualKick ? "已手动断开" : "已主动断开";
             Log?.Invoke(string.IsNullOrWhiteSpace(deviceId)
-                ? $"已主动断开 {total} 条活跃客户端连接。"
-                : $"已主动断开设备 {deviceId} 的 {total} 条活跃客户端连接。");
+                ? $"{verb} {total} 条活跃客户端连接。"
+                : $"{verb}设备 {deviceId} 的 {total} 条活跃客户端连接。");
         }
 
         return total;

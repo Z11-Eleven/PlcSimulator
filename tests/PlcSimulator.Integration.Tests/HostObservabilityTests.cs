@@ -155,4 +155,105 @@ public class HostObservabilityTests
         Assert.Equal(InteractionLinkState.WaitingPeer, srmHost.GetInteractionStatus().State);
         Assert.Equal(InteractionLinkState.WaitingPeer, conveyorHost.GetInteractionStatus().State);
     }
+
+    [Fact]
+    public async Task DisconnectClientsAsync_ManualKickVsFaultInjection_RecordsDistinctEventReasonsAcrossThreeProtocols()
+    {
+        // NEW-B-02：三协议 DisconnectClientsAsync 区分 manualKick=true（管理员手动踢断）与 manualKick=false（故障注入强制断连）
+
+        // 1. Modbus
+        int modbusPort = TestPorts.Next();
+        await using (var host = SimulatorHost.Create(TestConfigFactory.BuildConveyor(modbusPort, "9001")))
+        {
+            await host.StartAsync();
+            using (var c1 = new MiniWcsClient("127.0.0.1", modbusPort))
+            {
+                _ = c1.ReadBytes(0, 4);
+                await WaitUntilAsync(() => host.ActiveConnectionCount == 2);
+                Assert.Equal(2, await host.DisconnectClientsAsync(manualKick: true));
+                await WaitUntilAsync(() => host.EventLog.Snapshot().Any(static e => e.Summary.Contains("管理员手动踢断", StringComparison.Ordinal)));
+                Assert.DoesNotContain(host.EventLog.Snapshot(), static e => e.Summary.Contains("故障注入强制断连", StringComparison.Ordinal));
+            }
+
+            using (var c2 = new MiniWcsClient("127.0.0.1", modbusPort))
+            {
+                _ = c2.ReadBytes(0, 4);
+                await WaitUntilAsync(() => host.ActiveConnectionCount == 2);
+                Assert.Equal(2, await host.DisconnectClientsAsync(manualKick: false));
+                await WaitUntilAsync(() => host.EventLog.Snapshot().Any(static e => e.Summary.Contains("故障注入强制断连", StringComparison.Ordinal)));
+            }
+        }
+
+        // 2. S7
+        int s7Port = TestPorts.Next();
+        var s7Config = new SimulatorConfig
+        {
+            Server = new ServerConfig { Listen = [] },
+            Devices =
+            [
+                new DeviceConfig
+                {
+                    Id = "SC-S7-KICK",
+                    Name = "S7 踢断测试堆垛机",
+                    Ip = "127.0.0.1",
+                    Protocol = "S7",
+                    ProtocolType = "SRM",
+                    DeviceType = "Srm",
+                    S7 = new S7OptionsConfig
+                    {
+                        Port = s7Port,
+                        Command = new S7DbRegionConfig { DbNumber = 60 },
+                        Status = new S7DbRegionConfig { DbNumber = 61 },
+                        Alarm = new S7DbRegionConfig { DbNumber = 70 },
+                    },
+                    Srm = new SrmOptionsConfig { StationPoints = { ["1271"] = 2 }, PickStations = ["1271"] },
+                },
+            ],
+        };
+        await using (var host = SimulatorHost.Create(s7Config))
+        {
+            await host.StartAsync();
+            using (MiniWcsS7Client c1 = await MiniWcsS7Client.ConnectAsync(s7Port))
+            {
+                _ = await c1.ReadAsync(61, 0, 23);
+                await WaitUntilAsync(() => host.ActiveConnectionCount == 1);
+                Assert.Equal(1, await host.DisconnectClientsAsync(manualKick: true));
+                await WaitUntilAsync(() => host.EventLog.Snapshot().Any(static e => e.Summary.Contains("管理员手动踢断", StringComparison.Ordinal)));
+                Assert.DoesNotContain(host.EventLog.Snapshot(), static e => e.Summary.Contains("故障注入强制断连", StringComparison.Ordinal));
+            }
+
+            using (MiniWcsS7Client c2 = await MiniWcsS7Client.ConnectAsync(s7Port))
+            {
+                _ = await c2.ReadAsync(61, 0, 23);
+                await WaitUntilAsync(() => host.ActiveConnectionCount == 1);
+                Assert.Equal(1, await host.DisconnectClientsAsync(manualKick: false));
+                await WaitUntilAsync(() => host.EventLog.Snapshot().Any(static e => e.Summary.Contains("故障注入强制断连", StringComparison.Ordinal)));
+            }
+        }
+
+        // 3. Socket
+        int cmdPort = TestPorts.Next();
+        int statusPort = TestPorts.Next();
+        int alarmPort = TestPorts.Next();
+        await using (var host = SimulatorHost.Create(TestConfigFactory.BuildSrm(cmdPort, statusPort, alarmPort)))
+        {
+            await host.StartAsync();
+            using (var c1 = new MiniWcsSrmClient(host.SrmDevices[0].Ports))
+            {
+                _ = await c1.PollStatusAsync();
+                await WaitUntilAsync(() => host.ActiveConnectionCount == 3);
+                Assert.Equal(3, await host.DisconnectClientsAsync(manualKick: true));
+                await WaitUntilAsync(() => host.EventLog.Snapshot().Any(static e => e.Summary.Contains("管理员手动踢断", StringComparison.Ordinal)));
+                Assert.DoesNotContain(host.EventLog.Snapshot(), static e => e.Summary.Contains("故障注入强制断连", StringComparison.Ordinal));
+            }
+
+            using (var c2 = new MiniWcsSrmClient(host.SrmDevices[0].Ports))
+            {
+                _ = await c2.PollStatusAsync();
+                await WaitUntilAsync(() => host.ActiveConnectionCount == 3);
+                Assert.Equal(3, await host.DisconnectClientsAsync(manualKick: false));
+                await WaitUntilAsync(() => host.EventLog.Snapshot().Any(static e => e.Summary.Contains("故障注入强制断连", StringComparison.Ordinal)));
+            }
+        }
+    }
 }

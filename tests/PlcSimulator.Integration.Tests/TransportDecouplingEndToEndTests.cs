@@ -175,6 +175,68 @@ public sealed class TransportDecouplingEndToEndTests
         });
     }
 
+    [Fact]
+    public async Task Conveyor_OverS7Tcp_SplitDbCatl_StaysInDoneUntilWcsClearsWriteAck()
+    {
+        // NEW-A-01 端到端 S7 TCP 回归：设备级 S7 分离 DB + CATL 协议
+        int port = TestPorts.Next();
+        var config = new SimulatorConfig
+        {
+            Devices =
+            [
+                new()
+                {
+                    Id = "cv-s7-catl-split",
+                    Ip = "127.0.0.1",
+                    Protocol = "S7",
+                    ProtocolType = CatlProtocol.ProtocolName,
+                    S7Conveyor = new S7ConveyorOptionsConfig
+                    {
+                        Port = port,
+                        ReadDbNumber = 100,
+                        ReadDbByteOffset = 0,
+                        WriteDbNumber = 101,
+                        WriteDbByteOffset = 0,
+                    },
+                    Blocks = [new() { BaseByteOffset = 0, LengthBytes = 128 }],
+                    Stations =
+                    [
+                        new() { StationNo = "1001", ByteOffset = 0, LengthBytes = 38, Simulation = new() { ActionDelayMs = 60, TransferDelayMs = 60, JitterMs = 0, ClearTimeoutMs = 5000 } },
+                        new() { StationNo = "1002", ByteOffset = 38, LengthBytes = 38, Simulation = new() { ActionDelayMs = 60, TransferDelayMs = 60, JitterMs = 0, ClearTimeoutMs = 5000 } },
+                    ],
+                },
+            ],
+        };
+
+        await using var host = SimulatorHost.Create(config);
+        await host.StartAsync();
+
+        using var s7 = await S7TestClient.ConnectAsync(port);
+
+        host.Engine.Enqueue(() => host.Engine.Find("1001")!.SetLoaded(true));
+        await WaitUntilAsync(() => host.Engine.Find("1001")!.State == Devices.Stations.StationState.Loaded);
+
+        byte[] writeCmd = new byte[34];
+        BinaryPrimitives.WriteUInt16BigEndian(writeCmd.AsSpan(4, 2), 1002); // to
+        BinaryPrimitives.WriteUInt16BigEndian(writeCmd.AsSpan(6, 2), 1);    // goodstype
+        BinaryPrimitives.WriteUInt16BigEndian(writeCmd.AsSpan(10, 2), 6201); // tasknum
+        BinaryPrimitives.WriteUInt16BigEndian(writeCmd.AsSpan(32, 2), 1001); // from
+        Assert.Equal(0xFF, await s7.WriteAsync(101, 0, writeCmd));
+
+        await WaitUntilAsync(() => host.Engine.Find("1001")!.State == Devices.Stations.StationState.Done);
+        await Task.Delay(200);
+        Assert.Equal(Devices.Stations.StationState.Done, host.Engine.Find("1001")!.State);
+
+        byte[] readArea = await s7.ReadAsync(100, 0, 38);
+        Assert.Equal(1, readArea[32]); // read.ack == 1
+
+        // 外部 WCS 向写 DB101 偏移 32 写入 0 应答清零后，站台复位至 Idle 且读 DB100[32] 归零
+        Assert.Equal(0xFF, await s7.WriteAsync(101, 32, [0]));
+        await WaitUntilAsync(() => host.Engine.Find("1001")!.State == Devices.Stations.StationState.Idle);
+        byte[] clearedArea = await s7.ReadAsync(100, 0, 38);
+        Assert.Equal(0, clearedArea[32]);
+    }
+
     [Theory]
     [InlineData(CommandTriggerMode.FullPayload)]
     [InlineData(CommandTriggerMode.OnFieldWrite)]
