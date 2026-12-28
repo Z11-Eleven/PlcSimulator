@@ -8,24 +8,42 @@
 以下命令从包含 `PlcSimulator` 的工作区根目录执行：
 
 ```powershell
-dotnet build PlcSimulator/PlcSimulator.slnx -c Release -m:1
-dotnet test PlcSimulator/PlcSimulator.slnx
+dotnet build PlcSimulator/PlcSimulator.slnx -c Release --no-incremental
+dotnet test PlcSimulator/PlcSimulator.slnx -c Release --no-build
 ```
 
 图形程序位于 `PlcSimulator/PlcSimulator.App/bin/Release/net10.0-windows/PlcSimulator.App.exe`。
+解决方案共包含 **17 个项目**（12 个产品项目保持 **0 条第三方 NuGet 依赖** + 5 个测试项目）。
 
 ## 启动与配置加载
 
-1. 打开图形程序，点击“打开配置…”，选择 JSON 配置。
-2. 双击主窗口中的配置行，打开对应的模拟器窗口。
+1. 打开图形程序，点击“打开配置…”，或直接将 `.json` / `.csv` / `.xlsx` 拖入主窗口。
+2. 主窗口“会话总览”实时展示配置、组成、运行状态、监听端点、活跃连接数、报文速率（msg/s）、设备联动状态与文件路径，支持双击/回车打开独立窗口、右键快捷启停/重载/打开目录/复制监听地址。
 3. 点击窗口中的“启动”，或使用主窗口的“全部启动”。
 4. 停止服务使用“停止”或“全部停止”。关闭子窗口不会停止该配置的服务；关闭主窗口会停止全部服务。
+5. 点击主窗口“工作台模式”可切换至原生 WinForms 轻量单工作台（`WorkbenchForm`），支持左侧可折叠导航树、左右分屏对照、弹出独立窗口、底部可折叠抽屉（“全局实时流水”与“全局事件时间线”）及三套外观主题（经典蓝 / 浅色绿 / 深色值守）。
 
 可以同时加载多份配置，每份配置独立运行。建议输送机与堆垛机使用不同的配置文件，便于分别查看设备与报文。
 
-主窗口右上角的“帮助”可打开离线帮助中心，支持搜索。设备窗口、配置生成和协议管理中按 `F1`
-可直达当前页面的操作指引。首次使用可选“帮助 → 加载上手示例”，再按“快速上手”章节手动启动和停止；
+主窗口右上角的“帮助”可打开离线帮助中心，支持搜索。设备窗口、配置生成、工作台和协议管理中按 `F1`
+可直达帮助中心。首次使用可选“帮助 → 加载上手示例”，再按“快速上手”章节手动启动和停止；
 该示例只监听 `127.0.0.1:15020`。
+
+### 运行时仿真时钟与延时热调
+
+设备窗口工具栏内置 `SimulationTimingController` 控制，全部热生效且不断开在线 TCP/S7/Socket 连接：
+
+- **时间倍率**：支持 `0.5x`、`1x`、`2x`、`5x`、`极速`（20x）。
+- **暂停 / 继续 与 单步 Tick**：暂停状态机推演时协议连接保持在线，仍可执行人工注入操作；暂停后可通过“单步 Tick”精确推进 1 个评估周期。
+- **延时热调…**：仅在内存中临时覆写动作、传输、行走与抖动延时（上限 `600000 ms`，不修改原 JSON 配置文件），工具栏会提示当前启用覆写项数。
+
+### 在线连接监视器、事件时间线与报文检视器
+
+所有设备窗口均在末尾固定提供三个公共观测页签：
+
+- **在线连接（`ConnectionsView`）**：上半区展示监听端点与活跃连接数，下半区展示在线客户端连接时长、收发字节/帧数与最近活动时间；支持单条精确踢断（“踢断选中连接”/右键）与“断开全部连接”（记入时间线为「管理员手动踢断」）。
+- **事件时间线（`EventTimelineView`）**：汇总状态流转、堆垛机↔输送机交接、握手超时、故障规则命中、客户端连入/断开与系统启停/倍率事件；支持分类芯片、级别、设备与关键词筛选，双击事件行或点击“定位到报文”可跳转至“报文日志”对应时间戳（必要时自动放宽筛选）。
+- **报文日志（`FrameLogView`）**：支持按设备、方向（`RX →` / `TX ←` 分色）、全协议“仅看写入”、“仅看异常/故障”与关键词防抖搜索组合筛选；支持“暂停捕获”冻结列表与选中行；下分屏详情区左侧提供完整 Hex + ASCII 转储，右侧提供协议字段树状解码，支持一键复制完整 Hex / Hex+ASCII / 摘要及导出当前筛选结果为 CSV。
 
 命令行也可以校验和运行配置：
 
@@ -40,7 +58,8 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- serve --config PlcSimulato
 
 ## 配置生成
 
-主窗口点击“配置生成…”，先选择设备类型，再选择 CSV 或 `.xlsx` 输入文件与 JSON 输出路径。
+主窗口点击“配置生成…”（`ConfigImportView`），界面按三张独立卡片组织参数：**1. 数据源与设备类型**、**2. 通信与地址映射**、**3. 仿真时序参数**。
+选定 CSV 或 `.xlsx` 输入文件后，会自动调用只读预检服务（`ImportPreviewAnalyzer`）展示总行数、预计设备/站台数、跳过原因、推荐设备类型以及本机不可绑定 IP 警告，与命令行 `PlcSimulator.Import` 共用同一套解析、生成与校验代码。
 读取 Excel 时使用第一个工作表；旧版 `.xls` 需先转换为 `.xlsx` 或 CSV。
 配置通过校验后才写入输出文件，生成完成后可以立即加载。
 
@@ -144,8 +163,11 @@ CATL S7 在写入区偏移 2 写入命令字 1 才执行，上报回执后写命
 
 ## 输送机模拟
 
-输送机窗口提供点位监视、流程状态机、路径诊断、报文日志和故障注入。
-点位监视与流程状态机支持搜索设备，便于快速定位。
+输送机窗口提供**点位监视**、**流程状态机**、**产线拓扑**、**路径诊断**、**故障注入**、**模拟 WCS 自测**以及公共的**在线连接**、**事件时间线**、**报文日志**。
+
+- **流程状态机（`StationStateView`）**：顶部提供 KPI 摘要胶囊条（连接数、有货、阻塞、手动、故障；点击故障胶囊直达“故障注入”）与快捷筛选芯片，支持 Ctrl/Shift 多选右键批量操控（批量打手动/恢复自动/清空/复位、富信息上货“上货（带托盘信息）…”）及“一键全部复位”。
+- **产线拓扑（`TopologyMapView`）**：原生 GDI+ 双缓冲 2D 画布，支持按设备筛选、“适应全图”/`100%` 缩放、“显示分区背景”、“详情栏”折叠、双击上下游邻居定位、右键快捷操作（快捷有货/富信息上货/清空/打手动/复位），并与“路径诊断”高亮叠加联动。
+- **模拟 WCS 自测（`ConveyorSelfTestView`）**：按当前设备协议写入指令区触发逐站搬运，可选“起点无货时自动先上货”与“自动应答完成握手清零”（取消勾选可观察 `Done` 态停留），实时追踪发单记录流转。
 
 ### 执行层与状态
 
@@ -329,9 +351,11 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- path PlcSimulator/config/c
 
 ## 堆垛机模拟
 
-堆垛机窗口显示设备状态、工作模式、当前位置、货叉状态、任务号和报文。
-支持取货、放货、移动、盘点、双货叉及火警避让模拟，并提供手动、火警与复位操作。
-行走时间和动作时间分别由 `srm.travelDelayMs`、`srm.actionDelayMs` 设置。
+堆垛机窗口提供**堆垛机面板**、**点位监视**、**报警注入**、**故障注入**、**模拟 WCS 自测**以及公共的**在线连接**、**事件时间线**、**报文日志**。
+- **堆垛机面板（`SrmStateView`）**：显示设备状态、工作模式、当前位置、货叉状态、任务号与最近事件，提供搜索栏与状态筛选芯片（全部/作业中/空闲/手动/火警或故障）以及手动、火警与复位按钮；处于火警状态时拒绝新动作指令并取消等待中的交接。
+- **报警注入（`SrmAlarmInjectionView`）**：支持勾选预置报警项或按字节偏移/位索引置位报警位图，同步至 S7 / Socket / Modbus 报警区，双击清除单条或一键清空。
+- **模拟 WCS 自测（`SrmSelfTestView`）**：支持单步可视化指令（取货/放货/移动/盘点/清除）与“一键取放循环（Pick → Put）”（可选放货后自动清除归零），活动循环运行期间自动锁定同设备单步按钮。
+支持取货、放货、移动、盘点、双货叉及火警避让模拟；行走时间和动作时间分别由 `srm.travelDelayMs`、`srm.actionDelayMs` 设置。
 
 ### 生成配置时的延时参数
 
@@ -445,13 +469,13 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimu
 
 支持 COTP 建连、PDU 协商、DB Read Var / Write Var、多项请求和奇数长度对齐。
 报文摘要区分读取和写入，显示 DB 地址、数据类型和数量；写入应答显示每项返回码。
-报文日志勾选“仅看 S7 写入”可隐藏周期读取，保留写入请求及其应答，导出也遵循当前筛选。
+报文日志勾选“仅看写入”可隐藏周期读取，保留写入请求及其应答，导出也遵循当前筛选。
 越界、未映射 DB 与只读区写入返回协议错误。不提供 BIT 单点访问、S7Plus、CPU 诊断和程序上传下载。
 
 ## 故障注入
 
-输送机通信支持按设备、功能码、地址范围、概率及次数匹配故障规则。
-配置开关为 `faultInjection.enabled`，规则也可在故障注入页启停。
+全协议热生效故障注入引擎（`ConfiguredFaultInjector`）与可视化规则编辑器（`FaultInjectionView`）覆盖 Modbus、S7 与 Socket，支持按设备、角色、功能码、地址范围、概率及次数匹配故障规则。
+配置开关为 `faultInjection.enabled`，界面支持全局总开关、规则新建/编辑/复制/删除、一键模板（下一次写入丢包、持续延迟 3s、禁止置完成心跳（输送机）、强制断开当前连接）、重置命中计数及“另存回配置 (JSON)”（仅无损原子替换原文件中的 `faultInjection` 节点）。
 
 | 效果 | 模拟行为 |
 |---|---|
@@ -462,7 +486,19 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimu
 | `DelayThenException` | 延迟后返回异常 |
 | `HeartbeatStop` | 动作完成后不置完成心跳 |
 
-命中规则时可在报文日志中查看记录。未启用故障注入时正常处理通信。
+命中规则时在报文日志中标红并记录规则名，同时写入事件时间线。未启用故障注入时正常处理通信。
+
+## 测试剧本与本地控制 API
+
+在主窗口或工作台点击“剧本 / HTTP API…”打开 `ScenarioRunnerForm`：
+
+- **轻量测试剧本引擎（`ScenarioRunner`）**：支持内置示例剧本、导入/导出 JSON 剧本、步骤增删/排序、逐步执行（支持 `atMs` 相对时间偏移与中止）及文本/JSON 报告导出。支持动作：`load`、`clear`、`manual`、`auto`、`reset`、`faultToggle`、`wait`、`assertStation`（含轮询超时）。空 `steps` 或含 `null` 步骤会直接返回失败报告。
+- **可选本地 HTTP 控制 API（`LocalControlApiServer`）**：基于内置 `TcpListener` 实现，**默认关闭**（`ControlApiOptions.Enabled = false`，默认端口 `18080`，请求体上限 `64 KB`）。仅在手动勾选启用后监听 `127.0.0.1` 回环地址，并拒绝非回环远端连接及缺失/空白/非回环或前缀绕过（如 `[::1].evil.com`）的 `Host` 头（返回 `403`）。提供 5 个端点：
+  - `GET /health`：健康检查与活跃会话数/端口
+  - `GET /snapshots`：读取站台、堆垛机与故障注入实时快照（支持可选查询参数 `session`、`deviceId`）
+  - `POST /faults/toggle`：切换全局或指定规则故障开关（可选字段 `session`、`ruleName`、`enabled`；省略 `enabled` 时自动翻转）
+  - `POST /stations/{no}/load`：对站台置有货或注入富信息货物（可选字段 `session`、`deviceId`、`barcode`、`goodsType`、`taskCode`、`toStationNo`）
+  - `POST /stations/{no}/manual`：切换站台手动/自动模式（可选字段 `session`、`deviceId`、`manual`，默认 `true`）
 
 ## 自定义协议与传输解耦
 
@@ -486,17 +522,21 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimu
 
 ## 项目结构与测试
 
+解决方案 `PlcSimulator.slnx` 共包含 **17 个项目**：12 个产品项目（全部 **0 条第三方 NuGet `PackageReference`**）+ 5 个测试项目。
+
 | 项目 | 用途 |
 |---|---|
-| `PlcSimulator.Core` | 配置、协议字段、寄存器空间及公共接口 |
-| `PlcSimulator.Devices` | 设备状态机与输送机拓扑 |
-| `PlcSimulator.Protocol.Modbus/Socket/S7` | 通信服务 |
-| `PlcSimulator.Hosting` | 组装设备与通信服务，管理启停 |
-| `PlcSimulator.Import` | CSV/Excel 读取与配置生成 |
-| `PlcSimulator.Cli` | 命令行运行与诊断 |
-| `PlcSimulator.App` | 主窗口与配置生成 |
-| `PlcSimulator.App.Shared/Conveyor/Srm` | 公共界面（含协议管理）、输送机与堆垛机窗口 |
-| `tests` | 配置、编码、校验、状态机、导入和真实 TCP 集成测试 |
+| `PlcSimulator.Core` | 配置、协议字段、寄存器空间、故障注入、剧本模型、时间控制及公共接口 |
+| `PlcSimulator.Devices` | 设备状态机、堆垛机报警位图与输送机拓扑/路径诊断 |
+| `PlcSimulator.Protocol.Modbus` / `Socket` / `S7` | 三协议通信服务与在线连接跟踪 |
+| `PlcSimulator.Hosting` | 组装设备与通信服务、管理启停、`ScenarioRunner` 与 `LocalControlApiServer` |
+| `PlcSimulator.Import` | CSV/Excel 读取、`ImportPreviewAnalyzer` 预检与配置生成 |
+| `PlcSimulator.Cli` | 命令行运行、校验与路径诊断 |
+| `PlcSimulator.App.Shared` | 公共界面（主题、报文检视器、连接监视器、事件时间线、故障注入、协议管理、离线帮助中心）；不引用 `PlcSimulator.Devices` |
+| `PlcSimulator.App.Conveyor` | 输送机专属窗口、站台状态、2D 产线拓扑、路径诊断与模拟 WCS 自测（与 `App.Srm` 零互引） |
+| `PlcSimulator.App.Srm` | 堆垛机专属窗口、作业面板、点位监视、报警注入与模拟 WCS 自测（与 `App.Conveyor` 零互引） |
+| `PlcSimulator.App` | 主窗口、`WorkbenchForm` 单工作台、配置生成、剧本/API 窗口与 `[STAThread]` 入口 |
+| `tests`（5 个测试项目） | `Core.Tests`、`Devices.Tests`、`Import.Tests`、`Protocol.Modbus.Tests`、`Integration.Tests`（含端到端 TCP、控制 API、剧本引擎与 `AppEntryPointTests`） |
 
 ## 当前限制
 

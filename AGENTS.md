@@ -21,18 +21,32 @@
 - 不记录生产口令、令牌、连接字符串、生产设备 IP 或数据库导出内容。示例仅使用回环地址和必要的字段名。
 - 保留已有工作区改动，避免无关格式化；不要手工改生成的 Designer、资源或服务引用文件。
 
-## 构建与交付
+## 构建、测试与架构约束
 
 模拟器使用 .NET 10，WinForms 调试台目标为 `net10.0-windows`，不要套用旧 WCS 的 .NET Framework 构建命令。
 
-从工作区根目录执行：
+### 强制架构与入口约定
+
+1. **项目组成与零第三方依赖**：`PlcSimulator.slnx` 共 17 个项目（12 个产品项目 + 5 个测试项目）。**12 个产品 `.csproj` 必须保持 0 条第三方 NuGet `PackageReference`**（仅测试项目可使用测试框架包）。
+2. **跨层依赖隔离**：`PlcSimulator.App.Shared` 不得引用 `PlcSimulator.Devices`；`PlcSimulator.App.Conveyor` 与 `PlcSimulator.App.Srm` 之间保持零互引。
+3. **WinForms `[STAThread]` 入口**：`PlcSimulator.App/Program.cs` 必须使用显式 `internal static class Program` + `[STAThread] private static void Main(string[] args)`，不得退回 C# 顶级语句（默认 MTA 会在启动 `AllowDrop` 注册时崩溃报 `DragDrop 注册失败。`）。`tests/PlcSimulator.Integration.Tests/AppEntryPointTests.cs` 会直接检查编译产物的 `EntryPoint` 元数据。
+4. **本地控制 API 安全边界**：`LocalControlApiServer` 默认关闭，仅绑定 `IPAddress.Loopback`（`127.0.0.1`），并严格校验 `Host` 头（拒绝缺失/空/空白、非回环与 `[::1].evil.com` 等前缀绕过）；禁止改成绑定 `0.0.0.0`。
+5. **工作区本地文件提示**：工作区 `config/` 下的本地测试配置增删改以及未跟踪的 `PlcSimulator.App.Conveyor/*.resx` 属于本地现场/环境文件，**提交时不得误暂存或覆盖**。
+
+### 常用命令与当前基线
+
+从 `PlcSimulator` 目录执行：
 
 ```powershell
-dotnet build PlcSimulator/PlcSimulator.slnx -m:1 -c Release
-dotnet test PlcSimulator/PlcSimulator.slnx
+dotnet build PlcSimulator.slnx -c Release --no-incremental
+dotnet test PlcSimulator.slnx -c Release --no-build
 ```
 
-按改动选择配置校验、状态机测试、真实 TCP 冒烟和界面检查。仅修改文档时验证内容、链接和差异即可。
+（若从工作区根目录执行，路径加上 `PlcSimulator/` 前缀。）
+
+当前主线 `0b9a1ef` 基线：**17 个项目 0 警告 0 错误，全套单元测试 456/456 通过**（`Core: 136` / `Protocol.Modbus: 32` / `Import: 40` / `Devices: 138` / `Integration: 110`）。
+
+按改动选择配置校验、状态机测试、真实 TCP 冒烟和界面检查。仅修改文档时验证内容、链接和 `git diff --check` 即可。
 界面变更需检查输送机、堆垛机 Socket/S7 模式，并保留截图供审阅。
 
 用户实际使用过 `PlcSimulator.App/bin/Release/net10.0-windows/PlcSimulator.App.exe`。
@@ -213,7 +227,24 @@ Socket 版本同一设备曾以 2000/4000/6000 三行表示，应合并为一台
 - 分段写必须收齐 23 字节负载才执行；多客户端不得交错写同一设备指令块。
 - 曾用工作区 HslCommunication 的 S1500/Slot=1 客户端验证两种布局的取货→放货→清除与报警读取。此为通信和模拟状态验证，不是实际 WCS 调度或现场设备验证。
 
-## 维护时的证据边界
+## PRD v1.0 主线模块索引（`0b9a1ef`）
+
+| 需求 | 模块/入口 | 说明 |
+|---|---|---|
+| `REQ-P0-01` | `PlcSimulator.App.Shared/FrameLogView.cs` | 虚拟列表、多维组合过滤、RX/TX 分色、暂停捕获、Hex+ASCII 与协议树状解码、复制与 CSV 导出 |
+| `REQ-P0-02` | `PlcSimulator.App.Conveyor/StationStateView.cs` | KPI 胶囊条、筛选芯片、多选右键批量操控、富信息上货、一键全部复位、极矮高度安全滚动 |
+| `REQ-P0-03` | `PlcSimulator.App/MainForm.cs`、`Program.cs` | 会话总览运维指标、右键快捷操作、`.json/.csv/.xlsx` 拖拽加载、显式 `[STAThread]` 入口 |
+| `REQ-P0-04` | `PlcSimulator.App/Views/ConfigImportView.cs`、`PlcSimulator.Import/ImportPreviewAnalyzer.cs` | 三卡片重构、选文件自动只读预检（总行数/设备站台数/跳过原因/不可绑定 IP） |
+| `REQ-P0-05` | `PlcSimulator.App.Shared/FaultInjectionView.cs`、`PlcSimulator.Core/Faults/ConfiguredFaultInjector.cs` | 全协议热生效规则引擎、模板、命中计数与原子写回 JSON `faultInjection` 节点 |
+| `REQ-P0-06` | `PlcSimulator.App.Srm/SrmStateView.cs`、`SrmMachine.cs` | 搜索栏与状态芯片筛选、火警拦截指令并取消等待交接、报警位图注入 |
+| `REQ-P1-01` | `PlcSimulator.App.Conveyor/Topology/TopologyMapView.cs` | 原生 GDI+ 2D 产线拓扑画布、缩放/分区/邻居定位/右键上货与路径诊断高亮联动 |
+| `REQ-P1-02` | `PlcSimulator.Core/Timing/SimulationTiming.cs`、`SimulatorWindowBase.cs` | 运行时 `0.5x~20x` 时间倍率、暂停/单步 Tick、内存延时热调（`MaxDelayMs = 600_000`） |
+| `REQ-P1-03` | `ConveyorSelfTestView.cs`、`SrmSelfTestView.cs` | 内置模拟 WCS 发单面板、可选自动上货/握手清零、堆垛机 Pick→Put 循环与活动循环单步锁 |
+| `REQ-P1-04` | `ConnectionsView.cs`、`EventTimelineView.cs` | 监听端点与在线客户端监视、单条踢断/全断（区分 `manualKick`）、统一事件时间线与跳转报文 |
+| `REQ-P2-01` | `PlcSimulator.App/Workbench/WorkbenchForm.cs`、`WorkbenchDrawerControl.cs` | 轻量单工作台、导航树、左右分屏对照、弹出独立窗口、底部全局抽屉与三主题切换（`Dispose` 幂等解绑 `UiTheme.Changed`） |
+| `REQ-P2-02` | `ScenarioRunner.cs`、`ScenarioRunnerForm.cs`、`LocalControlApiServer.cs` | JSON 测试剧本引擎（含空/null 入口校验）与默认关闭的 `127.0.0.1` 5 端点 HTTP 控制 API |
+
+## 证据边界与维护提醒
 
 明确区分配置校验、模拟拓扑、TCP 通信、模拟状态机、外部任务生成与真实业务完成。
 不要把单元测试通过、端口可达或模拟器报告完成写成 WCS/MES/现场闭环已经成功。
