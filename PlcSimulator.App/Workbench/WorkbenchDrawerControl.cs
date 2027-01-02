@@ -228,8 +228,7 @@ internal sealed class WorkbenchDrawerControl : UserControl
         {
             if (_tabs.SelectedIndex == 1)
             {
-                _globalEventLog.Clear();
-                _globalTimelineView.PullEvents();
+                _globalTimelineView.Clear();
             }
             else
             {

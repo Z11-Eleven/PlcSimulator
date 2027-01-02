@@ -944,6 +944,21 @@ public sealed class FrameLogView : UserControl
                 continue;
             }
 
+            // 仅回溯 S7 Read Var（功能码 0x04），忽略 Write Var（0x05）等，避免读写交错误套地址。
+            if (candidate.Raw is { Length: > 0 } reqRaw)
+            {
+                byte? s7Func = FrameInspector.TryGetS7FunctionCode(reqRaw);
+                if (s7Func != 0x04)
+                {
+                    continue;
+                }
+            }
+            else if (candidate.Summary.Contains("写入 ", StringComparison.Ordinal)
+                || !candidate.Summary.Contains("读取 ", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
             IReadOnlyList<(int DbNumber, int ByteOffset)> items = FrameInspector.ParseS7DbAddressesFromSummary(candidate.Summary);
             if (items.Count > 0)
             {

@@ -1,12 +1,39 @@
+using System.Net;
+using System.Net.Sockets;
 using PlcSimulator.Core.Configuration;
 
 namespace PlcSimulator.Integration.Tests;
 
 internal static class TestPorts
 {
-    private static int _next = 15500;
+    private static readonly Lock Gate = new();
+    private static readonly HashSet<int> Allocated = [];
 
-    public static int Next() => Interlocked.Increment(ref _next);
+    /// <summary>向操作系统动态申请本机回环空闲端口，避免固定端口因 TIME_WAIT 偶发冲突。</summary>
+    public static int Next()
+    {
+        lock (Gate)
+        {
+            for (int attempt = 0; attempt < 32; attempt++)
+            {
+                using var listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                listener.Stop();
+
+                if (Allocated.Add(port))
+                {
+                    return port;
+                }
+            }
+
+            using var fallback = new TcpListener(IPAddress.Loopback, 0);
+            fallback.Start();
+            int fallbackPort = ((IPEndPoint)fallback.LocalEndpoint).Port;
+            fallback.Stop();
+            return fallbackPort;
+        }
+    }
 }
 
 internal static class TestConfigFactory

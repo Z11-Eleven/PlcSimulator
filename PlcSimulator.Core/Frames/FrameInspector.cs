@@ -1555,6 +1555,32 @@ public static class FrameInspector
         return pduOffset < raw.Length ? (byte)(raw[pduOffset] & 0x7F) : null;
     }
 
+    /// <summary>提取 S7comm DT 报文的功能码（如 0x04 Read Var、0x05 Write Var、0xF0 Setup Comm）。</summary>
+    public static byte? TryGetS7FunctionCode(ReadOnlySpan<byte> raw)
+    {
+        if (raw.Length < 17 || raw[0] != 3 || raw[1] != 0)
+        {
+            return null;
+        }
+
+        int cotpLenField = raw[4];
+        if (cotpLenField < 2 || raw[5] != 0xF0)
+        {
+            return null;
+        }
+
+        int s7Offset = 4 + 1 + cotpLenField;
+        if (s7Offset + 10 > raw.Length || raw[s7Offset] != 0x32)
+        {
+            return null;
+        }
+
+        byte rosctr = raw[s7Offset + 1];
+        int headerLen = rosctr is 2 or 3 ? 12 : 10;
+        int paramOffset = s7Offset + headerLen;
+        return paramOffset < raw.Length ? raw[paramOffset] : null;
+    }
+
     /// <summary>从 Modbus 请求摘要（如 <c>FC=0x03 addr=10 qty=15</c>）解析起始字节偏移。</summary>
     public static int? TryParseModbusAddrFromSummary(string? summary)
     {

@@ -44,7 +44,7 @@ dotnet test PlcSimulator.slnx -c Release --no-build
 
 （若从工作区根目录执行，路径加上 `PlcSimulator/` 前缀。）
 
-当前主线基线（验收完善 Batch 1~3 后）：**17 个项目 0 警告 0 错误，全套单元测试 478/478 通过**（`Core: 139` / `Protocol.Modbus: 32` / `Import: 58` / `Devices: 138` / `Integration: 111`）。
+当前主线基线（42704b1 验收修复后）：**17 个项目 0 警告 0 错误，全套单元测试 479/479 通过**（`Core: 140` / `Protocol.Modbus: 32` / `Import: 58` / `Devices: 138` / `Integration: 111`）。
 
 按改动选择配置校验、状态机测试、真实 TCP 冒烟和界面检查。仅修改文档时验证内容、链接和 `git diff --check` 即可。
 界面变更需检查输送机、堆垛机 Socket/S7 模式，并保留截图供审阅。

@@ -62,6 +62,16 @@ public sealed class ByteLayoutGridControl : UserControl
         ForeColor = UiTheme.Colors.Text;
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _toolTip.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
     /// <summary>单击某个已占用字节时触发，参数为该字节主字段名。</summary>
     public event EventHandler<string>? FieldSelected;
 

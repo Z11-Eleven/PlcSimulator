@@ -241,6 +241,11 @@ public class PlcIpUpdateSqlGeneratorTests
         PlcIpUpdateSqlResult convSql = PlcIpUpdateSqlGenerator.Generate(ImportDeviceKind.Conveyor, srmEntries);
         Assert.Contains("-- [冲突]", convSql.SqlContent, StringComparison.Ordinal);
         Assert.Contains("互换 192.168.1.10 ↔ 192.168.1.20", convSql.SqlContent, StringComparison.Ordinal);
+        // 输送机互换重叠正向 UPDATE 必须默认注释化，避免全选执行串改记录。
+        string[] convSwapLines = convSql.SqlContent.Split('\n');
+        Assert.DoesNotContain(convSwapLines, static line => line.TrimStart().StartsWith("UPDATE wcs_opcitem ", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("-- UPDATE wcs_opcitem SET userid = '192.168.1.20' WHERE userid = '192.168.1.10';", convSql.SqlContent, StringComparison.Ordinal);
+        Assert.Contains("-- UPDATE wcs_opcitem SET userid = '192.168.1.10' WHERE userid = '192.168.1.20';", convSql.SqlContent, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -261,6 +266,11 @@ public class PlcIpUpdateSqlGeneratorTests
         // 头部 3 行警示 + 每条涉及重叠的语句前 1 行警示（共 2 条）
         Assert.True(conflictCount >= 5, $"期望至少 5 处 -- [冲突] 标记，实际 {conflictCount}");
         Assert.Contains("临时中转 IP", sql.SqlContent, StringComparison.Ordinal);
+        // 输送机链式重叠正向 UPDATE 必须默认注释化，避免全选执行串改记录。
+        string[] convChainLines = sql.SqlContent.Split('\n');
+        Assert.DoesNotContain(convChainLines, static line => line.TrimStart().StartsWith("UPDATE wcs_opcitem ", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("-- UPDATE wcs_opcitem SET userid = '192.168.1.20' WHERE userid = '192.168.1.10';", sql.SqlContent, StringComparison.Ordinal);
+        Assert.Contains("-- UPDATE wcs_opcitem SET userid = '192.168.1.30' WHERE userid = '192.168.1.20';", sql.SqlContent, StringComparison.Ordinal);
     }
 
     [Fact]

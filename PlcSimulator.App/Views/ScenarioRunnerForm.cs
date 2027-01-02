@@ -636,8 +636,27 @@ internal sealed class ScenarioRunnerForm : Form
     private void OnAddOrSaveStepClick(object? sender, EventArgs e)
     {
         string action = _actionCombo.SelectedItem?.ToString() ?? ScenarioAction.Load;
-        int? atMs = int.TryParse(_atMsBox.Text.Trim(), out int parsedAt) && parsedAt >= 0 ? parsedAt : null;
-        int? timeParam = int.TryParse(_timeoutOrDelayBox.Text.Trim(), out int parsedTime) && parsedTime >= 0 ? parsedTime : null;
+
+        if (!TryParseOptionalNonNegativeInt(_atMsBox.Text, "时刻(ms)", out int? atMs, out string atError))
+        {
+            MessageBox.Show(this, atError, "输入无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _atMsBox.Focus();
+            return;
+        }
+
+        int? timeParam = null;
+        if (_timeoutOrDelayBox.Enabled)
+        {
+            string timeLabel = string.Equals(action, ScenarioAction.Wait, StringComparison.OrdinalIgnoreCase)
+                ? "等待(ms)"
+                : "超时(ms)";
+            if (!TryParseOptionalNonNegativeInt(_timeoutOrDelayBox.Text, timeLabel, out timeParam, out string timeError))
+            {
+                MessageBox.Show(this, timeError, "输入无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                _timeoutOrDelayBox.Focus();
+                return;
+            }
+        }
 
         bool isEditing = _editingStepIndex is int editIdx && editIdx >= 0 && editIdx < _scenario.Steps.Count;
         ScenarioStep? existing = isEditing ? _scenario.Steps[_editingStepIndex!.Value] : null;
@@ -1089,6 +1108,26 @@ internal sealed class ScenarioRunnerForm : Form
         AutoSize = true,
         Margin = new Padding(leftMargin, 6, 2, 0),
     };
+
+    private static bool TryParseOptionalNonNegativeInt(string raw, string fieldName, out int? value, out string error)
+    {
+        value = null;
+        error = string.Empty;
+        string trimmed = raw.Trim();
+        if (trimmed.Length == 0)
+        {
+            return true;
+        }
+
+        if (!int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) || parsed < 0)
+        {
+            error = $"「{fieldName}」必须为大于或等于 0 的整数（或留空）。";
+            return false;
+        }
+
+        value = parsed;
+        return true;
+    }
 
     private static string? NullIfEmpty(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim();

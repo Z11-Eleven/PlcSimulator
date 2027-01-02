@@ -463,6 +463,37 @@ public class FrameInspectorTests
         Assert.DoesNotContain(FrameInspector.Decode(in outEntry, convContext), n => n.Name == "业务字段解码");
     }
 
+    [Fact]
+    public void S7_TryGetS7FunctionCode_DistinguishesReadWriteAndSetupComm()
+    {
+        byte[] readJob =
+        [
+            0x03, 0x00, 0x00, 0x1F, 0x02, 0xF0, 0x80,
+            0x32, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x0E, 0x00, 0x00,
+            0x04, 0x01,
+        ];
+        Assert.Equal((byte)0x04, FrameInspector.TryGetS7FunctionCode(readJob));
+
+        byte[] writeReq = BuildS7WriteReqFrame(60, 0, [0x01, 0x02]);
+        Assert.Equal((byte)0x05, FrameInspector.TryGetS7FunctionCode(writeReq));
+
+        byte[] readAck = BuildS7ReadAckFrame([0x00, 0x01]);
+        Assert.Equal((byte)0x04, FrameInspector.TryGetS7FunctionCode(readAck));
+
+        byte[] setupComm =
+        [
+            0x03, 0x00, 0x00, 0x19, 0x02, 0xF0, 0x80,
+            0x32, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x00,
+            0xF0, 0x00,
+        ];
+        Assert.Equal((byte)0xF0, FrameInspector.TryGetS7FunctionCode(setupComm));
+
+        byte[] cotpCr = Convert.FromHexString("0300001611E00000000100C1020100C2020101C0010A");
+        Assert.Null(FrameInspector.TryGetS7FunctionCode(cotpCr));
+        Assert.Null(FrameInspector.TryGetS7FunctionCode([]));
+        Assert.Null(FrameInspector.TryGetS7FunctionCode([0x03, 0x00, 0x00]));
+    }
+
     private static byte[] BuildS7ReadAckFrame(ReadOnlySpan<byte> payload)
     {
         int dataLen = 4 + payload.Length;

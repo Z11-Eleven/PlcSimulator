@@ -160,8 +160,10 @@ internal sealed class ConfigImportView : UserControl
     private string _previousTransport = string.Empty;
     private bool _splitInitialized;
     private bool _autoDetectKindOnNextPreview;
+    private bool _isGenerating;
     private int _previewGeneration;
     private PreviewStateKind _previewState = PreviewStateKind.Idle;
+    private CancellationTokenSource? _generateCts;
 
     private enum PreviewStateKind
     {
@@ -316,6 +318,9 @@ internal sealed class ConfigImportView : UserControl
         {
             _previewDebounce.Stop();
             _previewDebounce.Dispose();
+            _generateCts?.Cancel();
+            _generateCts?.Dispose();
+            _generateCts = null;
         }
 
         base.Dispose(disposing);
@@ -369,6 +374,11 @@ internal sealed class ConfigImportView : UserControl
     /// <summary>立即触发一次异步轻量预检（不阻塞 UI 线程）。</summary>
     public void TriggerPreviewNow()
     {
+        if (_isGenerating)
+        {
+            return;
+        }
+
         _previewDebounce.Stop();
 
         string csvPath = _csvPath.Text.Trim();
@@ -414,7 +424,7 @@ internal sealed class ConfigImportView : UserControl
                 {
                     BeginInvoke(() =>
                     {
-                        if (IsDisposed || generation != Volatile.Read(ref _previewGeneration))
+                        if (IsDisposed || Disposing || _isGenerating || generation != Volatile.Read(ref _previewGeneration))
                         {
                             return;
                         }
@@ -445,7 +455,7 @@ internal sealed class ConfigImportView : UserControl
 
     private void SchedulePreview()
     {
-        if (_updatingControls)
+        if (_updatingControls || _isGenerating)
         {
             return;
         }
@@ -531,10 +541,15 @@ internal sealed class ConfigImportView : UserControl
 
     private void SetPreviewDisplay(PreviewStateKind state, string badgeText, string summaryText)
     {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
         _previewState = state;
         _previewBadge.Text = badgeText;
         _previewSummary.Text = summaryText;
-        _generate.Enabled = state != PreviewStateKind.Error;
+        _generate.Enabled = !_isGenerating && state != PreviewStateKind.Error;
         ApplyPreviewBadgeStyle();
         LayoutCards();
     }
@@ -1091,6 +1106,11 @@ internal sealed class ConfigImportView : UserControl
 
     private async void OnGenerateClick(object? sender, EventArgs e)
     {
+        if (_isGenerating || IsDisposed || Disposing)
+        {
+            return;
+        }
+
         string csvPath = _csvPath.Text.Trim();
 
         if (csvPath.Length == 0)
@@ -1127,30 +1147,41 @@ internal sealed class ConfigImportView : UserControl
             return;
         }
 
+        _isGenerating = true;
+        _previewDebounce.Stop();
+        Interlocked.Increment(ref _previewGeneration);
         _generate.Enabled = false;
         _refreshPreview.Enabled = false;
+        SetInputsEnabled(false);
         LastGeneratedSqlPath = null;
-        string? previousStatus = _previewBadge.Text;
         SetPreviewDisplay(PreviewStateKind.Running, "生成中…", $"正在后台解析 {Path.GetFileName(csvPath)} 并构建配置…");
-        _generate.Enabled = false;
         Log($"读取 {Path.GetFullPath(csvPath)} …");
+
+        _generateCts?.Cancel();
+        _generateCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _generateCts = cts;
+        CancellationToken ct = cts.Token;
 
         try
         {
             string fullOutputDir = Path.GetDirectoryName(Path.GetFullPath(outputPath))!;
             var buildResult = await Task.Run(() =>
             {
+                ct.ThrowIfCancellationRequested();
                 ImportTable loadedTable = ImportTable.Load(csvPath);
+                ct.ThrowIfCancellationRequested();
                 SimulatorConfig built = ConfigBuilder.Build(
                     loadedTable,
                     options,
                     out List<string> buildNotes,
                     out IReadOnlyList<PlcIpRewriteEntry> buildInitialRewrites);
+                ct.ThrowIfCancellationRequested();
                 ConfigLoadResult initialValidation = ConfigLoader.Validate(built, fullOutputDir);
                 return (loadedTable.Rows.Count, built, buildNotes, buildInitialRewrites, initialValidation);
-            }).ConfigureAwait(true);
+            }, ct).ConfigureAwait(true);
 
-            if (IsDisposed)
+            if (IsDisposed || Disposing || ct.IsCancellationRequested)
             {
                 return;
             }
@@ -1185,10 +1216,15 @@ internal sealed class ConfigImportView : UserControl
                     MessageBoxButtons.YesNoCancel,
                     MessageBoxIcon.Warning);
 
+                if (IsDisposed || Disposing)
+                {
+                    return;
+                }
+
                 if (choice == DialogResult.Cancel)
                 {
                     Log("已取消生成配置。");
-                    SetPreviewDisplay(PreviewStateKind.Warning, previousStatus ?? "已取消", "用户取消本次生成。");
+                    SetPreviewDisplay(PreviewStateKind.Idle, "已取消", "用户已取消本次配置生成，可修改参数后重新点击「生成配置」。");
                     return;
                 }
 
@@ -1296,19 +1332,41 @@ internal sealed class ConfigImportView : UserControl
             Log("");
             ConfigGenerated?.Invoke(this, outputPath);
         }
+        catch (OperationCanceledException)
+        {
+            // 控件销毁或取消时静默退出。
+        }
         catch (Exception ex)
         {
-            Log($"生成失败：{ex.Message}");
-            SetPreviewDisplay(PreviewStateKind.Error, "生成失败", ex.Message);
+            if (!IsDisposed && !Disposing)
+            {
+                Log($"生成失败：{ex.Message}");
+                SetPreviewDisplay(PreviewStateKind.Error, "生成失败", ex.Message);
+            }
         }
         finally
         {
-            if (!IsDisposed)
+            _isGenerating = false;
+            if (ReferenceEquals(_generateCts, cts))
             {
+                _generateCts = null;
+            }
+            cts.Dispose();
+
+            if (!IsDisposed && !Disposing)
+            {
+                SetInputsEnabled(true);
                 _refreshPreview.Enabled = true;
                 _generate.Enabled = _previewState != PreviewStateKind.Error;
             }
         }
+    }
+
+    private void SetInputsEnabled(bool enabled)
+    {
+        _sourceBody.Enabled = enabled;
+        _commBody.Enabled = enabled;
+        _timingBody.Enabled = enabled;
     }
 
     private static bool TryParseOptionalDb(string raw, string fieldName, out int? value, out string error)

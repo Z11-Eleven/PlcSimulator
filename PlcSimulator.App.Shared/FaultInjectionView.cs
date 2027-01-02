@@ -16,7 +16,7 @@ public sealed record FaultInjectionViewOptions(
 
 /// <summary>
 /// 全协议热生效故障注入可视化面板：
-/// 支持全局总开关、规则增删改查、一键高频模板、主动断连、命中计数归零与无损另存回 JSON 配置。
+/// 支持全局总开关、规则增删改查、一键高频模板、主动断连、命中计数归零与仅替换 faultInjection 节点写回 JSON 配置。
 /// </summary>
 public sealed class FaultInjectionView : UserControl
 {
@@ -176,6 +176,17 @@ public sealed class FaultInjectionView : UserControl
         _globalEnabledCheck.BackColor = UiTheme.Colors.Header;
         _globalEnabledCheck.ForeColor = UiTheme.Colors.Text;
         ApplySummaryStyle();
+
+        // 主题切换后重刷已耗尽规则行配色，避免 UiTheme.Apply 覆盖前景色。
+        FaultInjectionConfig snapshot = _injector.GetConfigSnapshot();
+        IReadOnlyList<FaultRuleStatus> rules = _injector.Rules;
+        for (int i = 0; i < _grid.Rows.Count && i < rules.Count; i++)
+        {
+            FaultRuleConfig? config = i < snapshot.Rules.Count ? snapshot.Rules[i] : null;
+            bool exhausted = config is { MaxTimes: > 0 } && rules[i].HitCount >= config.MaxTimes;
+            ApplyRowExhaustedStyle(_grid.Rows[i], exhausted);
+        }
+
         _grid.Invalidate();
     }
 
@@ -624,7 +635,7 @@ public sealed class FaultInjectionView : UserControl
             _options.SaveConfigToFile(configPath);
             int ruleCount = _injector.Rules.Count;
             string fileName = Path.GetFileName(configPath);
-            string msg = $"已无损保存故障注入配置到 {fileName}（总开关：{(_injector.GlobalEnabled ? "开" : "关")}，共 {ruleCount} 条规则）。";
+            string msg = $"已保存故障注入配置到 {fileName}（仅替换 faultInjection 节点，不保留 JSON 注释；总开关：{(_injector.GlobalEnabled ? "开" : "关")}，共 {ruleCount} 条规则）。";
             SetTransientSummary(msg, SummaryTone.Info);
             Notify(msg);
             MessageBox.Show(

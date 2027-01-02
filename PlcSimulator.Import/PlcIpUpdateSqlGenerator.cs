@@ -363,10 +363,18 @@ public static class PlcIpUpdateSqlGenerator
             }
             else
             {
-                if (isSplit)
+                if (isSplit || isOverlapping)
                 {
-                    sb.Append("-- [警告] 原 IP ").Append(SanitizeComment(entry.OriginalIp))
-                      .Append(" 被拆分为多个不同回环 IP，wcs_opcitem 无单一设备编号列，以下语句已默认注释化；请人工补齐 stationno / belong / field1 条件后再取消注释执行，避免全选执行导致全部行被第一条语句覆盖。\n");
+                    if (isSplit)
+                    {
+                        sb.Append("-- [警告] 原 IP ").Append(SanitizeComment(entry.OriginalIp))
+                          .Append(" 被拆分为多个不同回环 IP，wcs_opcitem 无单一设备编号列，以下语句已默认注释化；请人工补齐 stationno / belong / field1 条件后再取消注释执行，避免全选执行导致全部行被第一条语句覆盖。\n");
+                    }
+                    else
+                    {
+                        sb.Append("-- [冲突] 存在链式/互换 IP 重叠，以下语句已默认注释化；请人工使用临时中转 IP 或补充 stationno / belong / field1 条件并确认执行顺序后再取消注释执行。\n");
+                    }
+
                     AppendDeviceComment(sb, entry.DeviceIds);
                     sb.Append("-- UPDATE ").Append(ConveyorTableName)
                       .Append(" SET userid = '").Append(newEscaped)
