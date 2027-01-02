@@ -368,16 +368,16 @@ public sealed class SrmStateView : UserControl
         _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         _grid.MultiSelect = false;
 
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 78, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "作业状态", FillWeight = 110, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "模式", FillWeight = 80, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前位置", FillWeight = 200, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "货叉1（状态/任务号）", FillWeight = 155, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "货叉2（状态/任务号）", FillWeight = 155, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "最近事件", FillWeight = 270, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "手动", FillWeight = 78, UseColumnTextForButtonValue = false });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "火警", FillWeight = 78, UseColumnTextForButtonValue = false });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "复位", FillWeight = 60, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 130, MinimumWidth = 128, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "作业状态", FillWeight = 110, MinimumWidth = 96, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "模式", FillWeight = 80, MinimumWidth = 68, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前位置", FillWeight = 200, MinimumWidth = 120, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "货叉1（状态/任务号）", FillWeight = 155, MinimumWidth = 116, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "货叉2（状态/任务号）", FillWeight = 155, MinimumWidth = 116, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "最近事件", FillWeight = 270, MinimumWidth = 120, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "手动", FillWeight = 78, MinimumWidth = 76, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "火警", FillWeight = 78, MinimumWidth = 76, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "复位", FillWeight = 64, MinimumWidth = 72, UseColumnTextForButtonValue = false });
 
         _grid.CellContentClick += OnCellContentClick;
         _grid.DataError += (_, e) => e.ThrowException = false;

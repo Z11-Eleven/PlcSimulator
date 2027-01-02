@@ -56,6 +56,7 @@ public abstract class SimulatorWindowBase : Form
     private readonly ToolStripStatusLabel _frameLabel = new("报文 0");
     private readonly ToolStripStatusLabel _statusLabel = new("就绪") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly ToolStripStatusLabel _pathLabel = new();
+    private string _fullPathText = string.Empty;
 
     private long _frameVersion;
     private bool _busy;
@@ -284,7 +285,20 @@ public abstract class SimulatorWindowBase : Form
 
         _startStopButton.Click += OnStartStopClick;
         _reloadButton.Click += OnReloadClick;
-        _resetButton.Click += (_, _) => SessionCommands.Reset(Session, SetStatus);
+        _resetButton.Click += (_, _) =>
+        {
+            DialogResult confirm = MessageBox.Show(
+                this,
+                $"确定要按配置初值复位会话「{Session.DisplayName}」的全部设备与站台状态吗？",
+                "确认复位",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (confirm == DialogResult.OK)
+            {
+                SessionCommands.Reset(Session, SetStatus);
+            }
+        };
         _scaleCombo.SelectedIndexChanged += OnTimeScaleChanged;
         _pauseResumeButton.Click += OnPauseResumeClick;
         _stepButton.Click += OnSingleStepClick;
@@ -303,6 +317,12 @@ public abstract class SimulatorWindowBase : Form
         _tabs.Dock = DockStyle.Fill;
         _workspaceHost.Controls.Add(_tabs);
 
+        _pathLabel.AutoSize = false;
+        _pathLabel.TextAlign = ContentAlignment.MiddleRight;
+        _fullPathText = System.IO.Path.GetFullPath(Session.Path);
+        _pathLabel.Text = _fullPathText;
+        _pathLabel.ToolTipText = _fullPathText;
+
         _statusStrip.Items.Add(_runLabel);
         _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
         _statusStrip.Items.Add(_frameLabel);
@@ -310,8 +330,7 @@ public abstract class SimulatorWindowBase : Form
         _statusStrip.Items.Add(_statusLabel);
         _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
         _statusStrip.Items.Add(_pathLabel);
-
-        _pathLabel.Text = System.IO.Path.GetFullPath(Session.Path);
+        UpdateStatusPathWidth();
 
         // Dock 的停靠优先级由 Z 序决定（后加的先停靠），所以 Fill 的页签容器要先加。
         Controls.Add(_workspaceHost);
@@ -323,10 +342,48 @@ public abstract class SimulatorWindowBase : Form
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
+        UpdateStatusPathWidth();
         if (!IsUiPausedForMinimize() && IsHandleCreated && !IsDisposed)
         {
             OnUiTick(this, EventArgs.Empty);
         }
+    }
+
+    private void UpdateStatusPathWidth()
+    {
+        int totalWidth = _statusStrip.ClientSize.Width > 0 ? _statusStrip.ClientSize.Width : ClientSize.Width;
+        if (totalWidth <= 0)
+        {
+            return;
+        }
+
+        // 限制路径标签最大占比，并使用 PathEllipsis 保留盘符与文件名，避免把左侧状态消息挤成截断碎字。
+        int maxPathWidth = Math.Clamp((int)(totalWidth * 0.32), 120, 380);
+        _pathLabel.Width = maxPathWidth;
+
+        if (!string.IsNullOrEmpty(_fullPathText))
+        {
+            int textBudget = Math.Max(48, maxPathWidth - 10);
+            _pathLabel.Text = EllipsizePath(_fullPathText, _pathLabel.Font, textBudget);
+        }
+    }
+
+    private static string EllipsizePath(string path, Font font, int maxWidth)
+    {
+        if (TextRenderer.MeasureText(path, font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width <= maxWidth)
+        {
+            return path;
+        }
+
+        string fileName = System.IO.Path.GetFileName(path);
+        string root = System.IO.Path.GetPathRoot(path) ?? string.Empty;
+        string compact = string.IsNullOrEmpty(fileName) ? path : $"{root}…{System.IO.Path.DirectorySeparatorChar}{fileName}";
+        if (TextRenderer.MeasureText(compact, font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width <= maxWidth)
+        {
+            return compact;
+        }
+
+        return string.IsNullOrEmpty(fileName) ? path : fileName;
     }
 
     private bool IsUiPausedForMinimize()

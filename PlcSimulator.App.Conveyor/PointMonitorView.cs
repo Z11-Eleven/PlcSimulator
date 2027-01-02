@@ -250,20 +250,21 @@ public sealed class PointMonitorView : UserControl
         _grid.SelectionMode = DataGridViewSelectionMode.CellSelect;
         _grid.EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2;
 
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 100 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "站台", FillWeight = 60 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字段", FillWeight = 150 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字节偏移", FillWeight = 95 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "寄存器 / DB 地址", FillWeight = 110 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", FillWeight = 95 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前值（WCS 读到）", FillWeight = 150 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 100, MinimumWidth = 128 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "站台", FillWeight = 64, MinimumWidth = 64 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字段", FillWeight = 150, MinimumWidth = 110 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字节偏移", FillWeight = 95, MinimumWidth = 84 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "寄存器 / DB 地址", FillWeight = 110, MinimumWidth = 116 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", FillWeight = 95, MinimumWidth = 76 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前值（WCS 读到）", FillWeight = 150, MinimumWidth = 120 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
             HeaderText = "写入侧释义（状态机读到）",
             FillWeight = 150,
+            MinimumWidth = 120,
             ReadOnly = true,
         });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "最后变更", FillWeight = 100, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "最后变更", FillWeight = 100, MinimumWidth = 92, ReadOnly = true });
 
         _grid.Columns[ColumnValue].ReadOnly = false;
         _grid.Columns[ColumnChanged].ReadOnly = true;

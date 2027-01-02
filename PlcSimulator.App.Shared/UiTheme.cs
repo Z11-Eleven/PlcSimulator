@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Drawing.Drawing2D;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace PlcSimulator.App.Shared;
@@ -41,7 +42,7 @@ public static class UiTheme
     public static Font UiFont { get; } = new("Microsoft YaHei UI", 9f, FontStyle.Regular);
     public static Font UiFontBold { get; } = new("Microsoft YaHei UI", 9f, FontStyle.Bold);
     public static Font SectionFont { get; } = new("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
-    public static Font SmallFont { get; } = new("Microsoft YaHei UI", 8.2f, FontStyle.Regular);
+    public static Font SmallFont { get; } = new("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
     public static Font MonoFont { get; } = new("Consolas", 9f, FontStyle.Regular);
 
     public readonly record struct Tone(Color Back, Color Fore)
@@ -56,26 +57,106 @@ public static class UiTheme
     }
 
     public sealed record Palette(
-        Color Surface, Color Panel, Color Header, Color Line, Color Text, Color Muted,
-        Color Accent, Color Selection, Color OnAccent, Tone Ready, Tone Active, Tone Warning, Tone Error);
+        Color Surface,
+        Color Panel,
+        Color Header,
+        Color Line,
+        Color BorderStrong,
+        Color Text,
+        Color Muted,
+        Color Accent,
+        Color Selection,
+        Color OnAccent,
+        Color DisabledBack,
+        Color DisabledFore,
+        Color ScrollTrack,
+        Color ScrollThumb,
+        Tone Ready,
+        Tone Active,
+        Tone Warning,
+        Tone Error);
 
     private static readonly Palette ClassicBlue = new(
-        Rgb(0xffffff), Rgb(0xf4f7fb), Rgb(0xe9f0f8), Rgb(0xd6e1ee), Rgb(0x18273c), Rgb(0x566882),
-        Rgb(0x255792), Rgb(0xe1ecf9), Color.White,
-        new(Rgb(0xe3f3ea), Rgb(0x206346)), new(Rgb(0xe3edf9), Rgb(0x225488)),
-        new(Rgb(0xfff0d6), Rgb(0x8a5114)), new(Rgb(0xfbe8e9), Rgb(0xa33238)));
+        Surface: Rgb(0xFFFFFF),
+        Panel: Rgb(0xF2F6FB),
+        Header: Rgb(0xE6EEF7),
+        Line: Rgb(0xCEDAEA),
+        BorderStrong: Rgb(0xB6C6DA),
+        Text: Rgb(0x16253A),
+        Muted: Rgb(0x52647D),
+        Accent: Rgb(0x1F5696),
+        Selection: Rgb(0xDDE9F8),
+        OnAccent: Rgb(0xFFFFFF),
+        DisabledBack: Rgb(0xE6ECF3),
+        DisabledFore: Rgb(0x68788E),
+        ScrollTrack: Rgb(0xEDF2F7),
+        ScrollThumb: Rgb(0xB8C5D4),
+        Ready: new(Rgb(0xE3F3EA), Rgb(0x206346)),
+        Active: new(Rgb(0xE3EDF9), Rgb(0x225488)),
+        Warning: new(Rgb(0xFFF0D6), Rgb(0x8A5114)),
+        Error: new(Rgb(0xFBE8E9), Rgb(0xA33238)));
 
     private static readonly Palette LightGreen = ClassicBlue with
     {
-        Surface = Rgb(0xfdfefa), Panel = Rgb(0xf3f6ef), Header = Rgb(0xeaf0e5), Line = Rgb(0xd5e0d2),
-        Text = Rgb(0x1e3028), Muted = Rgb(0x51665b), Accent = Rgb(0x265e47), Selection = Rgb(0xe0ece2),
+        Surface = Rgb(0xFCFDF9),
+        Panel = Rgb(0xF1F5EE),
+        Header = Rgb(0xE6EDE1),
+        Line = Rgb(0xCDD9CA),
+        BorderStrong = Rgb(0xB4C5B0),
+        Text = Rgb(0x1C2E26),
+        Muted = Rgb(0x4E6257),
+        Accent = Rgb(0x1E5A43),
+        OnAccent = Rgb(0xFFFFFF),
+        Selection = Rgb(0xDCEAE0),
+        DisabledBack = Rgb(0xE6ECE4),
+        DisabledFore = Rgb(0x64766B),
+        ScrollTrack = Rgb(0xEDF2EA),
+        ScrollThumb = Rgb(0xB6C4B2),
     };
 
     private static readonly Palette DarkWatch = new(
-        Rgb(0x111c26), Rgb(0x17242f), Rgb(0x1c2c38), Rgb(0x2f4350), Rgb(0xedf4f7), Rgb(0x9fb4c0),
-        Rgb(0x7fd8c7), Rgb(0x243f4b), Rgb(0x0d2725),
-        new(Rgb(0x1d3932), Rgb(0x9ce0b7)), new(Rgb(0x213d48), Rgb(0x8ed8d2)),
-        new(Rgb(0x3f3324), Rgb(0xffd28b)), new(Rgb(0x422a30), Rgb(0xffb2a8)));
+        Surface: Rgb(0x0F1922),
+        Panel: Rgb(0x16232D),
+        Header: Rgb(0x1B2A36),
+        Line: Rgb(0x2C404E),
+        BorderStrong: Rgb(0x3E5869),
+        Text: Rgb(0xEAF2F6),
+        Muted: Rgb(0x94ACBA),
+        Accent: Rgb(0x5ED4BE),
+        Selection: Rgb(0x213D49),
+        OnAccent: Rgb(0x0A221F),
+        DisabledBack: Rgb(0x1B2A35),
+        DisabledFore: Rgb(0x6A8291),
+        ScrollTrack: Rgb(0x16232D),
+        ScrollThumb: Rgb(0x466070),
+        Ready: new(Rgb(0x1D3932), Rgb(0x9CE0B7)),
+        Active: new(Rgb(0x213D48), Rgb(0x8ED8D2)),
+        Warning: new(Rgb(0x3F3324), Rgb(0xFFD28B)),
+        Error: new(Rgb(0x422A30), Rgb(0xFFB2A8)));
+
+    private enum ButtonRole
+    {
+        Accent,
+        Danger,
+    }
+
+    private sealed class ButtonRoleState(ButtonRole role)
+    {
+        public ButtonRole Role { get; set; } = role;
+    }
+
+    private sealed class NativeThemeHookState;
+
+    private sealed class ComboBoxThemeState
+    {
+        public DrawMode OriginalDrawMode { get; init; }
+        public bool Hooked { get; set; }
+        public ComboBoxBorderPainter? Painter { get; set; }
+    }
+
+    private static readonly ConditionalWeakTable<Button, ButtonRoleState> ButtonRoles = new();
+    private static readonly ConditionalWeakTable<Control, NativeThemeHookState> NativeThemeHooks = new();
+    private static readonly ConditionalWeakTable<ComboBox, ComboBoxThemeState> ComboStates = new();
 
     public static AppTheme Current { get; private set; } = AppTheme.ClassicBlue;
 
@@ -161,27 +242,56 @@ public static class UiTheme
                 break;
             case DataGridView grid:
                 ApplyGrid(grid);
+                EnsureNativeTheme(grid);
+                break;
+            case ListView listView:
+                EnsureNativeTheme(listView);
+                break;
+            case TreeView treeView:
+                EnsureNativeTheme(treeView);
                 break;
             case ListBox listBox:
                 listBox.BorderStyle = BorderStyle.FixedSingle;
+                EnsureNativeTheme(listBox);
                 break;
             case TextBoxBase textBox:
                 textBox.BorderStyle = BorderStyle.FixedSingle;
+                EnsureNativeTheme(textBox);
                 break;
             case NumericUpDown upDown:
                 upDown.BorderStyle = BorderStyle.FixedSingle;
                 break;
+            case ScrollableControl scrollable:
+                EnsureNativeTheme(scrollable);
+                break;
             case Button button:
-                button.FlatStyle = FlatStyle.Flat;
-                button.Cursor = Cursors.Hand;
-                button.FlatAppearance.BorderSize = 1;
-                button.FlatAppearance.BorderColor = palette.Line;
-                button.FlatAppearance.MouseOverBackColor = palette.Selection;
-                button.FlatAppearance.MouseDownBackColor = palette.Selection;
+                if (ButtonRoles.TryGetValue(button, out ButtonRoleState? roleState))
+                {
+                    ApplyButtonRoleVisual(button, roleState.Role);
+                }
+                else
+                {
+                    button.FlatStyle = FlatStyle.Flat;
+                    button.Cursor = Cursors.Hand;
+                    button.FlatAppearance.BorderSize = 1;
+                    button.FlatAppearance.BorderColor = palette.Line;
+                    button.FlatAppearance.MouseOverBackColor = palette.Selection;
+                    button.FlatAppearance.MouseDownBackColor = palette.Selection;
+                    if (!button.Enabled)
+                    {
+                        button.BackColor = palette.DisabledBack;
+                        button.ForeColor = palette.DisabledFore;
+                    }
+                }
                 break;
             case ComboBox combo:
-                combo.FlatStyle = FlatStyle.Flat;
+                ApplyComboBoxTheme(combo);
                 break;
+        }
+
+        if (control is ScrollBar scrollBar)
+        {
+            EnsureNativeTheme(scrollBar);
         }
 
         if (control.ContextMenuStrip is ContextMenuStrip contextMenu)
@@ -216,30 +326,339 @@ public static class UiTheme
         {
             // 非 Windows 10/11 环境忽略深色标题栏设置。
         }
+
+        ApplyNativeTheme(form);
     }
 
     public static void AccentButton(Button button)
-    {
-        button.FlatStyle = FlatStyle.Flat;
-        button.Cursor = Cursors.Hand;
-        button.BackColor = Colors.Accent;
-        button.ForeColor = Colors.OnAccent;
-        button.FlatAppearance.BorderSize = 1;
-        button.FlatAppearance.BorderColor = Colors.Accent;
-        button.FlatAppearance.MouseOverBackColor = Blend(Colors.Accent, Colors.OnAccent, 0.12f);
-        button.FlatAppearance.MouseDownBackColor = Blend(Colors.Accent, Colors.Surface, 0.18f);
-    }
+        => AttachButtonRole(button, ButtonRole.Accent);
 
     public static void DangerButton(Button button)
+        => AttachButtonRole(button, ButtonRole.Danger);
+
+    private static void AttachButtonRole(Button button, ButtonRole role)
     {
+        ArgumentNullException.ThrowIfNull(button);
+
+        if (ButtonRoles.TryGetValue(button, out ButtonRoleState? existing))
+        {
+            existing.Role = role;
+        }
+        else
+        {
+            var state = new ButtonRoleState(role);
+            ButtonRoles.Add(button, state);
+            button.EnabledChanged += OnRoleButtonEnabledChanged;
+            button.Paint += OnRoleButtonPaint;
+        }
+
+        ApplyButtonRoleVisual(button, role);
+    }
+
+    private static void OnRoleButtonEnabledChanged(object? sender, EventArgs e)
+    {
+        if (sender is Button button && !button.IsDisposed && ButtonRoles.TryGetValue(button, out ButtonRoleState? state))
+        {
+            ApplyButtonRoleVisual(button, state.Role);
+            button.Invalidate();
+        }
+    }
+
+    private static void OnRoleButtonPaint(object? sender, PaintEventArgs e)
+    {
+        if (sender is not Button button || button.Enabled || button.IsDisposed)
+        {
+            return;
+        }
+
+        // WinForms FlatStyle.Flat 在禁用态会忽略 ForeColor 绘制暗灰/黑字，此处用 Token 显式重绘保证可读。
+        Palette palette = Colors;
+        Rectangle rect = button.ClientRectangle;
+        if (rect.Width <= 0 || rect.Height <= 0)
+        {
+            return;
+        }
+
+        using var backBrush = new SolidBrush(palette.DisabledBack);
+        using var borderPen = new Pen(palette.Line);
+        e.Graphics.FillRectangle(backBrush, rect);
+        e.Graphics.DrawRectangle(borderPen, 0, 0, Math.Max(0, rect.Width - 1), Math.Max(0, rect.Height - 1));
+
+        TextRenderer.DrawText(
+            e.Graphics,
+            button.Text,
+            button.Font,
+            rect,
+            palette.DisabledFore,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    }
+
+    private static void ApplyButtonRoleVisual(Button button, ButtonRole role)
+    {
+        Palette palette = Colors;
         button.FlatStyle = FlatStyle.Flat;
-        button.Cursor = Cursors.Hand;
-        button.BackColor = Colors.Error.Back;
-        button.ForeColor = Colors.Error.Fore;
         button.FlatAppearance.BorderSize = 1;
-        button.FlatAppearance.BorderColor = Blend(Colors.Error.Fore, Colors.Line, 0.55f);
-        button.FlatAppearance.MouseOverBackColor = Blend(Colors.Error.Back, Colors.Error.Fore, 0.12f);
-        button.FlatAppearance.MouseDownBackColor = Blend(Colors.Error.Back, Colors.Error.Fore, 0.2f);
+
+        if (!button.Enabled)
+        {
+            button.Cursor = Cursors.Default;
+            button.BackColor = palette.DisabledBack;
+            button.ForeColor = palette.DisabledFore;
+            button.FlatAppearance.BorderColor = palette.Line;
+            button.FlatAppearance.MouseOverBackColor = palette.DisabledBack;
+            button.FlatAppearance.MouseDownBackColor = palette.DisabledBack;
+            return;
+        }
+
+        button.Cursor = Cursors.Hand;
+        if (role == ButtonRole.Accent)
+        {
+            button.BackColor = palette.Accent;
+            button.ForeColor = palette.OnAccent;
+            button.FlatAppearance.BorderColor = palette.Accent;
+            button.FlatAppearance.MouseOverBackColor = Blend(palette.Accent, palette.OnAccent, 0.12f);
+            button.FlatAppearance.MouseDownBackColor = Blend(palette.Accent, palette.Surface, 0.18f);
+        }
+        else
+        {
+            button.BackColor = palette.Error.Back;
+            button.ForeColor = palette.Error.Fore;
+            button.FlatAppearance.BorderColor = Blend(palette.Error.Fore, palette.Line, 0.55f);
+            button.FlatAppearance.MouseOverBackColor = Blend(palette.Error.Back, palette.Error.Fore, 0.12f);
+            button.FlatAppearance.MouseDownBackColor = Blend(palette.Error.Back, palette.Error.Fore, 0.2f);
+        }
+    }
+
+    private static void EnsureNativeTheme(Control control)
+    {
+        if (!NativeThemeHooks.TryGetValue(control, out _))
+        {
+            NativeThemeHooks.Add(control, new NativeThemeHookState());
+            control.HandleCreated += OnControlHandleCreatedForTheme;
+        }
+
+        if (control.IsHandleCreated && !control.IsDisposed)
+        {
+            ApplyNativeTheme(control);
+        }
+    }
+
+    private static void OnControlHandleCreatedForTheme(object? sender, EventArgs e)
+    {
+        if (sender is Control control && !control.IsDisposed)
+        {
+            ApplyNativeTheme(control);
+        }
+    }
+
+    private static void ApplyNativeTheme(Control control)
+    {
+        if (!control.IsHandleCreated || control.IsDisposed)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = SetWindowTheme(control.Handle, IsDark ? "DarkMode_Explorer" : null, null);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or ObjectDisposedException)
+        {
+            // 非 Windows 或控件销毁中时安全忽略。
+        }
+    }
+
+    private static void ApplyComboBoxTheme(ComboBox combo)
+    {
+        Palette palette = Colors;
+        combo.FlatStyle = FlatStyle.Flat;
+        combo.BackColor = palette.Surface;
+        combo.ForeColor = combo.Enabled ? palette.Text : palette.DisabledFore;
+
+        if (combo.DropDownStyle != ComboBoxStyle.DropDownList)
+        {
+            return;
+        }
+
+        ComboBoxThemeState state = ComboStates.GetValue(combo, static c => new ComboBoxThemeState
+        {
+            OriginalDrawMode = c.DrawMode,
+        });
+
+        if (!state.Hooked && state.OriginalDrawMode == DrawMode.Normal)
+        {
+            state.Hooked = true;
+            combo.DrawItem += OnThemedComboDrawItem;
+            combo.HandleCreated += OnThemedComboHandleChanged;
+            combo.HandleDestroyed += OnThemedComboHandleDestroyed;
+            combo.EnabledChanged += OnThemedComboEnabledChanged;
+        }
+
+        if (state.OriginalDrawMode == DrawMode.Normal)
+        {
+            combo.DrawMode = IsDark ? DrawMode.OwnerDrawFixed : DrawMode.Normal;
+        }
+
+        AttachOrUpdateComboPainter(combo, state);
+    }
+
+    private static void OnThemedComboHandleChanged(object? sender, EventArgs e)
+    {
+        if (sender is ComboBox combo && !combo.IsDisposed && ComboStates.TryGetValue(combo, out ComboBoxThemeState? state))
+        {
+            AttachOrUpdateComboPainter(combo, state);
+        }
+    }
+
+    private static void OnThemedComboHandleDestroyed(object? sender, EventArgs e)
+    {
+        if (sender is ComboBox combo && ComboStates.TryGetValue(combo, out ComboBoxThemeState? state))
+        {
+            state.Painter?.Detach();
+            state.Painter = null;
+        }
+    }
+
+    private static void OnThemedComboEnabledChanged(object? sender, EventArgs e)
+    {
+        if (sender is ComboBox combo && !combo.IsDisposed)
+        {
+            combo.ForeColor = combo.Enabled ? Colors.Text : Colors.DisabledFore;
+            combo.Invalidate();
+        }
+    }
+
+    private static void AttachOrUpdateComboPainter(ComboBox combo, ComboBoxThemeState state)
+    {
+        if (!combo.IsHandleCreated || combo.IsDisposed)
+        {
+            return;
+        }
+
+        if (IsDark)
+        {
+            if (state.Painter is null)
+            {
+                state.Painter = new ComboBoxBorderPainter(combo);
+            }
+            ApplyNativeTheme(combo);
+        }
+        else
+        {
+            state.Painter?.Detach();
+            state.Painter = null;
+            ApplyNativeTheme(combo);
+        }
+    }
+
+    private static void OnThemedComboDrawItem(object? sender, DrawItemEventArgs e)
+    {
+        if (sender is not ComboBox combo || combo.IsDisposed)
+        {
+            return;
+        }
+
+        Palette palette = Colors;
+        bool isDisabled = !combo.Enabled;
+        bool isSelected = (e.State & DrawItemState.Selected) != 0 && !isDisabled;
+
+        Color back = isDisabled
+            ? palette.DisabledBack
+            : isSelected
+                ? palette.Selection
+                : palette.Surface;
+        Color fore = isDisabled ? palette.DisabledFore : palette.Text;
+
+        using var backBrush = new SolidBrush(back);
+        e.Graphics.FillRectangle(backBrush, e.Bounds);
+
+        if (e.Index >= 0 && e.Index < combo.Items.Count)
+        {
+            string text = combo.GetItemText(combo.Items[e.Index]) ?? string.Empty;
+            Rectangle textBounds = new(e.Bounds.X + 4, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 8), e.Bounds.Height);
+            TextRenderer.DrawText(
+                e.Graphics,
+                text,
+                combo.Font,
+                textBounds,
+                fore,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    private sealed class ComboBoxBorderPainter : NativeWindow
+    {
+        private const int WmPaint = 0x000F;
+        private readonly ComboBox _combo;
+
+        public ComboBoxBorderPainter(ComboBox combo)
+        {
+            _combo = combo;
+            AssignHandle(combo.Handle);
+        }
+
+        public void Detach()
+        {
+            if (Handle != 0)
+            {
+                ReleaseHandle();
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+
+            if (m.Msg != WmPaint || !IsDark || _combo.IsDisposed || !_combo.IsHandleCreated)
+            {
+                return;
+            }
+
+            try
+            {
+                Palette palette = Colors;
+                int w = _combo.Width;
+                int h = _combo.Height;
+                if (w <= 4 || h <= 4)
+                {
+                    return;
+                }
+
+                using Graphics g = Graphics.FromHwnd(_combo.Handle);
+                int btnWidth = Math.Min(SystemInformation.VerticalScrollBarWidth, Math.Max(16, w / 4));
+                var btnRect = new Rectangle(w - btnWidth - 1, 1, btnWidth, h - 2);
+                Color btnBack = _combo.Enabled ? palette.Header : palette.DisabledBack;
+                Color arrowColor = _combo.Enabled ? palette.Text : palette.DisabledFore;
+
+                using (var btnBrush = new SolidBrush(btnBack))
+                {
+                    g.FillRectangle(btnBrush, btnRect);
+                }
+
+                int cx = btnRect.X + btnRect.Width / 2;
+                int cy = btnRect.Y + btnRect.Height / 2;
+                Point[] triangle =
+                [
+                    new(cx - 4, cy - 2),
+                    new(cx + 4, cy - 2),
+                    new(cx, cy + 3),
+                ];
+                SmoothingMode prev = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var arrowBrush = new SolidBrush(arrowColor))
+                {
+                    g.FillPolygon(arrowBrush, triangle);
+                }
+                g.SmoothingMode = prev;
+
+                using var borderPen = new Pen(_combo.Focused ? palette.Accent : palette.BorderStrong);
+                g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
+            }
+            catch
+            {
+                // 控件句柄状态瞬变时忽略重绘覆盖。
+            }
+        }
     }
 
     public static void MutedLabel(Label label) => label.ForeColor = Colors.Muted;
@@ -470,8 +889,15 @@ public static class UiTheme
             }
             else if (item is ToolStripControlHost host)
             {
-                host.Control.BackColor = palette.Surface;
-                host.Control.ForeColor = palette.Text;
+                if (host.Control is ComboBox hostCombo)
+                {
+                    ApplyComboBoxTheme(hostCombo);
+                }
+                else
+                {
+                    host.Control.BackColor = palette.Surface;
+                    host.Control.ForeColor = palette.Text;
+                }
             }
 
             if (item is ToolStripDropDownItem dropDown && dropDown.HasDropDownItems)
@@ -488,6 +914,9 @@ public static class UiTheme
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(nint hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(nint hwnd, string? pszSubAppName, string? pszSubIdList);
 
     private sealed class ThemedToolStripRenderer : ToolStripProfessionalRenderer
     {

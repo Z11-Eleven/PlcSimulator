@@ -437,16 +437,16 @@ public sealed class StationStateView : UserControl
         _grid.MultiSelect = true;
         _grid.ContextMenuStrip = _contextMenu;
 
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 100, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "站台", FillWeight = 60, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "状态", FillWeight = 70, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前步骤", FillWeight = 250, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "停留", FillWeight = 58, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "任务号", FillWeight = 62, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "条码", FillWeight = 130, ReadOnly = true });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "注入", FillWeight = 76, UseColumnTextForButtonValue = false });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "手动", FillWeight = 76, UseColumnTextForButtonValue = false });
-        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "复位", FillWeight = 58, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 115, MinimumWidth = 128, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "站台", FillWeight = 62, MinimumWidth = 60, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "状态", FillWeight = 76, MinimumWidth = 68, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前步骤", FillWeight = 250, MinimumWidth = 120, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "停留", FillWeight = 60, MinimumWidth = 58, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "任务号", FillWeight = 68, MinimumWidth = 68, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "条码", FillWeight = 130, MinimumWidth = 96, ReadOnly = true });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "注入", FillWeight = 76, MinimumWidth = 72, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "手动", FillWeight = 78, MinimumWidth = 76, UseColumnTextForButtonValue = false });
+        _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "复位", FillWeight = 64, MinimumWidth = 72, UseColumnTextForButtonValue = false });
 
         _grid.CellContentClick += OnCellContentClick;
         _grid.CellMouseDown += OnCellMouseDown;
@@ -611,6 +611,18 @@ public sealed class StationStateView : UserControl
     private void ResetAllStations()
     {
         if (_machines.Count == 0)
+        {
+            return;
+        }
+
+        DialogResult confirm = MessageBox.Show(
+            FindForm(),
+            $"确定要按配置初值一键复位全部 {_machines.Count} 个站台吗？在途任务与手动状态将被重置。",
+            "确认全部复位",
+            MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (confirm != DialogResult.OK)
         {
             return;
         }

@@ -204,6 +204,7 @@ public sealed class SrmAlarmInjectionView : UserControl
             }
         };
         _presetGrid.CellValueChanged += OnPresetCellValueChanged;
+        _presetGrid.CellPainting += OnPresetCellPainting;
         _presetGrid.DataError += (_, e) => e.ThrowException = false;
 
         _presetCard.Controls.Add(_presetGrid);
@@ -363,9 +364,91 @@ public sealed class SrmAlarmInjectionView : UserControl
         RenderCurrentDevice();
     }
 
+    private void OnPresetCellPainting(object? sender, DataGridViewCellPaintingEventArgs e)
+    {
+        if (e.ColumnIndex != ColActive || e.RowIndex < 0 || e.Graphics is null)
+        {
+            return;
+        }
+
+        UiTheme.Palette palette = UiTheme.Colors;
+        bool isSelected = (e.State & DataGridViewElementStates.Selected) != 0;
+        bool isChecked = e.Value is true;
+        bool isEnabled = _presetGrid.Enabled;
+
+        Color cellBack = isSelected ? palette.Selection : palette.Surface;
+        using (var backBrush = new SolidBrush(cellBack))
+        {
+            e.Graphics.FillRectangle(backBrush, e.CellBounds);
+        }
+
+        using (var linePen = new Pen(palette.Line))
+        {
+            e.Graphics.DrawLine(linePen, e.CellBounds.Left, e.CellBounds.Bottom - 1, e.CellBounds.Right, e.CellBounds.Bottom - 1);
+        }
+
+        const int boxSize = 15;
+        int bx = e.CellBounds.X + (e.CellBounds.Width - boxSize) / 2;
+        int by = e.CellBounds.Y + (e.CellBounds.Height - boxSize) / 2;
+        var boxRect = new Rectangle(bx, by, boxSize, boxSize);
+
+        System.Drawing.Drawing2D.SmoothingMode prevMode = e.Graphics.SmoothingMode;
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        using (var path = UiTheme.CreateRoundedRect(boxRect, 3))
+        {
+            Color fill = !isEnabled
+                ? palette.DisabledBack
+                : isChecked
+                    ? palette.Accent
+                    : (UiTheme.IsDark ? palette.Panel : palette.Surface);
+            Color border = !isEnabled
+                ? palette.Line
+                : isChecked
+                    ? palette.Accent
+                    : palette.BorderStrong;
+
+            using var fillBrush = new SolidBrush(fill);
+            using var borderPen = new Pen(border, 1.2f);
+            e.Graphics.FillPath(fillBrush, path);
+            e.Graphics.DrawPath(borderPen, path);
+        }
+
+        if (isChecked)
+        {
+            Color checkColor = isEnabled ? palette.OnAccent : palette.DisabledFore;
+            using var checkPen = new Pen(checkColor, 1.9f)
+            {
+                StartCap = System.Drawing.Drawing2D.LineCap.Round,
+                EndCap = System.Drawing.Drawing2D.LineCap.Round,
+                LineJoin = System.Drawing.Drawing2D.LineJoin.Round,
+            };
+            e.Graphics.DrawLines(checkPen,
+            [
+                new Point(boxRect.Left + 3, boxRect.Top + boxRect.Height / 2),
+                new Point(boxRect.Left + boxRect.Width / 2 - 1, boxRect.Bottom - 4),
+                new Point(boxRect.Right - 3, boxRect.Top + 4),
+            ]);
+        }
+
+        e.Graphics.SmoothingMode = prevMode;
+        e.Handled = true;
+    }
+
     private void ClearAllAlarms()
     {
         if (_current is null)
+        {
+            return;
+        }
+
+        DialogResult confirm = MessageBox.Show(
+            FindForm(),
+            $"确定要一键清空堆垛机「{_current.DeviceId}」的全部活跃报警位吗？",
+            "确认清空报警",
+            MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (confirm != DialogResult.OK)
         {
             return;
         }

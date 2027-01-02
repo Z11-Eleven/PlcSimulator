@@ -72,6 +72,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
 
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _statusLabel = new("未加载配置") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly ToolStripStatusLabel _statusSeparator = new("  |  ") { Visible = false };
     private readonly ToolStripStatusLabel _summaryLabel = new();
 
     private readonly List<SimulatorSession> _configs = [];
@@ -291,12 +292,12 @@ internal sealed class MainForm : Form, IWorkbenchHost
         _overview.RowHeight = 32;
         _overview.ContextMenuStrip = _overviewMenu;
 
-        _overview.Columns.Add("配置", 190);
+        _overview.Columns.Add("配置", 230);
         _overview.Columns.Add("构成", 145);
         _overview.Columns.Add("状态", 112, HorizontalAlignment.Center);
         _overview.Columns.Add("监听地址", 185);
         _overview.Columns.Add("连接", 58, HorizontalAlignment.Right);
-        _overview.Columns.Add("速率(msg/s)", 92, HorizontalAlignment.Right);
+        _overview.Columns.Add("速率(msg/s)", 108, HorizontalAlignment.Right);
         _overview.Columns.Add("联动", 132, HorizontalAlignment.Center);
         _overview.Columns.Add("路径", 340);
 
@@ -314,7 +315,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
         _contentHost.Controls.Add(headerBar);
 
         _statusStrip.Items.Add(_statusLabel);
-        _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
+        _statusStrip.Items.Add(_statusSeparator);
         _statusStrip.Items.Add(_summaryLabel);
 
         Controls.Add(_contentHost);
@@ -706,6 +707,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
                 ? $"{_configs.Count} 份配置，{running} 运行中，{failed} 异常 · 活跃连接 {totalConnections}"
                 : $"{_configs.Count} 份配置，{running} 份运行中 · 活跃连接 {totalConnections}"
             : "未加载配置";
+        _statusSeparator.Visible = !string.IsNullOrWhiteSpace(_summaryLabel.Text);
     }
 
     private void UpdateToolbarState()
@@ -1155,6 +1157,21 @@ internal sealed class MainForm : Form, IWorkbenchHost
         if (SelectedSession() is not SimulatorSession session)
         {
             SetStatus("先在列表里选中一份配置");
+            return;
+        }
+
+        string confirmText = session.IsRunning
+            ? $"配置「{session.DisplayName}」当前正在运行中。\n确定要停止其服务并从总览卸载吗？"
+            : $"确定要卸载配置「{session.DisplayName}」吗？（不会删除磁盘上的 JSON 文件）";
+        DialogResult confirm = MessageBox.Show(
+            this,
+            confirmText,
+            "确认卸载配置",
+            MessageBoxButtons.OKCancel,
+            session.IsRunning ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2);
+        if (confirm != DialogResult.OK)
+        {
             return;
         }
 

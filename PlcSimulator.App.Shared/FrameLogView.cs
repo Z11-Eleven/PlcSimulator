@@ -501,17 +501,18 @@ public sealed class FrameLogView : UserControl
         _list.Font = UiTheme.MonoFont;
         _list.RowHeight = 26;
 
-        _list.Columns.Add("时间", 104);
-        _list.Columns.Add("方向", 68, HorizontalAlignment.Center);
-        _list.Columns.Add("协议", 68, HorizontalAlignment.Center);
+        _list.Columns.Add("时间", 128);
+        _list.Columns.Add("方向", 72, HorizontalAlignment.Center);
+        _list.Columns.Add("协议", 72, HorizontalAlignment.Center);
         _list.Columns.Add("连接", 155);
-        _list.Columns.Add("设备", 100);
+        _list.Columns.Add("设备", 136);
         _list.Columns.Add("摘要", 420);
         _list.Columns.Add("原始字节预览", 220);
-        _list.Columns.Add("耗时ms", 70, HorizontalAlignment.Right);
+        _list.Columns.Add("耗时ms", 74, HorizontalAlignment.Right);
 
         _list.RetrieveVirtualItem += OnRetrieveVirtualItem;
         _list.SelectedIndexChanged += OnSelectedIndexChanged;
+        _list.Resize += (_, _) => ResizeSummaryColumn();
 
         _detailStrip.GripStyle = ToolStripGripStyle.Hidden;
         _detailStrip.Dock = DockStyle.Top;
@@ -558,6 +559,30 @@ public sealed class FrameLogView : UserControl
         Controls.Add(_mainSplit);
         Controls.Add(_filterStrip);
         Controls.Add(_actionStrip);
+    }
+
+    private void ResizeSummaryColumn()
+    {
+        const int summaryColIndex = 5;
+        if (_list.Columns.Count <= summaryColIndex || _list.ClientSize.Width <= 0)
+        {
+            return;
+        }
+
+        int otherWidth = 0;
+        for (int i = 0; i < _list.Columns.Count; i++)
+        {
+            if (i != summaryColIndex)
+            {
+                otherWidth += _list.Columns[i].Width;
+            }
+        }
+
+        int target = Math.Max(220, _list.ClientSize.Width - otherWidth - 6);
+        if (_list.Columns[summaryColIndex].Width != target)
+        {
+            _list.Columns[summaryColIndex].Width = target;
+        }
     }
 
     private void OnFilterChanged()

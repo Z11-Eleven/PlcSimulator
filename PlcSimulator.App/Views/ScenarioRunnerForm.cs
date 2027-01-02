@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using PlcSimulator.App.Shared;
+using PlcSimulator.App.Shared.Help;
 using PlcSimulator.Core.Scenarios;
 using PlcSimulator.Hosting.ControlApi;
 using PlcSimulator.Hosting.Scenarios;
@@ -181,6 +182,17 @@ internal sealed class ScenarioRunnerForm : Form
     {
         base.OnHandleCreated(e);
         UiTheme.ApplyWindowChrome(this);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.F1)
+        {
+            HelpCenter.Open(this, HelpTopic.ScenarioAndApi);
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)

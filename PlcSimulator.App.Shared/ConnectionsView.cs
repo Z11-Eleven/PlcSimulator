@@ -210,7 +210,26 @@ public sealed class ConnectionsView : UserControl
         _toolStrip.Items.Add(_summaryLabel);
 
         _kickSelectedButton.Click += async (_, _) => await KickSelectedAsync().ConfigureAwait(true);
-        _disconnectAllButton.Click += async (_, _) => await DisconnectAllAsync().ConfigureAwait(true);
+        _disconnectAllButton.Click += async (_, _) =>
+        {
+            int count = _clientGrid.Rows.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            DialogResult confirm = MessageBox.Show(
+                FindForm(),
+                $"确定要断开当前会话全部 {count} 条在线客户端连接吗？",
+                "确认断开全部连接",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (confirm == DialogResult.OK)
+            {
+                await DisconnectAllAsync().ConfigureAwait(true);
+            }
+        };
         _refreshButton.Click += (_, _) => RefreshData();
         _autoRefreshButton.CheckedChanged += (_, _) => SyncTimerState();
 

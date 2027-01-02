@@ -79,6 +79,7 @@ internal sealed class WorkbenchForm : Form
 
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _statusLabel = new("工作台就绪：点击左侧会话开始调试") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly ToolStripStatusLabel _statusSeparator = new("  |  ") { Visible = false };
     private readonly ToolStripStatusLabel _summaryLabel = new();
 
     /// <summary>当前嵌入在工作台中的会话映射（按配置路径索引）。</summary>
@@ -96,7 +97,10 @@ internal sealed class WorkbenchForm : Form
         Text = "PLC 模拟器 — 单工作台";
         Font = UiTheme.UiFont;
         MinimumSize = new Size(980, 600);
-        Size = new Size(1480, 860);
+        Rectangle workArea = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1600, 900);
+        Size = new Size(
+            Math.Min(1600, Math.Max(MinimumSize.Width, workArea.Width - 24)),
+            Math.Min(900, Math.Max(MinimumSize.Height, workArea.Height - 24)));
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = true;
 
@@ -306,7 +310,7 @@ internal sealed class WorkbenchForm : Form
     {
         if (keyData == Keys.F1)
         {
-            HelpCenter.Open(this, HelpTopic.QuickStart);
+            HelpCenter.Open(this, HelpTopic.Workbench);
             return true;
         }
 
@@ -367,7 +371,7 @@ internal sealed class WorkbenchForm : Form
         _drawerToggleButton.CheckedChanged += (_, _) => SetDrawerVisible(_drawerToggleButton.Checked);
         _scenarioApiButton.Click += (_, _) => _host.OpenScenarioAndApiWindow();
         _overviewButton.Click += (_, _) => _host.ActivateOverview();
-        _helpButton.Click += (_, _) => HelpCenter.Open(this, HelpTopic.QuickStart);
+        _helpButton.Click += (_, _) => HelpCenter.Open(this, HelpTopic.Workbench);
 
         _toolStrip.Items.Add(_navToggleButton);
         _toolStrip.Items.Add(new ToolStripSeparator());
@@ -537,7 +541,7 @@ internal sealed class WorkbenchForm : Form
         _outerSplit.Panel2.Controls.Add(_drawer);
 
         _statusStrip.Items.Add(_statusLabel);
-        _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
+        _statusStrip.Items.Add(_statusSeparator);
         _statusStrip.Items.Add(_summaryLabel);
 
         Controls.Add(_outerSplit);
@@ -771,6 +775,7 @@ internal sealed class WorkbenchForm : Form
                 ? $"配置 {sessions.Count} · 运行 {running} · 异常 {failed} · 连接 {totalConnections} · 嵌入 {_embedded.Count}"
                 : $"配置 {sessions.Count} · 运行 {running} · 连接 {totalConnections} · 嵌入 {_embedded.Count}"
             : "尚未加载配置";
+        _statusSeparator.Visible = !string.IsNullOrWhiteSpace(_summaryLabel.Text);
     }
 
     private static void UpdateChildNode(TreeNode node, string text, Color fore)

@@ -30,10 +30,10 @@ public sealed class ConveyorSimulatorForm : SimulatorWindowBase
 
         AddTab("点位监视", _pointView, HelpTopic.ConveyorPoints);
         AddTab("流程状态机", _stateView, HelpTopic.ConveyorState);
-        AddTab("产线拓扑", _topologyView, HelpTopic.PathDiagnostic);
+        AddTab("产线拓扑", _topologyView, HelpTopic.TopologyMap);
         AddTab("路径诊断", _pathView, HelpTopic.PathDiagnostic);
         AddTab("故障注入", _faultView, HelpTopic.FaultInjection);
-        AddTab("模拟 WCS 自测", _selfTestView, HelpTopic.ConveyorState);
+        AddTab("模拟 WCS 自测", _selfTestView, HelpTopic.SelfTest);
 
         ShowCompositionBannerIfNeeded(session);
     }

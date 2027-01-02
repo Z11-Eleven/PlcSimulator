@@ -23,7 +23,7 @@ public sealed class SrmSimulatorForm : SimulatorWindowBase
         AddTab("点位监视", _pointView, HelpTopic.SrmPoints);
         AddTab("报警注入", _alarmView, HelpTopic.SrmAlarm);
         AddTab("故障注入", _faultView, HelpTopic.FaultInjection);
-        AddTab("模拟 WCS 自测", _selfTestView, HelpTopic.SrmState);
+        AddTab("模拟 WCS 自测", _selfTestView, HelpTopic.SelfTest);
 
         if (session.Composition == DeviceComposition.Empty)
         {

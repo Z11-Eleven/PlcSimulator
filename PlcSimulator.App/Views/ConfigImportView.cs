@@ -517,6 +517,7 @@ internal sealed class ConfigImportView : UserControl
         _previewState = state;
         _previewBadge.Text = badgeText;
         _previewSummary.Text = summaryText;
+        _generate.Enabled = state != PreviewStateKind.Error;
         ApplyPreviewBadgeStyle();
         LayoutCards();
     }
@@ -1252,7 +1253,7 @@ internal sealed class ConfigImportView : UserControl
         }
         finally
         {
-            _generate.Enabled = true;
+            _generate.Enabled = _previewState != PreviewStateKind.Error;
         }
     }
 

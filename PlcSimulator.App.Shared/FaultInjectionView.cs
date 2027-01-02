@@ -48,7 +48,7 @@ public sealed class FaultInjectionView : UserControl
     private readonly ToolStripButton _saveConfigButton = new("另存回配置 (JSON)")
     {
         Alignment = ToolStripItemAlignment.Right,
-        ToolTipText = "仅无损替换原配置文件中的 faultInjection 节点",
+        ToolTipText = "仅替换 faultInjection 节点（不保留 JSON 注释）",
     };
 
     private readonly Label _summary = new();
@@ -473,6 +473,18 @@ public sealed class FaultInjectionView : UserControl
         }
 
         string name = _grid.Rows[index].Cells[ColumnName].Value?.ToString() ?? $"第 {index + 1} 条规则";
+        DialogResult confirm = MessageBox.Show(
+            FindForm(),
+            $"确定要删除故障规则「{name}」吗？删除后将立即失效。",
+            "确认删除规则",
+            MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (confirm != DialogResult.OK)
+        {
+            return;
+        }
+
         if (!_injector.RemoveRuleAt(index))
         {
             SetTransientSummary("未能删除选中的规则。", SummaryTone.Warning);
