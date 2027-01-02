@@ -199,6 +199,7 @@ public sealed class StationStateView : UserControl
     public void ApplyTheme()
     {
         UiTheme.Apply(this);
+        _grid.ColumnHeadersHeight = UiTheme.Scale(40, _grid);
         _statusFilterBar.BackColor = UiTheme.Colors.Panel;
         _filterChips.ApplyTheme();
         _connectionsBadge.Font = UiTheme.SmallFont;
@@ -430,6 +431,7 @@ public sealed class StationStateView : UserControl
         _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         _grid.MultiSelect = true;
         _grid.ContextMenuStrip = _contextMenu;
+        _grid.ColumnHeadersHeight = UiTheme.Scale(40, _grid);
 
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 115, MinimumWidth = 128, ReadOnly = true });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "站台", FillWeight = 62, MinimumWidth = 60, ReadOnly = true });

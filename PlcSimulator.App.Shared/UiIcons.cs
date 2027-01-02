@@ -271,16 +271,26 @@ public static class UiIcons
                 break;
 
             case UiIconKind.ZoomIn:
-                g.DrawEllipse(pen, 2f * s, 2f * s, 9f * s, 9f * s);
-                g.DrawLine(pen, 9.6f * s, 9.6f * s, 13.8f * s, 13.8f * s);
-                g.DrawLine(pen, 6.5f * s, 4.4f * s, 6.5f * s, 8.6f * s);
-                g.DrawLine(pen, 4.4f * s, 6.5f * s, 8.6f * s, 6.5f * s);
+                using (var zoomPen = new Pen(color, Math.Max(1.8f, 2.1f * s))
+                {
+                    StartCap = LineCap.Round,
+                    EndCap = LineCap.Round,
+                })
+                {
+                    g.DrawLine(zoomPen, 8f * s, 3.2f * s, 8f * s, 12.8f * s);
+                    g.DrawLine(zoomPen, 3.2f * s, 8f * s, 12.8f * s, 8f * s);
+                }
                 break;
 
             case UiIconKind.ZoomOut:
-                g.DrawEllipse(pen, 2f * s, 2f * s, 9f * s, 9f * s);
-                g.DrawLine(pen, 9.6f * s, 9.6f * s, 13.8f * s, 13.8f * s);
-                g.DrawLine(pen, 4.4f * s, 6.5f * s, 8.6f * s, 6.5f * s);
+                using (var zoomPen = new Pen(color, Math.Max(1.8f, 2.1f * s))
+                {
+                    StartCap = LineCap.Round,
+                    EndCap = LineCap.Round,
+                })
+                {
+                    g.DrawLine(zoomPen, 3.2f * s, 8f * s, 12.8f * s, 8f * s);
+                }
                 break;
 
             case UiIconKind.FitAll:

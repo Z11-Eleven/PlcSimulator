@@ -512,7 +512,7 @@ public sealed class SimulatorHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// 仅无损替换目标 JSON 配置文件中的 <c>faultInjection</c> 节点，保留其余配置字段与结构。
+    /// 仅替换目标 JSON 配置文件中的 <c>faultInjection</c> 节点（不保留 JSON 注释），保留其余配置字段与结构。
     /// </summary>
     public void SaveFaultConfigToFile(string configPath)
     {

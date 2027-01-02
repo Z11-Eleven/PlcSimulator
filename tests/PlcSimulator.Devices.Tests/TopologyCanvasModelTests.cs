@@ -150,6 +150,21 @@ public class TopologyCanvasModelTests
     }
 
     [Fact]
+    public void Viewport_FitBounds_FitsLargeLineBelowOld15PercentFloor()
+    {
+        var viewport = new TopologyViewport();
+        var largeBounds = new TopologyRect(0f, 0f, 14000f, 6500f);
+
+        viewport.FitBounds(largeBounds, 1280f, 720f, padding: 32f);
+
+        Assert.InRange(viewport.Zoom, TopologyViewport.MinZoom, 0.14f);
+        TopologyPoint topLeft = viewport.WorldToScreen(new TopologyPoint(largeBounds.X, largeBounds.Y));
+        TopologyPoint bottomRight = viewport.WorldToScreen(new TopologyPoint(largeBounds.Right, largeBounds.Bottom));
+        Assert.True(topLeft.X >= 31f && topLeft.Y >= 31f, $"左上角越界：{topLeft}");
+        Assert.True(bottomRight.X <= 1249f && bottomRight.Y <= 689f, $"右下角越界：{bottomRight}");
+    }
+
+    [Fact]
     public void HighlightOverlay_MapsExpectedBlockedAndBrokenPathReports()
     {
         // 1. 畅通路径但中间站台打手动 -> 预期路径 + 堵塞点

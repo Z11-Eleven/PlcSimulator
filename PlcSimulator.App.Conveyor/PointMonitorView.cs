@@ -158,6 +158,7 @@ public sealed class PointMonitorView : UserControl
     public void ApplyTheme()
     {
         UiTheme.Apply(this);
+        _grid.ColumnHeadersHeight = UiTheme.Scale(40, _grid);
         _grid.Invalidate();
     }
 
@@ -249,12 +250,13 @@ public sealed class PointMonitorView : UserControl
         _grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         _grid.SelectionMode = DataGridViewSelectionMode.CellSelect;
         _grid.EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2;
+        _grid.ColumnHeadersHeight = UiTheme.Scale(40, _grid);
 
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 100, MinimumWidth = 128 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "站台", FillWeight = 64, MinimumWidth = 64 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字段", FillWeight = 150, MinimumWidth = 110 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "字节偏移", FillWeight = 95, MinimumWidth = 84 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "寄存器 / DB 地址", FillWeight = 110, MinimumWidth = 116 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "寄存器 / DB", FillWeight = 110, MinimumWidth = 100 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "类型", FillWeight = 95, MinimumWidth = 76 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "当前值（WCS 读到）", FillWeight = 150, MinimumWidth = 120 });
         _grid.Columns.Add(new DataGridViewTextBoxColumn

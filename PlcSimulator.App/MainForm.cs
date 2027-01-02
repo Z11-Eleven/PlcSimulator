@@ -707,8 +707,8 @@ internal sealed class MainForm : Form, IWorkbenchHost
             ? failed > 0
                 ? $"{_configs.Count} 份配置，{running} 运行中，{failed} 异常 · 活跃连接 {totalConnections}"
                 : $"{_configs.Count} 份配置，{running} 份运行中 · 活跃连接 {totalConnections}"
-            : "未加载配置";
-        _statusSeparator.Visible = !string.IsNullOrWhiteSpace(_summaryLabel.Text);
+            : string.Empty;
+        UpdateStatusSeparator();
     }
 
     private void UpdateToolbarState()
@@ -880,6 +880,8 @@ internal sealed class MainForm : Form, IWorkbenchHost
         UiTheme.MutedLabel(_sectionHintLabel);
         UiTheme.AccentButton(_gettingStartedButton);
         _summaryLabel.ForeColor = UiTheme.Colors.Muted;
+        _statusSeparator.ForeColor = UiTheme.Colors.Line;
+        UpdateStatusSeparator();
 
         Color iconColor = UiTheme.Colors.Text;
         _startAllButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Start, iconColor);
@@ -1434,7 +1436,18 @@ internal sealed class MainForm : Form, IWorkbenchHost
         }
     }
 
-    private void SetStatus(string message) => _statusLabel.Text = message;
+    private void SetStatus(string message)
+    {
+        _statusLabel.Text = message;
+        UpdateStatusSeparator();
+    }
+
+    private void UpdateStatusSeparator()
+    {
+        _statusSeparator.Visible = !string.IsNullOrWhiteSpace(_statusLabel.Text)
+            && !string.IsNullOrWhiteSpace(_summaryLabel.Text)
+            && !string.Equals(_statusLabel.Text, _summaryLabel.Text, StringComparison.Ordinal);
+    }
 
     private static bool SafeFileExists(string? path)
     {

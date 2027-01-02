@@ -812,8 +812,8 @@ internal sealed class WorkbenchForm : Form
             ? failed > 0
                 ? $"配置 {sessions.Count} · 运行 {running} · 异常 {failed} · 连接 {totalConnections} · 嵌入 {_embedded.Count}"
                 : $"配置 {sessions.Count} · 运行 {running} · 连接 {totalConnections} · 嵌入 {_embedded.Count}"
-            : "尚未加载配置";
-        _statusSeparator.Visible = !string.IsNullOrWhiteSpace(_summaryLabel.Text);
+            : string.Empty;
+        UpdateStatusSeparator();
     }
 
     private static void UpdateChildNode(TreeNode node, string text, Color fore)
@@ -922,6 +922,8 @@ internal sealed class WorkbenchForm : Form
         _navTree.ForeColor = UiTheme.Colors.Text;
         _navTree.LineColor = UiTheme.Colors.Line;
         _summaryLabel.ForeColor = UiTheme.Colors.Muted;
+        _statusSeparator.ForeColor = UiTheme.Colors.Line;
+        UpdateStatusSeparator();
 
         _primaryPane.ApplyTheme();
         _secondaryPane.ApplyTheme();
@@ -943,7 +945,18 @@ internal sealed class WorkbenchForm : Form
         RefreshDynamicMetrics();
     }
 
-    private void SetStatus(string message) => _statusLabel.Text = message;
+    private void SetStatus(string message)
+    {
+        _statusLabel.Text = message;
+        UpdateStatusSeparator();
+    }
+
+    private void UpdateStatusSeparator()
+    {
+        _statusSeparator.Visible = !string.IsNullOrWhiteSpace(_statusLabel.Text)
+            && !string.IsNullOrWhiteSpace(_summaryLabel.Text)
+            && !string.Equals(_statusLabel.Text, _summaryLabel.Text, StringComparison.Ordinal);
+    }
 
     private sealed class EmbeddedEntry(
         SimulatorSession session,

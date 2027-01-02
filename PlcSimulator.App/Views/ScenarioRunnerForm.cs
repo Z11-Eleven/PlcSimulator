@@ -28,7 +28,7 @@ internal sealed class ScenarioRunnerForm : Form
     private readonly ScenarioRunner _runner = new();
 
     private readonly ToolStrip _toolStrip = new() { GripStyle = ToolStripGripStyle.Hidden };
-    private readonly ToolStripComboBox _sessionCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 190 };
+    private readonly ToolStripComboBox _sessionCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, AutoSize = false, Width = 260 };
     private readonly ToolStripButton _sampleButton = new("示例剧本");
     private readonly ToolStripButton _loadJsonButton = new("导入 JSON…");
     private readonly ToolStripButton _saveJsonButton = new("导出 JSON…");
@@ -239,6 +239,8 @@ internal sealed class ScenarioRunnerForm : Form
         _exportReportButton.Click += OnExportReportClick;
 
         _toolStrip.Items.Add(new ToolStripLabel("目标会话"));
+        _sessionCombo.AutoSize = false;
+        _sessionCombo.Width = UiTheme.Scale(260, this);
         _toolStrip.Items.Add(_sessionCombo);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_sampleButton);

@@ -600,7 +600,8 @@ public sealed class FrameLogView : UserControl
             }
         }
 
-        int target = Math.Max(220, _list.ClientSize.Width - otherWidth - 6);
+        int remaining = _list.ClientSize.Width - otherWidth - 8;
+        int target = remaining >= 140 ? remaining : 140;
         if (_list.Columns[summaryColIndex].Width != target)
         {
             _list.Columns[summaryColIndex].Width = target;

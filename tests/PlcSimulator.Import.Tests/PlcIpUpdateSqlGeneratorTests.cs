@@ -274,6 +274,27 @@ public class PlcIpUpdateSqlGeneratorTests
     }
 
     [Fact]
+    public void ConveyorSplitAndOverlap_EmitsBothConflictAndWarningMarkers_AndCommentsOutUpdate()
+    {
+        PlcIpRewriteEntry[] entries =
+        [
+            new("192.168.1.10", "192.168.1.20", ["CV-1"]),
+            new("192.168.1.10", "192.168.1.30", ["CV-2"]),
+            new("192.168.1.20", "192.168.1.40", ["CV-3"]),
+        ];
+
+        PlcIpUpdateSqlResult sql = PlcIpUpdateSqlGenerator.Generate(ImportDeviceKind.Conveyor, entries);
+
+        Assert.True(sql.HasChanges);
+        Assert.Contains("-- [冲突] 存在链式/互换 IP 重叠", sql.SqlContent, StringComparison.Ordinal);
+        Assert.Contains("-- [警告] 原 IP 192.168.1.10 被拆分为多个不同回环 IP", sql.SqlContent, StringComparison.Ordinal);
+        string[] lines = sql.SqlContent.Split('\n');
+        Assert.DoesNotContain(lines, static line => line.TrimStart().StartsWith("UPDATE wcs_opcitem ", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("-- UPDATE wcs_opcitem SET userid = '192.168.1.20' WHERE userid = '192.168.1.10';", sql.SqlContent, StringComparison.Ordinal);
+        Assert.Contains("-- UPDATE wcs_opcitem SET userid = '192.168.1.30' WHERE userid = '192.168.1.10';", sql.SqlContent, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void BuildFinalEntries_ChainsInitialRewriteAndPopupLoopbackRewrite_AndExcludesListenLabels()
     {
         // 模拟阶段 1（如初始映射）把 SC01 从 192.168.1.10 改为不可绑定的 10.10.10.1，

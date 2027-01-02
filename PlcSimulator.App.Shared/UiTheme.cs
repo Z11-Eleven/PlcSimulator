@@ -658,7 +658,10 @@ public static class UiTheme
                 }
                 g.SmoothingMode = prev;
 
-                using var borderPen = new Pen(_combo.Focused ? palette.Accent : palette.BorderStrong);
+                Color borderColor = !_combo.Enabled
+                    ? palette.Line
+                    : (_combo.Focused ? palette.Accent : palette.BorderStrong);
+                using var borderPen = new Pen(borderColor);
                 g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
             }
             catch
@@ -821,7 +824,7 @@ public static class UiTheme
         grid.RowHeadersVisible = false;
         grid.EnableHeadersVisualStyles = false;
         grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
-        grid.ColumnHeadersHeight = 32;
+        grid.ColumnHeadersHeight = Scale(32, grid);
         grid.RowTemplate.Height = 30;
 
         SetColors(grid.DefaultCellStyle, palette.Surface, palette.Text, palette.Selection, palette.Text);

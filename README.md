@@ -481,7 +481,7 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimu
 ## 故障注入
 
 全协议热生效故障注入引擎（`ConfiguredFaultInjector`）与可视化规则编辑器（`FaultInjectionView`）覆盖 Modbus、S7 与 Socket，支持按设备、角色、功能码、地址范围、概率及次数匹配故障规则。
-配置开关为 `faultInjection.enabled`，界面支持全局总开关、规则新建/编辑/复制/删除、一键模板（下一次写入丢包、持续延迟 3s、禁止置完成心跳（输送机）、强制断开当前连接）、重置命中计数及“另存回配置 (JSON)”（仅无损原子替换原文件中的 `faultInjection` 节点）。
+配置开关为 `faultInjection.enabled`，界面支持全局总开关、规则新建/编辑/复制/删除、一键模板（下一次写入丢包、持续延迟 3s、禁止置完成心跳（输送机）、强制断开当前连接）、重置命中计数及“另存回配置 (JSON)”（仅原子替换原文件中的 `faultInjection` 节点，不保留 JSON 注释）。
 
 | 效果 | 模拟行为 |
 |---|---|

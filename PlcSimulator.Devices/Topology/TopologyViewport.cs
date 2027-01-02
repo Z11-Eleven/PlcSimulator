@@ -6,7 +6,7 @@ namespace PlcSimulator.Devices.Topology;
 /// </summary>
 public sealed class TopologyViewport
 {
-    public const float MinZoom = 0.15f;
+    public const float MinZoom = 0.05f;
     public const float MaxZoom = 4.0f;
 
     public float Zoom { get; private set; } = 1.0f;

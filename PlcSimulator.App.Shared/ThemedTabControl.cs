@@ -41,8 +41,8 @@ public sealed class ThemedTabControl : TabControl
     {
         bool compact = Width > 0 && Width < UiTheme.Scale(700, this);
         Point desired = compact
-            ? new Point(UiTheme.Scale(8, this), UiTheme.Scale(6, this))
-            : new Point(UiTheme.Scale(16, this), UiTheme.Scale(7, this));
+            ? new Point(UiTheme.Scale(6, this), UiTheme.Scale(6, this))
+            : new Point(UiTheme.Scale(14, this), UiTheme.Scale(7, this));
         if (Padding != desired)
         {
             Padding = desired;

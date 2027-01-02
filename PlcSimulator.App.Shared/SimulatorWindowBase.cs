@@ -53,8 +53,11 @@ public abstract class SimulatorWindowBase : Form
     private readonly FrameLogView _frameView = new();
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _runLabel = new("已停止");
+    private readonly ToolStripStatusLabel _sepRunFrame = new("  |  ");
     private readonly ToolStripStatusLabel _frameLabel = new("报文 0");
+    private readonly ToolStripStatusLabel _sepFrameStatus = new("  |  ");
     private readonly ToolStripStatusLabel _statusLabel = new("就绪") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly ToolStripStatusLabel _sepStatusPath = new("  |  ");
     private readonly ToolStripStatusLabel _pathLabel = new();
     private string _fullPathText = string.Empty;
 
@@ -123,7 +126,11 @@ public abstract class SimulatorWindowBase : Form
         _banner.Visible = true;
     }
 
-    protected void SetStatus(string message) => _statusLabel.Text = message;
+    protected void SetStatus(string message)
+    {
+        _statusLabel.Text = message;
+        UpdateStatusSeparators();
+    }
 
     /// <summary>切到指定标题的页；找不到就不动。</summary>
     protected void SelectTab(string title)
@@ -239,6 +246,9 @@ public abstract class SimulatorWindowBase : Form
         UiTheme.Apply(this);
         UiTheme.Banner(_banner, _bannerLabel);
         _pathLabel.ForeColor = UiTheme.Colors.Muted;
+        _sepRunFrame.ForeColor = UiTheme.Colors.Line;
+        _sepFrameStatus.ForeColor = UiTheme.Colors.Line;
+        _sepStatusPath.ForeColor = UiTheme.Colors.Line;
 
         Color iconColor = UiTheme.Colors.Text;
         _reloadButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Reload, iconColor);
@@ -343,13 +353,14 @@ public abstract class SimulatorWindowBase : Form
         _pathLabel.ToolTipText = _fullPathText;
 
         _statusStrip.Items.Add(_runLabel);
-        _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
+        _statusStrip.Items.Add(_sepRunFrame);
         _statusStrip.Items.Add(_frameLabel);
-        _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
+        _statusStrip.Items.Add(_sepFrameStatus);
         _statusStrip.Items.Add(_statusLabel);
-        _statusStrip.Items.Add(new ToolStripStatusLabel { Text = "  |  " });
+        _statusStrip.Items.Add(_sepStatusPath);
         _statusStrip.Items.Add(_pathLabel);
         UpdateStatusPathWidth();
+        UpdateStatusSeparators();
 
         // Dock 的停靠优先级由 Z 序决定（后加的先停靠），所以 Fill 的页签容器要先加。
         Controls.Add(_workspaceHost);
@@ -385,6 +396,20 @@ public abstract class SimulatorWindowBase : Form
             int textBudget = Math.Max(48, maxPathWidth - 10);
             _pathLabel.Text = EllipsizePath(_fullPathText, _pathLabel.Font, textBudget);
         }
+
+        UpdateStatusSeparators();
+    }
+
+    private void UpdateStatusSeparators()
+    {
+        bool hasRun = !string.IsNullOrWhiteSpace(_runLabel.Text);
+        bool hasFrame = !string.IsNullOrWhiteSpace(_frameLabel.Text);
+        bool hasStatus = !string.IsNullOrWhiteSpace(_statusLabel.Text);
+        bool hasPath = !string.IsNullOrWhiteSpace(_pathLabel.Text);
+
+        _sepRunFrame.Visible = hasRun && hasFrame;
+        _sepFrameStatus.Visible = hasFrame && (hasStatus || hasPath);
+        _sepStatusPath.Visible = hasStatus && hasPath;
     }
 
     private static string EllipsizePath(string path, Font font, int maxWidth)
@@ -468,6 +493,7 @@ public abstract class SimulatorWindowBase : Form
         }
 
         _frameLabel.Text = $"报文 {Session.LogRevision}";
+        UpdateStatusSeparators();
     }
 
     private void UpdateRunState()
@@ -503,6 +529,7 @@ public abstract class SimulatorWindowBase : Form
         }
 
         SyncTimingControls(in timing, running);
+        UpdateStatusSeparators();
     }
 
     private void SyncTimingControls(in SimulationTimingSnapshot timing, bool running)
