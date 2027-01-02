@@ -61,7 +61,7 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- serve --config PlcSimulato
 主窗口点击“配置生成…”（`ConfigImportView`），界面按三张独立卡片组织参数：**1. 数据源与设备类型**、**2. 通信与地址映射**、**3. 仿真时序参数**。
 选定 CSV 或 `.xlsx` 输入文件后，会自动调用只读预检服务（`ImportPreviewAnalyzer`）展示总行数、预计设备/站台数、跳过原因、推荐设备类型以及本机不可绑定 IP 警告，与命令行 `PlcSimulator.Import` 共用同一套解析、生成与校验代码。
 读取 Excel 时使用第一个工作表；旧版 `.xls` 需先转换为 `.xlsx` 或 CSV。
-配置通过校验后才写入输出文件，生成完成后可以立即加载。
+配置通过校验后才写入输出文件，生成完成后可以立即加载。默认输出路径位于应用程序所在目录下的 `config` 子目录（例如 `PlcSimulator.App\bin\Release\net10.0-windows\config\simulator.generated.json`），目录不存在时会自动创建；如触发回环 IP 更新 SQL，将保存在同一目录下。
 
 ### 输送机
 

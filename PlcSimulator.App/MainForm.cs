@@ -10,6 +10,7 @@ using PlcSimulator.Core.Configuration;
 using PlcSimulator.Core.Protocols;
 using PlcSimulator.Hosting;
 using PlcSimulator.Hosting.ControlApi;
+using PlcSimulator.Import;
 
 namespace PlcSimulator.App;
 
@@ -1192,9 +1193,9 @@ internal sealed class MainForm : Form, IWorkbenchHost
         string initialCsv = SafeFileExists(_settings.LastCsvPath)
             ? _settings.LastCsvPath!
             : string.Empty;
-        string initialOutput = TryGetExistingDirectory(_settings.LastOutputPath) is not null
+        string initialOutput = ConfigOutputPaths.ShouldReuseSavedOutputPath(_settings.LastOutputPath)
             ? _settings.LastOutputPath!
-            : Path.Combine("config", "simulator.generated.json");
+            : ConfigOutputPaths.GetDefaultOutputPath();
 
         OpenConfigGenerator(initialCsv, initialOutput, autoPreview: false);
     }
@@ -1277,9 +1278,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
         if (tableFiles.Length > 0)
         {
             string sourcePath = tableFiles[0];
-            string defaultOutput = Path.Combine(
-                Path.GetDirectoryName(Path.GetFullPath(sourcePath)) ?? "config",
-                Path.GetFileNameWithoutExtension(sourcePath) + ".simulator.json");
+            string defaultOutput = ConfigOutputPaths.GetDefaultOutputPathForSource(sourcePath);
             OpenConfigGenerator(sourcePath, defaultOutput, autoPreview: true);
         }
     }

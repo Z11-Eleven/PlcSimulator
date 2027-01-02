@@ -959,15 +959,34 @@ internal sealed class ConfigImportView : UserControl
             "选择生成的配置文件保存位置",
             "配置文件 (*.json)|*.json|所有文件 (*.*)|*.*");
 
-        dialog.DefaultExt = "json";
-        dialog.FileName = string.IsNullOrWhiteSpace(_outputPath.Text)
-            ? "simulator.generated.json"
-            : Path.GetFileName(_outputPath.Text);
+        string resolvedOutput = ConfigOutputPaths.ResolveOutputPath(
+            _outputPath.Text,
+            IsSrm,
+            _transport.SelectedItem?.ToString());
 
-        if (!string.IsNullOrWhiteSpace(_outputPath.Text))
+        dialog.DefaultExt = "json";
+        dialog.FileName = Path.GetFileName(resolvedOutput);
+
+        string defaultDir = ConfigOutputPaths.DefaultConfigDirectory;
+        string? directory = Path.GetDirectoryName(resolvedOutput);
+        if (!string.IsNullOrEmpty(directory))
         {
-            string? directory = Path.GetDirectoryName(Path.GetFullPath(_outputPath.Text));
-            if (!string.IsNullOrEmpty(directory) && Directory.Exists(directory))
+            if (string.Equals(
+                    directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    defaultDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    Directory.CreateDirectory(directory);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // 默认目录无法创建时交由对话框回退，实际写入阶段会明确报错。
+                }
+            }
+
+            if (Directory.Exists(directory))
             {
                 dialog.InitialDirectory = directory;
             }
@@ -1068,10 +1087,13 @@ internal sealed class ConfigImportView : UserControl
             return;
         }
 
-        string outputPath = _outputPath.Text.Trim();
-        if (outputPath.Length == 0)
+        string rawOutputPath = _outputPath.Text.Trim();
+        string outputPath = ConfigOutputPaths.ResolveOutputPath(
+            rawOutputPath,
+            IsSrm,
+            _transport.SelectedItem?.ToString());
+        if (!string.Equals(rawOutputPath, outputPath, StringComparison.Ordinal))
         {
-            outputPath = DefaultOutputPath();
             _outputPath.Text = outputPath;
         }
 
@@ -1261,7 +1283,7 @@ internal sealed class ConfigImportView : UserControl
         _log.ScrollToCaret();
     }
 
-    private string DefaultOutputPath() => Path.Combine("config", IsSrm
-        ? $"simulator.srm.{_transport.SelectedItem?.ToString()?.ToLowerInvariant()}.generated.json"
-        : "simulator.generated.json");
+    private string DefaultOutputPath() => ConfigOutputPaths.GetDefaultOutputPath(
+        IsSrm,
+        _transport.SelectedItem?.ToString());
 }
