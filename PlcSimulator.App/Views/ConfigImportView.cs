@@ -321,6 +321,9 @@ internal sealed class ConfigImportView : UserControl
     /// <summary>生成成功后触发，参数是生成的配置文件路径。</summary>
     public event EventHandler<string>? ConfigGenerated;
 
+    /// <summary>最近一次配置生成时附带产出的数据库 PLC IP 更新 SQL 路径；未生成时为 <see langword="null"/>。</summary>
+    public string? LastGeneratedSqlPath { get; private set; }
+
     /// <summary>启动或拖拽时回填路径；<paramref name="autoDetectDeviceKind"/> 为真时在后台异步预检阶段自动匹配设备类型。</summary>
     public void PrefillPaths(string csvPath, string outputPath, bool autoDetectDeviceKind = false)
     {
@@ -1085,6 +1088,7 @@ internal sealed class ConfigImportView : UserControl
         }
 
         _generate.Enabled = false;
+        LastGeneratedSqlPath = null;
         Log($"读取 {Path.GetFullPath(csvPath)} …");
 
         try
@@ -1092,7 +1096,7 @@ internal sealed class ConfigImportView : UserControl
             ImportTable table = ImportTable.Load(csvPath);
             Log($"已读取 {table.Rows.Count} 行。");
 
-            SimulatorConfig config = ConfigBuilder.Build(table, options, out List<string> notes);
+            SimulatorConfig config = ConfigBuilder.Build(table, options, out List<string> notes, out IReadOnlyList<PlcIpRewriteEntry> initialIpRewrites);
             ConfigLoadResult validation = ConfigLoader.Validate(
                 config,
                 Path.GetDirectoryName(Path.GetFullPath(outputPath)));
@@ -1102,13 +1106,14 @@ internal sealed class ConfigImportView : UserControl
             }
 
             IReadOnlyList<UnbindableAddressInfo> unbindable = LocalNetworkChecker.FindUnbindableAddresses(config);
+            IReadOnlyList<DeviceIpSnapshot> beforeLoopbackSnapshots = PlcIpUpdateSqlGenerator.CaptureDeviceIps(config);
             IReadOnlyList<LoopbackRewriteInfo> loopbackRewrites = [];
             if (unbindable.Count > 0)
             {
                 string prompt =
                     LocalNetworkChecker.FormatUnbindableWarning(unbindable)
                     + "\n\n是否自动将这些地址改为本机回环 IP（127.0.0.1、127.0.0.2 …）后再保存配置？\n"
-                    + "· 是：自动改为独立回环 IP 并保存（WCS 连接 IP 也需同步改为对应回环地址）\n"
+                    + "· 是：自动改为独立回环 IP 并保存，同时生成修改数据库 PLC IP 的 SQL\n"
                     + "· 否：保留原 IP 直接保存\n"
                     + "· 取消：取消本次生成";
 
@@ -1144,24 +1149,47 @@ internal sealed class ConfigImportView : UserControl
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
             File.WriteAllText(outputPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
+            IReadOnlyList<PlcIpRewriteEntry> finalIpRewrites = PlcIpUpdateSqlGenerator.BuildFinalEntries(
+                initialIpRewrites,
+                beforeLoopbackSnapshots,
+                config,
+                loopbackRewrites);
+
+            PlcIpUpdateSqlResult sqlResult = PlcIpUpdateSqlGenerator.Generate(
+                options.DeviceKind,
+                finalIpRewrites,
+                sourceFileName: Path.GetFileName(csvPath),
+                configFileName: Path.GetFileName(outputPath));
+
+            if (sqlResult.HasChanges)
+            {
+                string sqlPath = PlcIpUpdateSqlGenerator.GetDefaultSqlOutputPath(outputPath);
+                File.WriteAllText(sqlPath, sqlResult.SqlContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                LastGeneratedSqlPath = sqlPath;
+            }
+
             foreach (string note in notes)
             {
                 Log("  " + note);
             }
 
-            if (loopbackRewrites.Count > 0)
+            if (finalIpRewrites.Count > 0)
             {
                 Log("");
-                Log("已自动将无法绑定的 IP 替换为本机回环地址（WCS 连接 IP 也需同步修改）：");
-                foreach (LoopbackRewriteInfo rewrite in loopbackRewrites)
+                Log("已自动将设备 IP 替换为本机回环地址（WCS 连接 IP 也需同步修改）：");
+                foreach (PlcIpRewriteEntry rewrite in finalIpRewrites)
                 {
                     string devices = rewrite.DeviceIds.Count > 0 ? $"（{string.Join("、", rewrite.DeviceIds)}）" : string.Empty;
-                    Log($"  {rewrite.OriginalIp} -> {rewrite.LoopbackIp}{devices}");
+                    Log($"  {rewrite.OriginalIp} -> {rewrite.NewIp}{devices}");
                 }
             }
 
             Log("");
             Log($"已生成 {Path.GetFullPath(outputPath)}");
+            if (!string.IsNullOrEmpty(LastGeneratedSqlPath))
+            {
+                Log($"已生成数据库 PLC IP 修改 SQL：{Path.GetFullPath(LastGeneratedSqlPath)}");
+            }
             if (!IsSrm)
             {
                 Log($"value/signaltype 单位：{(options.ConveyorTransport != "S7" && options.ValueIsRegister ? "寄存器（字节偏移 = value × 2）" : "字节")}");

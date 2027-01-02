@@ -93,18 +93,34 @@ public static class ConfigBuilder
         ConveyorS7StationConfig? S7);
 
     public static SimulatorConfig Build(ImportTable table, ImportOptions options, out List<string> notes)
-        => BuildInternal(table, options, out notes, out _);
+        => BuildInternal(table, options, out notes, out _, out _);
+
+    public static SimulatorConfig Build(
+        ImportTable table,
+        ImportOptions options,
+        out List<string> notes,
+        out IReadOnlyList<PlcIpRewriteEntry> initialIpRewrites)
+        => BuildInternal(table, options, out notes, out _, out initialIpRewrites);
 
     internal static SimulatorConfig BuildInternal(
         ImportTable table,
         ImportOptions options,
         out List<string> notes,
         out ImportSkippedSummary skipped)
+        => BuildInternal(table, options, out notes, out skipped, out _);
+
+    internal static SimulatorConfig BuildInternal(
+        ImportTable table,
+        ImportOptions options,
+        out List<string> notes,
+        out ImportSkippedSummary skipped,
+        out IReadOnlyList<PlcIpRewriteEntry> initialIpRewrites)
     {
         if (options.DeviceKind == ImportDeviceKind.Srm)
         {
-            return SrmConfigBuilder.BuildInternal(table, options, out notes, out skipped);
+            return SrmConfigBuilder.BuildInternal(table, options, out notes, out skipped, out initialIpRewrites);
         }
+        initialIpRewrites = [];
         if (options.ConveyorTransport is not ("Modbus" or "S7"))
         { throw new InvalidDataException("输送机通讯方式只能为 Modbus 或 S7。"); }
         bool s7 = options.ConveyorTransport == "S7";

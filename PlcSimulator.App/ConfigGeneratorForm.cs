@@ -27,6 +27,7 @@ internal sealed class ConfigGeneratorForm : Form
 
         _view.Dock = DockStyle.Fill;
         _view.PrefillPaths(csvPath, outputPath, autoDetectDeviceKind: autoPreview);
+        _view.ConfigGenerated += (_, path) => ConfigGenerated?.Invoke(this, path);
 
         Controls.Add(_view);
         ApplyTheme();
@@ -76,11 +77,10 @@ internal sealed class ConfigGeneratorForm : Form
     }
 
     /// <summary>生成完成时触发，参数是生成出来的配置路径。</summary>
-    public event EventHandler<string>? ConfigGenerated
-    {
-        add => _view.ConfigGenerated += value;
-        remove => _view.ConfigGenerated -= value;
-    }
+    public event EventHandler<string>? ConfigGenerated;
+
+    /// <summary>最近一次生成附带产出的数据库 PLC IP 更新 SQL 路径；未生成时为 <see langword="null"/>。</summary>
+    public string? LastGeneratedSqlPath => _view.LastGeneratedSqlPath;
 
     /// <summary>当前填的输入/输出路径，主窗口据此记住上次的选择。</summary>
     public (string CsvPath, string OutputPath) ReadPaths() => _view.ReadPaths();

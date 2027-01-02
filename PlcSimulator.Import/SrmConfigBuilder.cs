@@ -10,15 +10,31 @@ namespace PlcSimulator.Import;
 public static class SrmConfigBuilder
 {
     public static SimulatorConfig Build(ImportTable table, ImportOptions options, out List<string> notes)
-        => BuildInternal(table, options, out notes, out _);
+        => BuildInternal(table, options, out notes, out _, out _);
+
+    public static SimulatorConfig Build(
+        ImportTable table,
+        ImportOptions options,
+        out List<string> notes,
+        out IReadOnlyList<PlcIpRewriteEntry> loopbackIpRewrites)
+        => BuildInternal(table, options, out notes, out _, out loopbackIpRewrites);
 
     internal static SimulatorConfig BuildInternal(
         ImportTable table,
         ImportOptions options,
         out List<string> notes,
         out ImportSkippedSummary skipped)
+        => BuildInternal(table, options, out notes, out skipped, out _);
+
+    internal static SimulatorConfig BuildInternal(
+        ImportTable table,
+        ImportOptions options,
+        out List<string> notes,
+        out ImportSkippedSummary skipped,
+        out IReadOnlyList<PlcIpRewriteEntry> loopbackIpRewrites)
     {
         notes = [];
+        loopbackIpRewrites = [];
         List<string> skippedReasons = [];
         int skippedCount = 0;
         skipped = new ImportSkippedSummary(0, skippedReasons);
@@ -91,6 +107,7 @@ public static class SrmConfigBuilder
         }
 
         List<DeviceConfig> devices = [];
+        List<PlcIpRewriteEntry> rewrites = [];
         uint loopbackStart = options.UseLoopbackIps ? ParseLoopbackStart(options.LoopbackStartIp) : 0;
         foreach (var group in rows.GroupBy(r => Cell(r, "equipmentnum"), StringComparer.OrdinalIgnoreCase))
         {
@@ -116,6 +133,11 @@ public static class SrmConfigBuilder
             if (options.UseLoopbackIps)
             {
                 notes.Add($"设备 {id} 分配监听地址 {ip}；WCS 中该设备的连接 IP 也应设为此地址。");
+                if (!string.IsNullOrWhiteSpace(originalIp)
+                    && !string.Equals(originalIp, ip, StringComparison.OrdinalIgnoreCase))
+                {
+                    rewrites.Add(new PlcIpRewriteEntry(originalIp, ip, [id]));
+                }
             }
 
             string forkType = Common("forktype");
@@ -314,6 +336,7 @@ public static class SrmConfigBuilder
                 + " 多台设备端口冲突时可选择独立回环 IP。");
         }
         notes.Add($"已生成 {devices.Count} 台堆垛机（协议 {protocolDef.Name} · {options.SrmTransport}）。");
+        loopbackIpRewrites = PlcIpUpdateSqlGenerator.MergeRewriteEntries(rewrites, null);
         return config;
     }
 

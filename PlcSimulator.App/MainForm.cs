@@ -1307,6 +1307,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
 
     private void OnConfigGenerated(object? sender, string configPath)
     {
+        string? generatedSqlPath = null;
         if (sender is ConfigGeneratorForm form)
         {
             // 记住这次的输入输出路径，下次打开直接回填。
@@ -1314,6 +1315,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
             _settings.LastCsvPath = csvPath;
             _settings.LastOutputPath = outputPath;
             _settings.Save();
+            generatedSqlPath = form.LastGeneratedSqlPath;
         }
 
         string bindWarning = string.Empty;
@@ -1331,9 +1333,13 @@ internal sealed class MainForm : Form, IWorkbenchHost
             // 仅作前置提示，读取异常交由后续加载流程处理。
         }
 
+        string sqlHint = string.IsNullOrWhiteSpace(generatedSqlPath)
+            ? string.Empty
+            : $"\n\n已生成数据库 PLC IP 修改 SQL：\n{Path.GetFullPath(generatedSqlPath)}";
+
         DialogResult answer = MessageBox.Show(
             this,
-            $"配置已生成：\n{Path.GetFullPath(configPath)}{bindWarning}\n\n是否立即加载这份配置？",
+            $"配置已生成：\n{Path.GetFullPath(configPath)}{sqlHint}{bindWarning}\n\n是否立即加载这份配置？",
             "配置生成完成",
             MessageBoxButtons.YesNo,
             bindWarning.Length > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Question);
