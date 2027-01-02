@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using PlcSimulator.App.Shared;
 using PlcSimulator.Core.Scenarios;
 using PlcSimulator.Hosting.ControlApi;
@@ -50,16 +51,23 @@ internal sealed class ScenarioRunnerForm : Form
 
     private readonly BufferedDataGridView _stepsGrid = new();
 
-    private readonly Panel _stepEditorBar = new() { Dock = DockStyle.Bottom, Height = 68, Padding = new Padding(8, 6, 8, 6) };
+    private readonly Panel _stepEditorBar = new() { Dock = DockStyle.Bottom, Height = 104, Padding = new Padding(8, 6, 8, 6) };
     private readonly ComboBox _actionCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 112 };
-    private readonly TextBox _atMsBox = new() { Width = 64, PlaceholderText = "atMs" };
-    private readonly TextBox _stationBox = new() { Width = 86, PlaceholderText = "站台号" };
-    private readonly TextBox _barcodeBox = new() { Width = 128, PlaceholderText = "条码/规则名" };
-    private readonly TextBox _taskBox = new() { Width = 80, PlaceholderText = "任务号" };
-    private readonly TextBox _toStationBox = new() { Width = 84, PlaceholderText = "目标站台" };
-    private readonly TextBox _timeoutOrDelayBox = new() { Width = 78, PlaceholderText = "超时/延时" };
-    private readonly TextBox _noteBox = new() { Width = 160, PlaceholderText = "备注（可选）" };
+    private readonly TextBox _atMsBox = new() { Width = 62, PlaceholderText = "可空" };
+    private readonly TextBox _stationBox = new() { Width = 78, PlaceholderText = "如 1001" };
+    private readonly TextBox _barcodeBox = new() { Width = 118, PlaceholderText = "如 PLT-001" };
+    private readonly TextBox _taskBox = new() { Width = 76, PlaceholderText = "如 9001" };
+    private readonly TextBox _toStationBox = new() { Width = 76, PlaceholderText = "如 1017" };
+    private readonly TextBox _ruleNameBox = new() { Width = 116, PlaceholderText = "留空=全局" };
+    private readonly ComboBox _faultModeCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 96 };
+    private readonly ComboBox _expectLoadedCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 68 };
+    private readonly ComboBox _expectManualCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 68 };
+    private readonly Label _timeParamLabel = new() { Text = "延时/超时：", AutoSize = true, Margin = new Padding(8, 6, 2, 0) };
+    private readonly TextBox _timeoutOrDelayBox = new() { Width = 70, PlaceholderText = "ms" };
+    private readonly TextBox _noteBox = new() { Width = 156, PlaceholderText = "备注（可选）" };
     private readonly Button _addStepButton = new() { Text = "添加步骤", Width = 84, Height = 26 };
+    private readonly Button _cancelEditButton = new() { Text = "取消编辑", Width = 80, Height = 26, Visible = false };
+    private readonly Label _editorHintLabel = new() { Text = "提示：双击上方步骤行可回填编辑并原地保存", AutoSize = true, Margin = new Padding(10, 6, 0, 0) };
 
     private readonly CardPanel _reportCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
     private readonly Panel _reportHeader = new() { Dock = DockStyle.Top, Height = 30, Padding = new Padding(10, 5, 8, 4) };
@@ -75,13 +83,18 @@ internal sealed class ScenarioRunnerForm : Form
         BorderStyle = BorderStyle.None,
     };
 
-    private readonly Panel _apiHost = new() { Dock = DockStyle.Bottom, Height = 82, Padding = new Padding(8, 4, 8, 6) };
+    private readonly Panel _apiHost = new() { Dock = DockStyle.Bottom, Height = 98, Padding = new Padding(8, 4, 8, 6) };
     private readonly CardPanel _apiCard = new() { Dock = DockStyle.Fill, Padding = new Padding(10, 6, 10, 6) };
     private readonly CheckBox _apiEnableCheck = new() { Text = "启用本地 HTTP 控制 API（仅 127.0.0.1 回环）", AutoSize = true };
     private readonly NumericUpDown _apiPortInput = new() { Minimum = 1024, Maximum = 65535, Value = ControlApiOptions.DefaultPort, Width = 78 };
     private readonly TextBox _apiUrlBox = new() { ReadOnly = true, Width = 220 };
     private readonly Button _copyUrlButton = new() { Text = "复制 URL", Width = 82, Height = 26, Enabled = false };
     private readonly Label _apiStatusLabel = new() { AutoSize = true };
+    private readonly Label _apiSecurityHint = new()
+    {
+        Text = "安全提示：仅限受控本机调试环境开启，强制绑定 127.0.0.1（不对局域网开放）。",
+        AutoSize = true,
+    };
     private readonly Label _apiEndpointsHint = new()
     {
         Text = "端点：GET /health · GET /snapshots · POST /stations/{no}/load · POST /stations/{no}/manual · POST /faults/toggle",
@@ -95,6 +108,7 @@ internal sealed class ScenarioRunnerForm : Form
     private ScenarioDefinition _scenario = new();
     private ScenarioRunReport? _lastReport;
     private CancellationTokenSource? _runCts;
+    private int? _editingStepIndex;
     private bool _running;
     private bool _splitInitialized;
     private bool _updatingApiControls;
@@ -259,35 +273,102 @@ internal sealed class ScenarioRunnerForm : Form
         _stepsGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "状态", FillWeight = 64 });
         _stepsGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "耗时与实测结果", FillWeight = 240 });
         _stepsGrid.DataError += (_, e) => e.ThrowException = false;
+        _stepsGrid.CellDoubleClick += OnStepsGridCellDoubleClick;
 
-        // 底部新增步骤编辑器
+        // 底部步骤编辑器（清晰标签 + 独立控件 + 按动作联动）
         foreach (string action in ScenarioAction.All)
         {
             _actionCombo.Items.Add(action);
         }
 
-        _actionCombo.SelectedIndex = 0;
-        _addStepButton.Click += OnAddStepClick;
+        _faultModeCombo.Items.AddRange(["翻转（默认）", "开启", "关闭"]);
+        _expectLoadedCombo.Items.AddRange(["不限", "有货", "无货"]);
+        _expectManualCombo.Items.AddRange(["不限", "手动", "自动"]);
 
-        var flow = new FlowLayoutPanel
+        _actionCombo.SelectedIndex = 0;
+        _faultModeCombo.SelectedIndex = 0;
+        _expectLoadedCombo.SelectedIndex = 0;
+        _expectManualCombo.SelectedIndex = 0;
+
+        _actionCombo.SelectedIndexChanged += (_, _) => UpdateEditorFieldStates();
+        _addStepButton.Click += OnAddOrSaveStepClick;
+        _cancelEditButton.Click += (_, _) =>
         {
-            Dock = DockStyle.Fill,
-            WrapContents = true,
-            AutoScroll = true,
+            CancelEditMode(clearInputs: true);
+            SetStatus("已取消步骤编辑，切换回新增模式");
         };
-        flow.Controls.AddRange(
+
+        var row1 = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 31,
+            WrapContents = false,
+            AutoScroll = true,
+            Margin = Padding.Empty,
+        };
+        row1.Controls.AddRange(
         [
+            EditorLabel("动作：", leftMargin: 0),
             _actionCombo,
+            EditorLabel("时刻(ms)："),
             _atMsBox,
+            EditorLabel("站台号："),
             _stationBox,
+            EditorLabel("条码："),
             _barcodeBox,
+            EditorLabel("任务号："),
             _taskBox,
+            EditorLabel("目标站台："),
             _toStationBox,
+        ]);
+
+        var row2 = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 31,
+            WrapContents = false,
+            AutoScroll = true,
+            Margin = Padding.Empty,
+        };
+        row2.Controls.AddRange(
+        [
+            EditorLabel("规则名：", leftMargin: 0),
+            _ruleNameBox,
+            EditorLabel("故障开关："),
+            _faultModeCombo,
+            EditorLabel("期望载货："),
+            _expectLoadedCombo,
+            EditorLabel("期望手自动："),
+            _expectManualCombo,
+            _timeParamLabel,
             _timeoutOrDelayBox,
+        ]);
+
+        var row3 = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 31,
+            WrapContents = false,
+            AutoScroll = true,
+            Margin = Padding.Empty,
+        };
+        _addStepButton.Margin = new Padding(8, 1, 0, 0);
+        _cancelEditButton.Margin = new Padding(6, 1, 0, 0);
+        row3.Controls.AddRange(
+        [
+            EditorLabel("备注：", leftMargin: 0),
             _noteBox,
             _addStepButton,
+            _cancelEditButton,
+            _editorHintLabel,
         ]);
-        _stepEditorBar.Controls.Add(flow);
+
+        // Dock.Top 按后加入的靠上排列
+        _stepEditorBar.Controls.Add(row3);
+        _stepEditorBar.Controls.Add(row2);
+        _stepEditorBar.Controls.Add(row1);
+
+        UpdateEditorFieldStates();
 
         _stepsCard.Controls.Add(_stepsGrid);
         _stepsCard.Controls.Add(_stepEditorBar);
@@ -310,10 +391,25 @@ internal sealed class ScenarioRunnerForm : Form
         _apiEnableCheck.CheckedChanged += OnApiEnableCheckedChanged;
         _copyUrlButton.Click += (_, _) =>
         {
-            if (!string.IsNullOrWhiteSpace(_apiUrlBox.Text))
+            if (string.IsNullOrWhiteSpace(_apiUrlBox.Text))
+            {
+                return;
+            }
+
+            try
             {
                 Clipboard.SetText(_apiUrlBox.Text);
                 SetStatus($"已复制本地 API 地址：{_apiUrlBox.Text}");
+            }
+            catch (ExternalException ex)
+            {
+                MessageBox.Show(this, $"剪贴板当前被其他程序占用，请稍后重试：{ex.Message}", "复制失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                SetStatus($"复制 API 地址失败：{ex.Message}");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"无法复制 API 地址：{ex.Message}", "复制失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                SetStatus($"复制 API 地址失败：{ex.Message}");
             }
         };
 
@@ -332,8 +428,15 @@ internal sealed class ScenarioRunnerForm : Form
 
         row1.Controls.AddRange([_apiEnableCheck, portLbl, _apiPortInput, _apiUrlBox, _copyUrlButton, _apiStatusLabel]);
 
+        var hintPanel = new Panel { Dock = DockStyle.Bottom, Height = 38 };
+        _apiSecurityHint.Dock = DockStyle.Top;
+        _apiSecurityHint.Height = 19;
         _apiEndpointsHint.Dock = DockStyle.Bottom;
-        _apiCard.Controls.Add(_apiEndpointsHint);
+        _apiEndpointsHint.Height = 19;
+        hintPanel.Controls.Add(_apiSecurityHint);
+        hintPanel.Controls.Add(_apiEndpointsHint);
+
+        _apiCard.Controls.Add(hintPanel);
         _apiCard.Controls.Add(row1);
         _apiHost.Controls.Add(_apiCard);
     }
@@ -376,6 +479,7 @@ internal sealed class ScenarioRunnerForm : Form
         _scenarioNameBox.Text = _scenario.Name;
         _lastReport = null;
         _exportReportButton.Enabled = false;
+        CancelEditMode(clearInputs: false);
         _reportBox.Text = _scenario.Description;
         _reportSummary.Text = $"共 {_scenario.Steps.Count} 步（未执行）";
         RebuildStepsGrid();
@@ -410,45 +514,195 @@ internal sealed class ScenarioRunnerForm : Form
         }
     }
 
-    private void OnAddStepClick(object? sender, EventArgs e)
+    private void OnStepsGridCellDoubleClick(object? sender, DataGridViewCellEventArgs e)
+    {
+        if (_running || e.RowIndex < 0 || e.RowIndex >= _scenario.Steps.Count)
+        {
+            return;
+        }
+
+        LoadStepIntoEditor(e.RowIndex, _scenario.Steps[e.RowIndex]);
+    }
+
+    private void LoadStepIntoEditor(int index, ScenarioStep step)
+    {
+        _editingStepIndex = index;
+        int actionIdx = _actionCombo.Items.IndexOf(step.Action);
+        _actionCombo.SelectedIndex = actionIdx >= 0 ? actionIdx : 0;
+
+        _atMsBox.Text = step.AtMs?.ToString(CultureInfo.InvariantCulture) ?? string.Empty;
+        _stationBox.Text = step.StationNo ?? string.Empty;
+        _noteBox.Text = step.Note ?? string.Empty;
+
+        _barcodeBox.Text = string.Equals(step.Action, ScenarioAction.AssertStation, StringComparison.OrdinalIgnoreCase)
+            ? (step.ExpectBarcode ?? string.Empty)
+            : (step.Barcode ?? string.Empty);
+        _taskBox.Text = string.Equals(step.Action, ScenarioAction.AssertStation, StringComparison.OrdinalIgnoreCase)
+            ? (step.ExpectTaskCode ?? string.Empty)
+            : (step.TaskCode ?? string.Empty);
+        _toStationBox.Text = step.ToStationNo ?? string.Empty;
+        _ruleNameBox.Text = step.RuleName ?? string.Empty;
+
+        _faultModeCombo.SelectedIndex = step.Enabled switch
+        {
+            true => 1,
+            false => 2,
+            null => 0,
+        };
+        _expectLoadedCombo.SelectedIndex = step.ExpectLoaded switch
+        {
+            true => 1,
+            false => 2,
+            null => 0,
+        };
+        _expectManualCombo.SelectedIndex = step.ExpectManual switch
+        {
+            true => 1,
+            false => 2,
+            null => 0,
+        };
+
+        _timeoutOrDelayBox.Text = string.Equals(step.Action, ScenarioAction.Wait, StringComparison.OrdinalIgnoreCase)
+            ? (step.DelayMs?.ToString(CultureInfo.InvariantCulture) ?? string.Empty)
+            : string.Equals(step.Action, ScenarioAction.AssertStation, StringComparison.OrdinalIgnoreCase)
+                ? (step.TimeoutMs?.ToString(CultureInfo.InvariantCulture) ?? string.Empty)
+                : string.Empty;
+
+        UpdateEditorFieldStates();
+        _addStepButton.Text = "保存修改";
+        _cancelEditButton.Visible = true;
+        _editorHintLabel.Text = $"正在编辑第 {index + 1} 步（点击「保存修改」原地更新）";
+        SetStatus($"已加载第 {index + 1} 步到编辑区：{step.Action}");
+    }
+
+    private void CancelEditMode(bool clearInputs)
+    {
+        _editingStepIndex = null;
+        _addStepButton.Text = "添加步骤";
+        _cancelEditButton.Visible = false;
+        _editorHintLabel.Text = "提示：双击上方步骤行可回填编辑并原地保存";
+
+        if (clearInputs)
+        {
+            _atMsBox.Clear();
+            _stationBox.Clear();
+            _barcodeBox.Clear();
+            _taskBox.Clear();
+            _toStationBox.Clear();
+            _ruleNameBox.Clear();
+            _timeoutOrDelayBox.Clear();
+            _noteBox.Clear();
+            _faultModeCombo.SelectedIndex = 0;
+            _expectLoadedCombo.SelectedIndex = 0;
+            _expectManualCombo.SelectedIndex = 0;
+        }
+    }
+
+    private void UpdateEditorFieldStates()
+    {
+        string action = _actionCombo.SelectedItem?.ToString() ?? ScenarioAction.Load;
+        bool isLoad = string.Equals(action, ScenarioAction.Load, StringComparison.OrdinalIgnoreCase);
+        bool isWait = string.Equals(action, ScenarioAction.Wait, StringComparison.OrdinalIgnoreCase);
+        bool isFault = string.Equals(action, ScenarioAction.FaultToggle, StringComparison.OrdinalIgnoreCase);
+        bool isAssert = string.Equals(action, ScenarioAction.AssertStation, StringComparison.OrdinalIgnoreCase);
+        bool usesStation = !isWait && !isFault;
+
+        _stationBox.Enabled = usesStation;
+        _barcodeBox.Enabled = isLoad || isAssert;
+        _taskBox.Enabled = isLoad || isAssert;
+        _toStationBox.Enabled = isLoad;
+        _ruleNameBox.Enabled = isFault;
+        _faultModeCombo.Enabled = isFault;
+        _expectLoadedCombo.Enabled = isAssert;
+        _expectManualCombo.Enabled = isAssert;
+        _timeoutOrDelayBox.Enabled = isWait || isAssert;
+        _timeParamLabel.Text = isWait ? "等待(ms)：" : (isAssert ? "超时(ms)：" : "延时/超时：");
+        _timeoutOrDelayBox.PlaceholderText = isWait ? "默认 1000" : (isAssert ? "默认 5000" : "—");
+    }
+
+    private void OnAddOrSaveStepClick(object? sender, EventArgs e)
     {
         string action = _actionCombo.SelectedItem?.ToString() ?? ScenarioAction.Load;
         int? atMs = int.TryParse(_atMsBox.Text.Trim(), out int parsedAt) && parsedAt >= 0 ? parsedAt : null;
         int? timeParam = int.TryParse(_timeoutOrDelayBox.Text.Trim(), out int parsedTime) && parsedTime >= 0 ? parsedTime : null;
 
+        bool isEditing = _editingStepIndex is int editIdx && editIdx >= 0 && editIdx < _scenario.Steps.Count;
+        ScenarioStep? existing = isEditing ? _scenario.Steps[_editingStepIndex!.Value] : null;
+
         var step = new ScenarioStep
         {
             Action = action,
             AtMs = atMs,
-            StationNo = NullIfEmpty(_stationBox.Text),
+            DeviceId = existing?.DeviceId,
             Note = NullIfEmpty(_noteBox.Text),
         };
 
         switch (action)
         {
             case ScenarioAction.Load:
+                step.StationNo = NullIfEmpty(_stationBox.Text);
                 step.Barcode = NullIfEmpty(_barcodeBox.Text);
                 step.TaskCode = NullIfEmpty(_taskBox.Text);
                 step.ToStationNo = NullIfEmpty(_toStationBox.Text);
-                step.GoodsType = step.Barcode is not null || step.TaskCode is not null ? 1 : null;
+                step.GoodsType = existing?.GoodsType ?? (step.Barcode is not null || step.TaskCode is not null ? 1 : null);
+                break;
+            case ScenarioAction.Clear:
+            case ScenarioAction.Manual:
+            case ScenarioAction.Auto:
+            case ScenarioAction.Reset:
+                step.StationNo = NullIfEmpty(_stationBox.Text);
                 break;
             case ScenarioAction.Wait:
                 step.DelayMs = timeParam ?? 1000;
                 break;
             case ScenarioAction.FaultToggle:
-                step.RuleName = NullIfEmpty(_barcodeBox.Text);
+                step.RuleName = NullIfEmpty(_ruleNameBox.Text);
+                step.Enabled = _faultModeCombo.SelectedIndex switch
+                {
+                    1 => true,
+                    2 => false,
+                    _ => null,
+                };
                 break;
             case ScenarioAction.AssertStation:
-                step.ExpectLoaded = true;
+                step.StationNo = NullIfEmpty(_stationBox.Text);
+                step.ExpectLoaded = _expectLoadedCombo.SelectedIndex switch
+                {
+                    1 => true,
+                    2 => false,
+                    _ => null,
+                };
+                step.ExpectManual = _expectManualCombo.SelectedIndex switch
+                {
+                    1 => true,
+                    2 => false,
+                    _ => null,
+                };
+                step.ExpectState = existing?.ExpectState;
                 step.ExpectBarcode = NullIfEmpty(_barcodeBox.Text);
                 step.ExpectTaskCode = NullIfEmpty(_taskBox.Text);
                 step.TimeoutMs = timeParam ?? 5000;
                 break;
         }
 
-        _scenario.Steps.Add(step);
-        RebuildStepsGrid();
-        SetStatus($"已添加第 {_scenario.Steps.Count} 步：{action}");
+        if (isEditing)
+        {
+            int idx = _editingStepIndex!.Value;
+            _scenario.Steps[idx] = step;
+            CancelEditMode(clearInputs: false);
+            RebuildStepsGrid();
+            if (idx >= 0 && idx < _stepsGrid.Rows.Count)
+            {
+                _stepsGrid.Rows[idx].Selected = true;
+            }
+            SetStatus($"已更新第 {idx + 1} 步：{action}");
+        }
+        else
+        {
+            _scenario.Steps.Add(step);
+            RebuildStepsGrid();
+            SetStatus($"已添加第 {_scenario.Steps.Count} 步：{action}");
+        }
     }
 
     private void MoveSelectedStep(int delta)
@@ -466,6 +720,16 @@ internal sealed class ScenarioRunnerForm : Form
         }
 
         (_scenario.Steps[idx], _scenario.Steps[next]) = (_scenario.Steps[next], _scenario.Steps[idx]);
+        if (_editingStepIndex == idx)
+        {
+            _editingStepIndex = next;
+            _editorHintLabel.Text = $"正在编辑第 {next + 1} 步（点击「保存修改」原地更新）";
+        }
+        else if (_editingStepIndex == next)
+        {
+            _editingStepIndex = idx;
+            _editorHintLabel.Text = $"正在编辑第 {idx + 1} 步（点击「保存修改」原地更新）";
+        }
         RebuildStepsGrid();
         _stepsGrid.Rows[next].Selected = true;
     }
@@ -481,6 +745,15 @@ internal sealed class ScenarioRunnerForm : Form
         if (idx >= 0 && idx < _scenario.Steps.Count)
         {
             _scenario.Steps.RemoveAt(idx);
+            if (_editingStepIndex == idx)
+            {
+                CancelEditMode(clearInputs: false);
+            }
+            else if (_editingStepIndex is int editIdx && editIdx > idx)
+            {
+                _editingStepIndex = editIdx - 1;
+                _editorHintLabel.Text = $"正在编辑第 {editIdx} 步（点击「保存修改」原地更新）";
+            }
             RebuildStepsGrid();
         }
     }
@@ -504,6 +777,7 @@ internal sealed class ScenarioRunnerForm : Form
             _scenarioNameBox.Text = _scenario.Name;
             _lastReport = null;
             _exportReportButton.Enabled = false;
+            CancelEditMode(clearInputs: false);
             RebuildStepsGrid();
             SetStatus($"已导入剧本：{Path.GetFileName(dialog.FileName)}（{_scenario.Steps.Count} 步）");
         }
@@ -526,8 +800,16 @@ internal sealed class ScenarioRunnerForm : Form
             return;
         }
 
-        File.WriteAllText(dialog.FileName, _scenario.ToJson());
-        SetStatus($"已保存剧本：{dialog.FileName}");
+        try
+        {
+            File.WriteAllText(dialog.FileName, _scenario.ToJson());
+            SetStatus($"已保存剧本：{dialog.FileName}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"无法保存剧本 JSON：{ex.Message}", "保存失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            SetStatus($"保存剧本失败：{ex.Message}");
+        }
     }
 
     private void OnExportReportClick(object? sender, EventArgs e)
@@ -548,11 +830,19 @@ internal sealed class ScenarioRunnerForm : Form
             return;
         }
 
-        string content = dialog.FileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
-            ? _lastReport.ToTextReport()
-            : _lastReport.ToJson();
-        File.WriteAllText(dialog.FileName, content);
-        SetStatus($"已导出执行报告：{dialog.FileName}");
+        try
+        {
+            string content = dialog.FileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                ? _lastReport.ToTextReport()
+                : _lastReport.ToJson();
+            File.WriteAllText(dialog.FileName, content);
+            SetStatus($"已导出执行报告：{dialog.FileName}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"无法导出执行报告：{ex.Message}", "导出失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            SetStatus($"导出报告失败：{ex.Message}");
+        }
     }
 
     private async void OnRunScenarioClick(object? sender, EventArgs e)
@@ -578,6 +868,7 @@ internal sealed class ScenarioRunnerForm : Form
         _running = true;
         _lastReport = null;
         _exportReportButton.Enabled = false;
+        CancelEditMode(clearInputs: false);
         RebuildStepsGrid();
         UpdateRunButtons();
 
@@ -723,6 +1014,7 @@ internal sealed class ScenarioRunnerForm : Form
         _sampleButton.Enabled = !_running;
         _loadJsonButton.Enabled = !_running;
         _addStepButton.Enabled = !_running;
+        _cancelEditButton.Enabled = !_running;
         _moveUpButton.Enabled = !_running;
         _moveDownButton.Enabled = !_running;
         _removeStepButton.Enabled = !_running;
@@ -742,7 +1034,9 @@ internal sealed class ScenarioRunnerForm : Form
         UiTheme.Apply(this);
         UiTheme.SectionTitle(_reportTitle);
         UiTheme.MutedLabel(_reportSummary);
+        UiTheme.MutedLabel(_editorHintLabel);
         UiTheme.MutedLabel(_apiEndpointsHint);
+        _apiSecurityHint.ForeColor = UiTheme.Colors.Warning.Fore;
         UiTheme.AccentButton(_addStepButton);
 
         _stepsHeader.BackColor = UiTheme.Colors.Header;
@@ -775,6 +1069,13 @@ internal sealed class ScenarioRunnerForm : Form
     }
 
     private void SetStatus(string message) => _statusLabel.Text = message;
+
+    private static Label EditorLabel(string text, int leftMargin = 8) => new()
+    {
+        Text = text,
+        AutoSize = true,
+        Margin = new Padding(leftMargin, 6, 2, 0),
+    };
 
     private static string? NullIfEmpty(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim();

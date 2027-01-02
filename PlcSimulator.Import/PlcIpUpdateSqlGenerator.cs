@@ -242,6 +242,13 @@ public static class PlcIpUpdateSqlGenerator
                 .Select(static g => g.Key),
             StringComparer.OrdinalIgnoreCase);
 
+        // 检查同批变更是否存在链式或互换 IP 重叠（某条 NewIp 等于另一条 OriginalIp）。
+        HashSet<string> allOriginalIps = new(normalized.Select(static e => e.OriginalIp), StringComparer.OrdinalIgnoreCase);
+        HashSet<string> allNewIps = new(normalized.Select(static e => e.NewIp), StringComparer.OrdinalIgnoreCase);
+        HashSet<string> overlappingIps = new(allOriginalIps, StringComparer.OrdinalIgnoreCase);
+        overlappingIps.IntersectWith(allNewIps);
+        List<string> overlapDescriptions = BuildOverlapDescriptions(normalized);
+
         DateTimeOffset timestamp = generatedAt ?? DateTimeOffset.Now;
         string kindLabel = deviceKind == ImportDeviceKind.Srm ? "堆垛机" : "输送机";
 
@@ -264,6 +271,19 @@ public static class PlcIpUpdateSqlGenerator
         {
             sb.Append("-- 提醒：本脚本同时更新 ripaddr 与 wipaddr（不修改 l_addrip / r_addrip）；若现场 wipaddr 与 ripaddr 不同，执行前请人工复核。\n");
         }
+        if (overlappingIps.Count > 0)
+        {
+            sb.Append("-- [冲突] 检测到同批变更存在链式/互换 IP 重叠，顺序执行可能串改记录！\n");
+            if (overlapDescriptions.Count > 0)
+            {
+                sb.Append("-- [冲突] 涉及路径：").Append(string.Join("；", overlapDescriptions.Select(SanitizeComment))).Append('\n');
+            }
+            sb.Append("-- [冲突] 建议人工复核并使用临时中转 IP 分两步执行，或按设备条件（equipmentnum / stationno）分步核对后再执行。\n");
+        }
+        if (deviceKind != ImportDeviceKind.Srm && splitOriginalIps.Count > 0)
+        {
+            sb.Append("-- [警告] 输送机存在同原 IP 拆分为多个不同回环 IP 的条目，相关语句已默认注释化；请人工补齐 stationno / belong / field1 条件后再取消注释执行。\n");
+        }
         sb.Append("-- ============================================================================\n\n");
 
         List<string> rollbackLines = [];
@@ -273,19 +293,39 @@ public static class PlcIpUpdateSqlGenerator
             string oldEscaped = EscapeSqlLiteral(entry.OriginalIp);
             string newEscaped = EscapeSqlLiteral(entry.NewIp);
             bool isSplit = splitOriginalIps.Contains(entry.OriginalIp);
+            bool isOverlapTarget = allOriginalIps.Contains(entry.NewIp);
+            bool isOverlapSource = allNewIps.Contains(entry.OriginalIp);
+            bool isOverlapping = isOverlapTarget || isOverlapSource;
+
+            if (isOverlapping)
+            {
+                string role = (isOverlapTarget, isOverlapSource) switch
+                {
+                    (true, true) => $"原 IP {SanitizeComment(entry.OriginalIp)} 与新 IP {SanitizeComment(entry.NewIp)} 均与其他变更重叠",
+                    (true, false) => $"新 IP {SanitizeComment(entry.NewIp)} 等于另一条变更的原 IP",
+                    _ => $"原 IP {SanitizeComment(entry.OriginalIp)} 等于另一条变更的新 IP",
+                };
+                sb.Append("-- [冲突] ").Append(role)
+                  .Append("，顺序执行可能串改记录，建议人工复核并使用临时中转 IP 或按设备条件分步执行。\n");
+            }
 
             if (deviceKind == ImportDeviceKind.Srm)
             {
-                if (isSplit)
+                if (isSplit || isOverlapping)
                 {
                     if (entry.DeviceIds.Count > 0)
                     {
                         foreach (string deviceId in entry.DeviceIds)
                         {
                             string idEscaped = EscapeSqlLiteral(deviceId);
+                            string reason = (isSplit, isOverlapping) switch
+                            {
+                                (true, true) => "原 IP 被拆分且存在链式/互换重叠，已按 equipmentnum 限定；仍请复核执行顺序或改用临时中转 IP",
+                                (true, false) => $"原 IP {SanitizeComment(entry.OriginalIp)} 被拆分为多个回环 IP，已按 equipmentnum 精准限定",
+                                _ => "存在链式/互换重叠，已按 equipmentnum 限定；仍请复核执行顺序或改用临时中转 IP，避免同一设备或跨行误改",
+                            };
                             sb.Append("-- 设备：").Append(SanitizeComment(deviceId))
-                              .Append("（原 IP ").Append(SanitizeComment(entry.OriginalIp))
-                              .Append(" 被拆分为多个回环 IP，已按 equipmentnum 精准限定）\n");
+                              .Append('（').Append(reason).Append("）\n");
                             sb.Append("UPDATE ").Append(SrmTableName)
                               .Append(" SET ripaddr = '").Append(newEscaped)
                               .Append("', wipaddr = '").Append(newEscaped)
@@ -299,7 +339,7 @@ public static class PlcIpUpdateSqlGenerator
                     else
                     {
                         sb.Append("-- [警告] 原 IP ").Append(SanitizeComment(entry.OriginalIp))
-                          .Append(" 被拆分为多个回环 IP 但缺少 equipmentnum，请在执行前人工补充 AND equipmentnum = '<设备编号>'。\n");
+                          .Append(" 涉及拆分或 IP 重叠但缺少 equipmentnum，请在执行前人工补充 AND equipmentnum = '<设备编号>'。\n");
                         sb.Append("UPDATE ").Append(SrmTableName)
                           .Append(" SET ripaddr = '").Append(newEscaped)
                           .Append("', wipaddr = '").Append(newEscaped)
@@ -326,16 +366,27 @@ public static class PlcIpUpdateSqlGenerator
                 if (isSplit)
                 {
                     sb.Append("-- [警告] 原 IP ").Append(SanitizeComment(entry.OriginalIp))
-                      .Append(" 被拆分为多个不同回环 IP，wcs_opcitem 无单一设备编号列，请人工补充 stationno / belong / field1 等条件后再执行。\n");
+                      .Append(" 被拆分为多个不同回环 IP，wcs_opcitem 无单一设备编号列，以下语句已默认注释化；请人工补齐 stationno / belong / field1 条件后再取消注释执行，避免全选执行导致全部行被第一条语句覆盖。\n");
+                    AppendDeviceComment(sb, entry.DeviceIds);
+                    sb.Append("-- UPDATE ").Append(ConveyorTableName)
+                      .Append(" SET userid = '").Append(newEscaped)
+                      .Append("' WHERE userid = '").Append(oldEscaped).Append("';\n");
+
+                    rollbackLines.Add(
+                        "-- [提示] 需与上方正向语句补齐相同的 stationno / belong / field1 条件后再执行：");
+                    rollbackLines.Add(
+                        $"-- UPDATE {ConveyorTableName} SET userid = '{oldEscaped}' WHERE userid = '{newEscaped}';");
                 }
+                else
+                {
+                    AppendDeviceComment(sb, entry.DeviceIds);
+                    sb.Append("UPDATE ").Append(ConveyorTableName)
+                      .Append(" SET userid = '").Append(newEscaped)
+                      .Append("' WHERE userid = '").Append(oldEscaped).Append("';\n");
 
-                AppendDeviceComment(sb, entry.DeviceIds);
-                sb.Append("UPDATE ").Append(ConveyorTableName)
-                  .Append(" SET userid = '").Append(newEscaped)
-                  .Append("' WHERE userid = '").Append(oldEscaped).Append("';\n");
-
-                rollbackLines.Add(
-                    $"-- UPDATE {ConveyorTableName} SET userid = '{oldEscaped}' WHERE userid = '{newEscaped}';");
+                    rollbackLines.Add(
+                        $"-- UPDATE {ConveyorTableName} SET userid = '{oldEscaped}' WHERE userid = '{newEscaped}';");
+                }
             }
         }
 
@@ -480,6 +531,55 @@ public static class PlcIpUpdateSqlGenerator
 
     private static string SanitizeComment(string value)
         => value.Replace('\r', ' ').Replace('\n', ' ').Trim();
+
+    private static List<string> BuildOverlapDescriptions(IReadOnlyList<PlcIpRewriteEntry> entries)
+    {
+        List<string> descriptions = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < entries.Count; i++)
+        {
+            PlcIpRewriteEntry first = entries[i];
+            for (int j = 0; j < entries.Count; j++)
+            {
+                if (i == j)
+                {
+                    continue;
+                }
+
+                PlcIpRewriteEntry second = entries[j];
+                if (!string.Equals(first.NewIp, second.OriginalIp, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bool isSwap = string.Equals(second.NewIp, first.OriginalIp, StringComparison.OrdinalIgnoreCase);
+                string desc;
+                if (isSwap)
+                {
+                    string a = first.OriginalIp;
+                    string b = first.NewIp;
+                    if (string.Compare(a, b, StringComparison.OrdinalIgnoreCase) > 0)
+                    {
+                        (a, b) = (b, a);
+                    }
+
+                    desc = $"互换 {a} ↔ {b}";
+                }
+                else
+                {
+                    desc = $"链式 {first.OriginalIp} → {first.NewIp} → {second.NewIp}";
+                }
+
+                if (seen.Add(desc))
+                {
+                    descriptions.Add(desc);
+                }
+            }
+        }
+
+        return descriptions;
+    }
 
     private sealed class PairComparer : IEqualityComparer<(string OriginalIp, string NewIp)>
     {

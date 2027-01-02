@@ -325,4 +325,184 @@ public class FrameInspectorTests
         Assert.Contains(validation.Errors, e => e.Contains("non_existent_read_policy", StringComparison.Ordinal));
         Assert.Contains(validation.Errors, e => e.Contains("non_existent_write_policy", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void S7_ConveyorReadAndWriteDb_DecodeBusinessFieldsAndStatusBits()
+    {
+        // 构造 30 字节 NTI 输送机读区数据：
+        // tasknum=1234(0..1), goodstype=2(2..3), from=1001(4..5), to=1002(6..7), heartbeat=1(10..11),
+        // barcode="PLT-001"(12..27), status=0x0200(28..29 -> X8=0有货, X9=1自动, X10=0正常)
+        byte[] payload = new byte[30];
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(0, 2), 1234);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(2, 2), 2);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(4, 2), 1001);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(6, 2), 1002);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(10, 2), 1);
+        System.Text.Encoding.ASCII.GetBytes("PLT-001").CopyTo(payload, 12);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(28, 2), 0x0200);
+
+        byte[] readAck = BuildS7ReadAckFrame(payload);
+        FrameLogEntry readEntry = Entry(FrameDirection.Sent, "[S7] 读取 DB100.0，类型 2，数量 30 应答：已应答（55 字节）", readAck, "s7-1", "CV01");
+
+        var context = new FrameDecodeContext(
+            "CV01",
+            BuiltInProtocols.Nti,
+            S7DbRegions: [new FrameDbRegionMapping(100, 0, 30, "read", "CV01 站台 1001（读区）", StationNo: "1001")]);
+
+        // 无上下文时不回归：不包含业务字段解码节点
+        Assert.DoesNotContain(FrameInspector.Decode(in readEntry), n => n.Name == "业务字段解码");
+
+        var all = Flatten(FrameInspector.Decode(in readEntry, context)).ToList();
+        Assert.Contains(all, n => n.Name == "业务字段解码");
+        Assert.Contains(all, n => n.Name.Contains("tasknum", StringComparison.Ordinal) && n.Value == "1234");
+        Assert.Contains(all, n => n.Name.Contains("from", StringComparison.Ordinal) && n.Value == "1001");
+        Assert.Contains(all, n => n.Name.Contains("to", StringComparison.Ordinal) && n.Value == "1002");
+        Assert.Contains(all, n => n.Name.Contains("barcode", StringComparison.Ordinal) && n.Value == "PLT-001");
+        Assert.Contains(all, n => n.Name.Contains("loaded", StringComparison.Ordinal) && n.Value.Contains("有货", StringComparison.Ordinal));
+        Assert.Contains(all, n => n.Name.Contains("auto", StringComparison.Ordinal) && n.Value.Contains("自动", StringComparison.Ordinal));
+        Assert.Contains(all, n => n.Name.Contains("fault", StringComparison.Ordinal) && n.Value.Contains("正常", StringComparison.Ordinal));
+
+        // 输送机 S7 写请求：写入 DB100.0 的前 2 字节（tasknum=0）
+        byte[] writeReq = BuildS7WriteReqFrame(dbNumber: 100, byteOffset: 0, [0x00, 0x00]);
+        FrameLogEntry writeEntry = Entry(FrameDirection.Received, "[S7] 写入 DB100.0，类型 2，数量 2（37 字节）", writeReq, "s7-1", "CV01");
+        var writeAll = Flatten(FrameInspector.Decode(in writeEntry, context)).ToList();
+        Assert.Contains(writeAll, n => n.Name == "业务字段解码");
+        Assert.Contains(writeAll, n => n.Name.Contains("tasknum", StringComparison.Ordinal) && n.Value == "0");
+        // 未覆盖的 barcode 字段必须安全跳过，不能出现
+        Assert.DoesNotContain(writeAll, n => n.Name.Contains("barcode", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void S7_SrmDb60Db61Db70_DecodeCommandStatusAndAlarmBitmap()
+    {
+        var context = new FrameDecodeContext(
+            "SC01",
+            BuiltInProtocols.Srm,
+            S7DbRegions:
+            [
+                new FrameDbRegionMapping(60, 0, SrmLayout.CommandFrameLength, "command", "SC01 指令区 (DB60)", PayloadOffset: 2),
+                new FrameDbRegionMapping(61, 0, SrmLayout.DefaultStatusFrameLength, "status", "SC01 状态区 (DB61)"),
+                new FrameDbRegionMapping(70, 0, SrmLayout.AlarmAreaLength, "alarm", "SC01 报警位图 (DB70)", IsAlarmBitmap: true),
+            ]);
+
+        // DB60 指令写帧（带 2 字节前导）
+        byte[] cmdFrame = new byte[SrmLayout.CommandFrameLength];
+        var cmd = new SrmCommand(
+            Fork1TaskNum: 8801, Fork2TaskNum: 0, CommandType: SrmCommandType.PutC,
+            ForkNo: 1, Fork1GoodsType: 1, Fork2GoodsType: 0,
+            ActionPoint: 2, Aisle: 1, Row: 1, Column: 3, Cell: 1, Level: 2, Depth: 1,
+            FireFlag: 0, Face1: 0, Face2: 0);
+        SrmFrames.BuildCommandFrame(cmd, cmdFrame);
+        byte[] db60Write = BuildS7WriteReqFrame(60, 0, cmdFrame);
+        FrameLogEntry cmdEntry = Entry(FrameDirection.Received, "[S7] 写入 DB60.0，类型 2，数量 26", db60Write, "s7-1", "SC01");
+        var cmdAll = Flatten(FrameInspector.Decode(in cmdEntry, context)).ToList();
+        Assert.Contains(cmdAll, n => n.Name.Contains("fork1tasknum", StringComparison.Ordinal) && n.Value == "8801");
+        Assert.Contains(cmdAll, n => n.Name.Contains("commandtype", StringComparison.Ordinal) && n.Value.Contains("放货", StringComparison.Ordinal));
+
+        // DB61 状态读应答帧
+        byte[] statusPayload = new byte[23];
+        BinaryPrimitives.WriteUInt16BigEndian(statusPayload.AsSpan(4, 2), 8801);
+        statusPayload[6] = SrmFunctionReport.PutDone;
+        statusPayload[7] = SrmFunctionMode.Standby;
+        statusPayload[8] = SrmForkStatusBits.Fork2;
+        byte[] db61Ack = BuildS7ReadAckFrame(statusPayload);
+        FrameLogEntry statusEntry = Entry(FrameDirection.Sent, "[S7] 读取 DB61.0，类型 2，数量 23 应答：已应答", db61Ack, "s7-1", "SC01");
+        var statusAll = Flatten(FrameInspector.Decode(in statusEntry, context)).ToList();
+        Assert.Contains(statusAll, n => n.Name.Contains("report", StringComparison.Ordinal) && n.Value.Contains("放货完成", StringComparison.Ordinal));
+        Assert.Contains(statusAll, n => n.Name.Contains("mode", StringComparison.Ordinal) && n.Value.Contains("自动 + 就绪", StringComparison.Ordinal));
+        Assert.Contains(statusAll, n => n.Name.Contains("forkstatus", StringComparison.Ordinal) && n.Value.Contains("货叉2有货", StringComparison.Ordinal));
+
+        // DB70 报警位图读应答帧（仅读 4 字节切片，验证越界安全）
+        byte[] alarmSlice = [0x00, 0x05, 0x00, 0x00];
+        byte[] db70Ack = BuildS7ReadAckFrame(alarmSlice);
+        FrameLogEntry alarmEntry = Entry(FrameDirection.Sent, "[S7] 读取 DB70.0，类型 2，数量 4 应答：已应答", db70Ack, "s7-1", "SC01");
+        var alarmAll = Flatten(FrameInspector.Decode(in alarmEntry, context)).ToList();
+        Assert.Contains(alarmAll, n => n.Name == "报警字节 [1]" && n.Value.Contains("bit 0, bit 2", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Modbus_ReadResponseAndWriteMultiple_DecodeBusinessFieldsAndGuardPartialRanges()
+    {
+        // 输送机 NTI Modbus 读响应（addr=0 -> 字节 0，共 30 字节）
+        byte[] convBytes = new byte[30];
+        BinaryPrimitives.WriteUInt16BigEndian(convBytes.AsSpan(0, 2), 5566);
+        BinaryPrimitives.WriteUInt16BigEndian(convBytes.AsSpan(6, 2), 1009);
+        System.Text.Encoding.ASCII.GetBytes("BC-88").CopyTo(convBytes, 12);
+        BinaryPrimitives.WriteUInt16BigEndian(convBytes.AsSpan(28, 2), 0x0600); // X8=0 有货, X9=1 自动, X10=1 故障
+
+        byte[] readRespPdu = new byte[2 + convBytes.Length];
+        readRespPdu[0] = 0x03;
+        readRespPdu[1] = (byte)convBytes.Length;
+        convBytes.CopyTo(readRespPdu, 2);
+
+        FrameLogEntry readRespEntry = Entry(FrameDirection.Sent, "FC=0x03 响应 PDU 32 字节", readRespPdu);
+        var convContext = new FrameDecodeContext(
+            "CV-M1",
+            BuiltInProtocols.Nti,
+            ModbusRegions: [new FrameByteRegionMapping(0, 30, "read", "CV-M1 站台 1001", StationNo: "1001")],
+            ModbusStartByteOffsetHint: 0);
+
+        var readAll = Flatten(FrameInspector.Decode(in readRespEntry, convContext)).ToList();
+        Assert.Contains(readAll, n => n.Name == "业务字段解码");
+        Assert.Contains(readAll, n => n.Name.Contains("tasknum", StringComparison.Ordinal) && n.Value == "5566");
+        Assert.Contains(readAll, n => n.Name.Contains("to", StringComparison.Ordinal) && n.Value == "1009");
+        Assert.Contains(readAll, n => n.Name.Contains("barcode", StringComparison.Ordinal) && n.Value == "BC-88");
+        Assert.Contains(readAll, n => n.Name.Contains("fault", StringComparison.Ordinal) && n.Value.Contains("故障", StringComparison.Ordinal));
+
+        // 部分写入（仅写字节偏移 2..3，即 goodstype=3），其余字段安全跳过不越界
+        byte[] writePdu = [0x10, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x03];
+        FrameLogEntry writeEntry = Entry(FrameDirection.Received, "FC=0x10 addr=1 qty=1", writePdu);
+        var writeAll = Flatten(FrameInspector.Decode(in writeEntry, convContext)).ToList();
+        Assert.Contains(writeAll, n => n.Name == "业务字段解码");
+        Assert.Contains(writeAll, n => n.Name.Contains("goodstype", StringComparison.Ordinal) && n.Value == "3");
+        Assert.DoesNotContain(writeAll, n => n.Name.Contains("tasknum", StringComparison.Ordinal));
+
+        // 越界/不重叠区域：不抛异常也不产生空业务解码节点
+        byte[] outOfRangePdu = [0x10, 0x00, 0x50, 0x00, 0x01, 0x02, 0x00, 0x07];
+        FrameLogEntry outEntry = Entry(FrameDirection.Received, "FC=0x10 addr=80 qty=1", outOfRangePdu);
+        Assert.DoesNotContain(FrameInspector.Decode(in outEntry, convContext), n => n.Name == "业务字段解码");
+    }
+
+    private static byte[] BuildS7ReadAckFrame(ReadOnlySpan<byte> payload)
+    {
+        int dataLen = 4 + payload.Length;
+        byte[] frame = new byte[7 + 12 + 2 + dataLen];
+        frame[0] = 3;
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(2, 2), (ushort)frame.Length);
+        frame[4] = 2; frame[5] = 0xF0; frame[6] = 0x80;
+        frame[7] = 0x32; frame[8] = 3;
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(13, 2), 2);
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(15, 2), (ushort)dataLen);
+        frame[19] = 0x04; frame[20] = 1;
+        frame[21] = 0xFF; frame[22] = 0x04;
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(23, 2), (ushort)(payload.Length * 8));
+        payload.CopyTo(frame.AsSpan(25));
+        return frame;
+    }
+
+    private static byte[] BuildS7WriteReqFrame(ushort dbNumber, int byteOffset, ReadOnlySpan<byte> payload)
+    {
+        int paramLen = 14;
+        int dataLen = 4 + payload.Length;
+        byte[] frame = new byte[7 + 10 + paramLen + dataLen];
+        frame[0] = 3;
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(2, 2), (ushort)frame.Length);
+        frame[4] = 2; frame[5] = 0xF0; frame[6] = 0x80;
+        frame[7] = 0x32; frame[8] = 1;
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(13, 2), (ushort)paramLen);
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(15, 2), (ushort)dataLen);
+        frame[17] = 0x05; frame[18] = 1;
+        frame[19] = 0x12; frame[20] = 0x0A; frame[21] = 0x10; frame[22] = 0x02;
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(23, 2), (ushort)payload.Length);
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(25, 2), dbNumber);
+        frame[27] = 0x84;
+        int bitAddr = byteOffset * 8;
+        frame[28] = (byte)(bitAddr >> 16);
+        frame[29] = (byte)(bitAddr >> 8);
+        frame[30] = (byte)bitAddr;
+        frame[31] = 0x00; frame[32] = 0x04;
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(33, 2), (ushort)(payload.Length * 8));
+        payload.CopyTo(frame.AsSpan(35));
+        return frame;
+    }
 }

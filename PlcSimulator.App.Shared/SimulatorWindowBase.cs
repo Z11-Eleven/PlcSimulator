@@ -369,6 +369,7 @@ public abstract class SimulatorWindowBase : Form
     {
         _connectionsView.Bind(Session, SetStatus);
         _timelineView.Bind(Session);
+        _frameView.SetDecodeContextResolver(deviceId => Session.Host.ResolveFrameDecodeContext(deviceId));
     }
 
     private void OnTimelineEventActivated(DateTimeOffset timestamp, string? deviceId)

@@ -75,12 +75,17 @@ public sealed class FrameLogView : UserControl
     private bool _detailSplitInitialized;
     private bool _updatingFilterControls;
     private FrameLogEntry? _selectedEntry;
+    private Func<string, FrameDecodeContext?>? _decodeContextResolver;
 
     public FrameLogView()
     {
         Dock = DockStyle.Fill;
         BuildLayout();
     }
+
+    /// <summary>配置可选的设备协议解码上下文解析器，用于在详情树中展开 S7 DB / Modbus 业务字段。</summary>
+    public void SetDecodeContextResolver(Func<string, FrameDecodeContext?>? resolver)
+        => _decodeContextResolver = resolver;
 
     protected override void Dispose(bool disposing)
     {
@@ -767,7 +772,8 @@ public sealed class FrameLogView : UserControl
             : "（此条报文没有原始字节记录；若需抓包请确认配置中 server.recordRawFrames 为 true）";
         _hexDumpBox.SelectionStart = 0;
 
-        IReadOnlyList<FrameDecodeNode> nodes = FrameInspector.Decode(in entry);
+        FrameDecodeContext? context = ResolveDecodeContextForEntry(in entry);
+        IReadOnlyList<FrameDecodeNode> nodes = FrameInspector.Decode(in entry, context);
         _decodeTree.BeginUpdate();
         try
         {
@@ -783,6 +789,130 @@ public sealed class FrameLogView : UserControl
         {
             _decodeTree.EndUpdate();
         }
+    }
+
+    private FrameDecodeContext? ResolveDecodeContextForEntry(in FrameLogEntry entry)
+    {
+        if (_decodeContextResolver is null || string.IsNullOrWhiteSpace(entry.DeviceId))
+        {
+            return null;
+        }
+
+        FrameDecodeContext? context = _decodeContextResolver(entry.DeviceId);
+        if (context is null)
+        {
+            return null;
+        }
+
+        if (entry.Direction != FrameDirection.Sent)
+        {
+            return context;
+        }
+
+        // 对于 TX 读响应帧：若摘要里缺少起始地址，向前回溯同连接最近一条匹配的 RX 请求作为地址提示。
+        if (string.Equals(entry.ProtocolTag, "Modbus", StringComparison.Ordinal)
+            && FrameInspector.TryParseModbusAddrFromSummary(entry.Summary) is null)
+        {
+            int? startByteOffset = FindRecentModbusReadStartByteOffset(in entry);
+            if (startByteOffset.HasValue)
+            {
+                context = context with { ModbusStartByteOffsetHint = startByteOffset };
+            }
+        }
+        else if (string.Equals(entry.ProtocolTag, "S7", StringComparison.Ordinal)
+            && FrameInspector.ParseS7DbAddressesFromSummary(entry.Summary).Count == 0)
+        {
+            IReadOnlyList<(int DbNumber, int ByteOffset)>? items = FindRecentS7ReadItems(in entry);
+            if (items is { Count: > 0 })
+            {
+                context = context with { S7ReadItemsHint = items };
+            }
+        }
+
+        return context;
+    }
+
+    private int? FindRecentModbusReadStartByteOffset(in FrameLogEntry response)
+    {
+        int startIndex = FindEntryIndexFromEnd(in response);
+        if (startIndex <= 0)
+        {
+            return null;
+        }
+
+        byte? respFc = response.Raw is { Length: > 0 } respRaw
+            ? FrameInspector.TryGetModbusFunctionCode(respRaw, response.Direction)
+            : null;
+        int lower = Math.Max(0, startIndex - 200);
+        for (int i = startIndex - 1; i >= lower; i--)
+        {
+            FrameLogEntry candidate = _entries[i];
+            if (candidate.Direction != FrameDirection.Received
+                || !string.Equals(candidate.ProtocolTag, "Modbus", StringComparison.Ordinal)
+                || !string.Equals(candidate.ConnectionId, response.ConnectionId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (respFc.HasValue && candidate.Raw is { Length: > 0 } reqRaw)
+            {
+                byte? reqFc = FrameInspector.TryGetModbusFunctionCode(reqRaw, candidate.Direction);
+                if (reqFc.HasValue && reqFc.Value != respFc.Value)
+                {
+                    continue;
+                }
+            }
+
+            int? offset = FrameInspector.TryParseModbusAddrFromSummary(candidate.Summary);
+            if (offset.HasValue)
+            {
+                return offset;
+            }
+        }
+
+        return null;
+    }
+
+    private IReadOnlyList<(int DbNumber, int ByteOffset)>? FindRecentS7ReadItems(in FrameLogEntry response)
+    {
+        int startIndex = FindEntryIndexFromEnd(in response);
+        if (startIndex <= 0)
+        {
+            return null;
+        }
+
+        int lower = Math.Max(0, startIndex - 200);
+        for (int i = startIndex - 1; i >= lower; i--)
+        {
+            FrameLogEntry candidate = _entries[i];
+            if (candidate.Direction != FrameDirection.Received
+                || !string.Equals(candidate.ProtocolTag, "S7", StringComparison.Ordinal)
+                || !string.Equals(candidate.ConnectionId, response.ConnectionId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            IReadOnlyList<(int DbNumber, int ByteOffset)> items = FrameInspector.ParseS7DbAddressesFromSummary(candidate.Summary);
+            if (items.Count > 0)
+            {
+                return items;
+            }
+        }
+
+        return null;
+    }
+
+    private int FindEntryIndexFromEnd(in FrameLogEntry target)
+    {
+        for (int i = _entries.Count - 1; i >= 0; i--)
+        {
+            if (Equals(_entries[i], target))
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     private void ClearInspector()

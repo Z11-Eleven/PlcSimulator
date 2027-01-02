@@ -1296,4 +1296,266 @@ public sealed class SimulatorHost : IAsyncDisposable
 
         return endpoints;
     }
+
+    /// <summary>
+    /// 按报文中的 <c>DeviceId</c>（支持逗号分隔的多设备 S7 会话）构建业务字段解码上下文。
+    /// </summary>
+    public FrameDecodeContext? ResolveFrameDecodeContext(string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            return null;
+        }
+
+        string trimmed = deviceId.Trim();
+        string[] tokens = trimmed.Contains(',', StringComparison.Ordinal)
+            ? trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : [trimmed];
+
+        List<FrameDbRegionMapping> s7Regions = [];
+        List<FrameByteRegionMapping> modbusRegions = [];
+        ProtocolDefinition? primaryProtocol = null;
+        ByteOrderPolicy? primaryReadPolicy = null;
+        ByteOrderPolicy? primaryWritePolicy = null;
+
+        foreach (string token in tokens)
+        {
+            DeviceRuntime? conveyor = _devices.FirstOrDefault(d =>
+                string.Equals(d.Config.Id, token, StringComparison.OrdinalIgnoreCase));
+            if (conveyor is not null)
+            {
+                primaryProtocol ??= conveyor.ProtocolDefinition;
+                primaryReadPolicy ??= conveyor.ReadPolicy;
+                primaryWritePolicy ??= conveyor.IncomingPolicy;
+                AppendConveyorDecodeRegions(conveyor, s7Regions, modbusRegions);
+                continue;
+            }
+
+            SrmDeviceRuntime? srm = _srmDevices.FirstOrDefault(d =>
+                string.Equals(d.DeviceId, token, StringComparison.OrdinalIgnoreCase));
+            if (srm is not null)
+            {
+                primaryProtocol ??= srm.ProtocolDefinition;
+                primaryReadPolicy ??= srm.ReadPolicy;
+                primaryWritePolicy ??= srm.WritePolicy;
+                AppendSrmDecodeRegions(srm, s7Regions, modbusRegions);
+            }
+        }
+
+        if (primaryProtocol is null || (s7Regions.Count == 0 && modbusRegions.Count == 0))
+        {
+            return null;
+        }
+
+        return new FrameDecodeContext(
+            trimmed,
+            primaryProtocol,
+            primaryReadPolicy,
+            primaryWritePolicy,
+            S7DbRegions: s7Regions.Count > 0 ? s7Regions : null,
+            ModbusRegions: modbusRegions.Count > 0 ? modbusRegions : null);
+    }
+
+    private static void AppendConveyorDecodeRegions(
+        DeviceRuntime device,
+        List<FrameDbRegionMapping> s7Regions,
+        List<FrameByteRegionMapping> modbusRegions)
+    {
+        ProtocolDefinition proto = device.ProtocolDefinition;
+        ByteOrderPolicy readPolicy = device.ReadPolicy;
+        ByteOrderPolicy writePolicy = device.IncomingPolicy;
+
+        if (device.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase))
+        {
+            if (device.Config.S7Conveyor is { } s7Conv)
+            {
+                bool sharedDb = s7Conv.WriteDbNumber is null
+                    || (s7Conv.WriteDbNumber == s7Conv.ReadDbNumber && s7Conv.WriteDbByteOffset == s7Conv.ReadDbByteOffset);
+                foreach (StationRuntime st in device.PhysicalStations)
+                {
+                    int readOffset = s7Conv.ReadDbByteOffset + st.ByteOffset;
+                    int readLen = Math.Max(1, st.Config.LengthBytes);
+                    s7Regions.Add(new FrameDbRegionMapping(
+                        s7Conv.ReadDbNumber,
+                        readOffset,
+                        readLen,
+                        "read",
+                        $"{device.Config.Id} 站台 {st.StationNo}（读区）",
+                        StationNo: st.StationNo,
+                        Protocol: proto,
+                        ReadPolicy: readPolicy,
+                        WritePolicy: writePolicy));
+
+                    if (!sharedDb)
+                    {
+                        int writeOffset = s7Conv.WriteDbByteOffset + (st.Config.WriteByteOffset ?? st.ByteOffset);
+                        s7Regions.Add(new FrameDbRegionMapping(
+                            s7Conv.EffectiveWriteDbNumber,
+                            writeOffset,
+                            readLen,
+                            "write",
+                            $"{device.Config.Id} 站台 {st.StationNo}（写区）",
+                            StationNo: st.StationNo,
+                            Protocol: proto,
+                            ReadPolicy: readPolicy,
+                            WritePolicy: writePolicy));
+                    }
+                }
+            }
+
+            foreach (StationRuntime st in device.PhysicalStations)
+            {
+                if (st.Config.S7 is not { } stS7)
+                {
+                    continue;
+                }
+
+                s7Regions.Add(new FrameDbRegionMapping(
+                    stS7.Read.DbNumber,
+                    stS7.Read.ByteOffset,
+                    Math.Max(1, st.Config.LengthBytes),
+                    "read",
+                    $"{device.Config.Id} 站台 {st.StationNo}（读区）",
+                    StationNo: st.StationNo,
+                    Protocol: proto,
+                    ReadPolicy: readPolicy,
+                    WritePolicy: writePolicy));
+
+                s7Regions.Add(new FrameDbRegionMapping(
+                    stS7.Write.DbNumber,
+                    stS7.Write.ByteOffset,
+                    Math.Max(1, stS7.WriteLength),
+                    "write",
+                    $"{device.Config.Id} 站台 {st.StationNo}（写区）",
+                    StationNo: st.StationNo,
+                    Protocol: proto,
+                    ReadPolicy: readPolicy,
+                    WritePolicy: writePolicy));
+
+                if (stS7.Alarm is { } alarm && stS7.AlarmLength > 0)
+                {
+                    s7Regions.Add(new FrameDbRegionMapping(
+                        alarm.DbNumber,
+                        alarm.ByteOffset,
+                        stS7.AlarmLength,
+                        "alarm",
+                        $"{device.Config.Id} 站台 {st.StationNo}（报警位图）",
+                        IsAlarmBitmap: true,
+                        StationNo: st.StationNo,
+                        Protocol: proto,
+                        ReadPolicy: readPolicy,
+                        WritePolicy: writePolicy));
+                }
+            }
+
+            return;
+        }
+
+        if (device.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (StationRuntime st in device.PhysicalStations)
+            {
+                int len = Math.Max(1, st.Config.LengthBytes);
+                modbusRegions.Add(new FrameByteRegionMapping(
+                    st.ByteOffset,
+                    len,
+                    "read",
+                    $"{device.Config.Id} 站台 {st.StationNo}",
+                    StationNo: st.StationNo,
+                    Protocol: proto,
+                    ReadPolicy: readPolicy,
+                    WritePolicy: writePolicy));
+
+                if (st.Config.WriteByteOffset is int writeByteOffset && writeByteOffset != st.ByteOffset)
+                {
+                    modbusRegions.Add(new FrameByteRegionMapping(
+                        writeByteOffset,
+                        len,
+                        "write",
+                        $"{device.Config.Id} 站台 {st.StationNo}（写区）",
+                        StationNo: st.StationNo,
+                        Protocol: proto,
+                        ReadPolicy: readPolicy,
+                        WritePolicy: writePolicy));
+                }
+            }
+        }
+    }
+
+    private static void AppendSrmDecodeRegions(
+        SrmDeviceRuntime srm,
+        List<FrameDbRegionMapping> s7Regions,
+        List<FrameByteRegionMapping> modbusRegions)
+    {
+        ProtocolDefinition proto = srm.ProtocolDefinition;
+        ByteOrderPolicy readPolicy = srm.ReadPolicy;
+        ByteOrderPolicy writePolicy = srm.WritePolicy;
+
+        if (srm.Config.Protocol.Equals("S7", StringComparison.OrdinalIgnoreCase) && srm.Config.S7 is { } s7)
+        {
+            s7Regions.Add(new FrameDbRegionMapping(
+                s7.Command.DbNumber,
+                s7.Command.ByteOffset,
+                s7.ResolveCommandLength(proto),
+                "command",
+                $"{srm.DeviceId} 指令区 (DB{s7.Command.DbNumber})",
+                PayloadOffset: s7.CommandPayloadOffset,
+                Protocol: proto,
+                ReadPolicy: readPolicy,
+                WritePolicy: writePolicy));
+
+            s7Regions.Add(new FrameDbRegionMapping(
+                s7.Status.DbNumber,
+                s7.Status.ByteOffset,
+                s7.StatusLength,
+                "status",
+                $"{srm.DeviceId} 状态区 (DB{s7.Status.DbNumber})",
+                Protocol: proto,
+                ReadPolicy: readPolicy,
+                WritePolicy: writePolicy));
+
+            s7Regions.Add(new FrameDbRegionMapping(
+                s7.Alarm.DbNumber,
+                s7.Alarm.ByteOffset,
+                s7.AlarmLength,
+                "alarm",
+                $"{srm.DeviceId} 报警位图 (DB{s7.Alarm.DbNumber})",
+                IsAlarmBitmap: true,
+                Protocol: proto,
+                ReadPolicy: readPolicy,
+                WritePolicy: writePolicy));
+            return;
+        }
+
+        if (srm.Config.Protocol.Equals("Modbus", StringComparison.OrdinalIgnoreCase) && srm.Config.ModbusSrm is not null)
+        {
+            modbusRegions.Add(new FrameByteRegionMapping(
+                srm.CommandAreaBase,
+                srm.CommandAreaLength,
+                "command",
+                $"{srm.DeviceId} 指令区",
+                Protocol: proto,
+                ReadPolicy: readPolicy,
+                WritePolicy: writePolicy));
+
+            modbusRegions.Add(new FrameByteRegionMapping(
+                srm.StatusAreaBase,
+                srm.StatusAreaLength,
+                "status",
+                $"{srm.DeviceId} 状态区",
+                Protocol: proto,
+                ReadPolicy: readPolicy,
+                WritePolicy: writePolicy));
+
+            modbusRegions.Add(new FrameByteRegionMapping(
+                srm.AlarmAreaBase,
+                srm.AlarmAreaLength,
+                "alarm",
+                $"{srm.DeviceId} 报警位图",
+                IsAlarmBitmap: true,
+                Protocol: proto,
+                ReadPolicy: readPolicy,
+                WritePolicy: writePolicy));
+        }
+    }
 }

@@ -206,6 +206,61 @@ public class PlcIpUpdateSqlGeneratorTests
         Assert.True(sql.HasChanges);
         Assert.Contains("-- [警告]", sql.SqlContent, StringComparison.Ordinal);
         Assert.Contains("stationno / belong / field1", sql.SqlContent, StringComparison.Ordinal);
+
+        // 输送机同原 IP 拆分默认注释化，不应出现任何未注释的可执行 UPDATE 语句。
+        string[] lines = sql.SqlContent.Split('\n');
+        Assert.DoesNotContain(lines, static line => line.TrimStart().StartsWith("UPDATE wcs_opcitem ", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("-- UPDATE wcs_opcitem SET userid = '127.0.0.1' WHERE userid = '192.168.1.99';", sql.SqlContent, StringComparison.Ordinal);
+        Assert.Contains("-- UPDATE wcs_opcitem SET userid = '127.0.0.2' WHERE userid = '192.168.1.99';", sql.SqlContent, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SwapOverlap_EmitsConflictWarning_AndLimitsSrmByEquipmentNum()
+    {
+        PlcIpRewriteEntry[] srmEntries =
+        [
+            new("192.168.1.10", "192.168.1.20", ["SC01"]),
+            new("192.168.1.20", "192.168.1.10", ["SC02"]),
+        ];
+
+        PlcIpUpdateSqlResult srmSql = PlcIpUpdateSqlGenerator.Generate(ImportDeviceKind.Srm, srmEntries);
+
+        Assert.True(srmSql.HasChanges);
+        Assert.Contains("-- [冲突]", srmSql.SqlContent, StringComparison.Ordinal);
+        Assert.Contains("互换 192.168.1.10 ↔ 192.168.1.20", srmSql.SqlContent, StringComparison.Ordinal);
+        Assert.Contains("临时中转 IP", srmSql.SqlContent, StringComparison.Ordinal);
+        Assert.Contains(
+            "UPDATE wcs_equipmentinfo SET ripaddr = '192.168.1.20', wipaddr = '192.168.1.20' WHERE ripaddr = '192.168.1.10' AND equipmentnum = 'SC01';",
+            srmSql.SqlContent,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "UPDATE wcs_equipmentinfo SET ripaddr = '192.168.1.10', wipaddr = '192.168.1.10' WHERE ripaddr = '192.168.1.20' AND equipmentnum = 'SC02';",
+            srmSql.SqlContent,
+            StringComparison.Ordinal);
+
+        PlcIpUpdateSqlResult convSql = PlcIpUpdateSqlGenerator.Generate(ImportDeviceKind.Conveyor, srmEntries);
+        Assert.Contains("-- [冲突]", convSql.SqlContent, StringComparison.Ordinal);
+        Assert.Contains("互换 192.168.1.10 ↔ 192.168.1.20", convSql.SqlContent, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ChainedOverlap_EmitsConflictWarningInHeaderAndBeforeStatements()
+    {
+        PlcIpRewriteEntry[] entries =
+        [
+            new("192.168.1.10", "192.168.1.20", ["CV-1"]),
+            new("192.168.1.20", "192.168.1.30", ["CV-2"]),
+        ];
+
+        PlcIpUpdateSqlResult sql = PlcIpUpdateSqlGenerator.Generate(ImportDeviceKind.Conveyor, entries);
+
+        Assert.True(sql.HasChanges);
+        Assert.Contains("链式 192.168.1.10 → 192.168.1.20 → 192.168.1.30", sql.SqlContent, StringComparison.Ordinal);
+
+        int conflictCount = sql.SqlContent.Split("-- [冲突]", StringSplitOptions.None).Length - 1;
+        // 头部 3 行警示 + 每条涉及重叠的语句前 1 行警示（共 2 条）
+        Assert.True(conflictCount >= 5, $"期望至少 5 处 -- [冲突] 标记，实际 {conflictCount}");
+        Assert.Contains("临时中转 IP", sql.SqlContent, StringComparison.Ordinal);
     }
 
     [Fact]

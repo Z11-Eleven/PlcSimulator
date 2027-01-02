@@ -1,7 +1,46 @@
 using System.Buffers.Binary;
+using System.Globalization;
+using PlcSimulator.Core.ByteOrder;
 using PlcSimulator.Core.Protocols;
 
 namespace PlcSimulator.Core.Frames;
+
+/// <summary>S7 DB 逻辑区段映射，描述单个 DB 字节区间对应的业务协议区。</summary>
+public sealed record FrameDbRegionMapping(
+    int DbNumber,
+    int ByteOffset,
+    int LengthBytes,
+    string Area,
+    string Label,
+    bool IsAlarmBitmap = false,
+    int PayloadOffset = 0,
+    string? StationNo = null,
+    ProtocolDefinition? Protocol = null,
+    ByteOrderPolicy? ReadPolicy = null,
+    ByteOrderPolicy? WritePolicy = null);
+
+/// <summary>Modbus 字节区间映射，描述寄存器字节偏移区间对应的业务协议区。</summary>
+public sealed record FrameByteRegionMapping(
+    int ByteOffset,
+    int LengthBytes,
+    string Area,
+    string Label,
+    bool IsAlarmBitmap = false,
+    string? StationNo = null,
+    ProtocolDefinition? Protocol = null,
+    ByteOrderPolicy? ReadPolicy = null,
+    ByteOrderPolicy? WritePolicy = null);
+
+/// <summary>可选的设备协议解码上下文，用于把 S7 DB / Modbus 寄存器原始帧解码为业务字段。</summary>
+public sealed record FrameDecodeContext(
+    string DeviceId,
+    ProtocolDefinition Protocol,
+    ByteOrderPolicy? ReadPolicy = null,
+    ByteOrderPolicy? WritePolicy = null,
+    IReadOnlyList<FrameDbRegionMapping>? S7DbRegions = null,
+    IReadOnlyList<FrameByteRegionMapping>? ModbusRegions = null,
+    int? ModbusStartByteOffsetHint = null,
+    IReadOnlyList<(int DbNumber, int ByteOffset)>? S7ReadItemsHint = null);
 
 /// <summary>协议字段级解码树节点。</summary>
 public sealed record FrameDecodeNode(
@@ -19,6 +58,9 @@ public sealed record FrameDecodeNode(
 public static class FrameInspector
 {
     public static IReadOnlyList<FrameDecodeNode> Decode(in FrameLogEntry entry)
+        => Decode(in entry, context: null);
+
+    public static IReadOnlyList<FrameDecodeNode> Decode(in FrameLogEntry entry, FrameDecodeContext? context)
     {
         if (entry.Raw is null || entry.Raw.Length == 0)
         {
@@ -35,8 +77,8 @@ public static class FrameInspector
         {
             return protocol switch
             {
-                "Modbus" => DecodeModbus(raw, entry.Direction),
-                "S7" => DecodeS7(raw),
+                "Modbus" => DecodeModbus(raw, entry, context),
+                "S7" => DecodeS7(raw, entry, context),
                 "Socket" => DecodeSocket(raw, entry),
                 _ => DecodeFallback(raw, protocol),
             };
@@ -49,8 +91,12 @@ public static class FrameInspector
 
     // ---- Modbus ----
 
-    private static IReadOnlyList<FrameDecodeNode> DecodeModbus(ReadOnlySpan<byte> raw, FrameDirection direction)
+    private static IReadOnlyList<FrameDecodeNode> DecodeModbus(
+        ReadOnlySpan<byte> raw,
+        in FrameLogEntry entry,
+        FrameDecodeContext? context)
     {
+        FrameDirection direction = entry.Direction;
         List<FrameDecodeNode> roots = [];
         int pduOffset = 0;
 
@@ -224,6 +270,15 @@ public static class FrameInspector
             pdu.Length,
             pduChildren));
 
+        if (context?.ModbusRegions is { Count: > 0 })
+        {
+            FrameDecodeNode? bizNode = TryDecodeModbusBusinessFields(pdu, pduOffset, direction, baseFc, entry.Summary, context);
+            if (bizNode is not null)
+            {
+                roots.Add(bizNode);
+            }
+        }
+
         return roots;
     }
 
@@ -260,7 +315,10 @@ public static class FrameInspector
 
     // ---- S7comm ----
 
-    private static IReadOnlyList<FrameDecodeNode> DecodeS7(ReadOnlySpan<byte> raw)
+    private static IReadOnlyList<FrameDecodeNode> DecodeS7(
+        ReadOnlySpan<byte> raw,
+        in FrameLogEntry entry,
+        FrameDecodeContext? context)
     {
         if (raw.Length < 4 || raw[0] != 3 || raw[1] != 0)
         {
@@ -384,6 +442,17 @@ public static class FrameInspector
         {
             ReadOnlySpan<byte> data = raw.Slice(dataOffset, availDataLen);
             roots.Add(DecodeS7Data(data, dataOffset, rosctr, s7Function));
+        }
+
+        if (context?.S7DbRegions is { Count: > 0 } && availParamLen > 0 && availDataLen > 0)
+        {
+            ReadOnlySpan<byte> param = raw.Slice(paramOffset, availParamLen);
+            ReadOnlySpan<byte> data = raw.Slice(dataOffset, availDataLen);
+            FrameDecodeNode? bizNode = TryDecodeS7BusinessFields(param, data, dataOffset, rosctr, s7Function, entry.Summary, context);
+            if (bizNode is not null)
+            {
+                roots.Add(bizNode);
+            }
         }
 
         return roots;
@@ -814,5 +883,757 @@ public static class FrameInspector
         if ((forkStatus & SrmForkStatusBits.Fork1) != 0) loaded.Add("货叉1有货");
         if ((forkStatus & SrmForkStatusBits.Fork2) != 0) loaded.Add("货叉2有货");
         return loaded.Count == 0 ? "双叉空载" : string.Join(" / ", loaded);
+    }
+
+    // ---- 业务字段解码（S7 DB / Modbus 寄存器，复用 FieldCodec + ProtocolDefinition）----
+
+    private readonly record struct S7AddressSpec(int Area, int DbNumber, int ByteOffset, int Count);
+
+    private readonly record struct S7DataSlice(byte ReturnCode, int FrameOffset, int Length);
+
+    private static FrameDecodeNode? TryDecodeModbusBusinessFields(
+        ReadOnlySpan<byte> pdu,
+        int pduOffset,
+        FrameDirection direction,
+        byte baseFc,
+        string? summary,
+        FrameDecodeContext context)
+    {
+        int startByteOffset;
+        int payloadRelOffset;
+        int payloadLen;
+        bool isWrite;
+        byte[]? singleWriteBuffer = null;
+
+        switch (baseFc)
+        {
+            case 0x03 or 0x04 or 0x17 when direction == FrameDirection.Sent && pdu.Length >= 2:
+            {
+                int? hint = context.ModbusStartByteOffsetHint ?? TryParseModbusAddrFromSummary(summary);
+                if (hint is not int resolvedStart || resolvedStart < 0)
+                {
+                    return null;
+                }
+
+                byte byteCount = pdu[1];
+                payloadLen = Math.Min(byteCount, pdu.Length - 2);
+                if (payloadLen <= 0)
+                {
+                    return null;
+                }
+
+                startByteOffset = resolvedStart;
+                payloadRelOffset = 2;
+                isWrite = false;
+                break;
+            }
+
+            case 0x06 when direction == FrameDirection.Received && pdu.Length >= 5:
+            {
+                ushort addr = BinaryPrimitives.ReadUInt16BigEndian(pdu[1..3]);
+                startByteOffset = addr * 2;
+                payloadRelOffset = 3;
+                payloadLen = 2;
+                isWrite = true;
+                singleWriteBuffer = [pdu[3], pdu[4]];
+                break;
+            }
+
+            case 0x10 when direction == FrameDirection.Received && pdu.Length >= 6:
+            {
+                ushort addr = BinaryPrimitives.ReadUInt16BigEndian(pdu[1..3]);
+                byte byteCount = pdu[5];
+                payloadLen = Math.Min(byteCount, pdu.Length - 6);
+                if (payloadLen <= 0)
+                {
+                    return null;
+                }
+
+                startByteOffset = addr * 2;
+                payloadRelOffset = 6;
+                isWrite = true;
+                break;
+            }
+
+            case 0x17 when direction == FrameDirection.Received && pdu.Length >= 10:
+            {
+                ushort writeAddr = BinaryPrimitives.ReadUInt16BigEndian(pdu[5..7]);
+                byte byteCount = pdu[9];
+                payloadLen = Math.Min(byteCount, pdu.Length - 10);
+                if (payloadLen <= 0)
+                {
+                    return null;
+                }
+
+                startByteOffset = writeAddr * 2;
+                payloadRelOffset = 10;
+                isWrite = true;
+                break;
+            }
+
+            default:
+                return null;
+        }
+
+        ReadOnlySpan<byte> payload = singleWriteBuffer is not null
+            ? singleWriteBuffer
+            : pdu.Slice(payloadRelOffset, payloadLen);
+        int payloadFrameOffset = pduOffset + payloadRelOffset;
+        int frameStart = startByteOffset;
+        int frameEnd = startByteOffset + payload.Length;
+
+        List<FrameDecodeNode> regionNodes = [];
+        foreach (FrameByteRegionMapping region in context.ModbusRegions!)
+        {
+            if (region.LengthBytes <= 0)
+            {
+                continue;
+            }
+
+            int regStart = region.ByteOffset;
+            int regEnd = region.ByteOffset + region.LengthBytes;
+            int overlapStart = Math.Max(frameStart, regStart);
+            int overlapEnd = Math.Min(frameEnd, regEnd);
+            if (overlapEnd <= overlapStart)
+            {
+                continue;
+            }
+
+            int overlapLen = overlapEnd - overlapStart;
+            int payloadSliceStart = overlapStart - frameStart;
+            ReadOnlySpan<byte> overlapBytes = payload.Slice(payloadSliceStart, overlapLen);
+            int frameOffset = payloadFrameOffset + payloadSliceStart;
+            int relStart = overlapStart - regStart;
+
+            ProtocolDefinition proto = region.Protocol ?? context.Protocol;
+            string effectiveArea = ResolveEffectiveArea(proto, region.Area, isWrite);
+            ByteOrderPolicy? policy = isWrite
+                ? (region.WritePolicy ?? context.WritePolicy)
+                : (region.ReadPolicy ?? context.ReadPolicy);
+
+            if (region.IsAlarmBitmap)
+            {
+                FrameDecodeNode alarmNode = DecodeAlarmBitmapSlice(region.Label, overlapBytes, relStart, frameOffset);
+                regionNodes.Add(alarmNode);
+                continue;
+            }
+
+            IReadOnlyList<FrameDecodeNode> fieldNodes = DecodeRegionFields(
+                proto,
+                effectiveArea,
+                policy,
+                overlapBytes,
+                relStart,
+                frameOffset);
+
+            if (fieldNodes.Count > 0)
+            {
+                regionNodes.Add(new FrameDecodeNode(
+                    region.Label,
+                    $"覆盖区段 +{relStart}..+{relStart + overlapLen - 1}（{fieldNodes.Count} 项）",
+                    frameOffset,
+                    overlapLen,
+                    fieldNodes));
+            }
+        }
+
+        if (regionNodes.Count == 0)
+        {
+            return null;
+        }
+
+        return new FrameDecodeNode(
+            "业务字段解码",
+            $"{context.DeviceId} · {regionNodes.Count} 个匹配区段（字节 {frameStart}..{frameEnd - 1}）",
+            payloadFrameOffset,
+            payload.Length,
+            regionNodes);
+    }
+
+    private static FrameDecodeNode? TryDecodeS7BusinessFields(
+        ReadOnlySpan<byte> param,
+        ReadOnlySpan<byte> data,
+        int dataOffset,
+        byte rosctr,
+        byte s7Function,
+        string? summary,
+        FrameDecodeContext context)
+    {
+        List<S7AddressSpec> specs = [];
+        bool isWrite = false;
+
+        if (rosctr == 1 && s7Function == 0x05 && param.Length >= 2)
+        {
+            isWrite = true;
+            int itemCount = param[1];
+            for (int i = 0; i < itemCount; i++)
+            {
+                int rel = 2 + i * 12;
+                if (rel + 12 > param.Length)
+                {
+                    break;
+                }
+
+                ReadOnlySpan<byte> spec = param.Slice(rel, 12);
+                ushort count = BinaryPrimitives.ReadUInt16BigEndian(spec[4..6]);
+                ushort dbNum = BinaryPrimitives.ReadUInt16BigEndian(spec[6..8]);
+                byte area = spec[8];
+                int bitAddr = (spec[9] << 16) | (spec[10] << 8) | spec[11];
+                specs.Add(new S7AddressSpec(area, dbNum, bitAddr / 8, count));
+            }
+        }
+        else if (rosctr == 3 && s7Function == 0x04)
+        {
+            if (context.S7ReadItemsHint is { Count: > 0 } hints)
+            {
+                foreach ((int db, int offset) in hints)
+                {
+                    specs.Add(new S7AddressSpec(0x84, db, offset, 0));
+                }
+            }
+            else
+            {
+                foreach ((int db, int offset) in ParseS7DbAddressesFromSummary(summary))
+                {
+                    specs.Add(new S7AddressSpec(0x84, db, offset, 0));
+                }
+            }
+        }
+        else
+        {
+            return null;
+        }
+
+        if (specs.Count == 0)
+        {
+            return null;
+        }
+
+        List<S7DataSlice> slices = ExtractS7DataSlices(data, dataOffset);
+        int pairCount = Math.Min(specs.Count, slices.Count);
+        List<FrameDecodeNode> regionNodes = [];
+
+        for (int i = 0; i < pairCount; i++)
+        {
+            S7AddressSpec spec = specs[i];
+            S7DataSlice slice = slices[i];
+            if (spec.Area != 0x84 || slice.Length <= 0)
+            {
+                continue;
+            }
+
+            if (rosctr == 3 && slice.ReturnCode != 0xFF)
+            {
+                continue;
+            }
+
+            int payloadStartInData = slice.FrameOffset - dataOffset;
+            if (payloadStartInData < 0 || payloadStartInData + slice.Length > data.Length)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<byte> payload = data.Slice(payloadStartInData, slice.Length);
+            int frameStart = spec.ByteOffset;
+            int frameEnd = spec.ByteOffset + slice.Length;
+
+            foreach (FrameDbRegionMapping region in context.S7DbRegions!)
+            {
+                if (region.DbNumber != spec.DbNumber || region.LengthBytes <= 0)
+                {
+                    continue;
+                }
+
+                int bizStart = region.ByteOffset + region.PayloadOffset;
+                int bizEnd = region.ByteOffset + region.LengthBytes;
+                int overlapStart = Math.Max(frameStart, bizStart);
+                int overlapEnd = Math.Min(frameEnd, bizEnd);
+                if (overlapEnd <= overlapStart)
+                {
+                    continue;
+                }
+
+                int overlapLen = overlapEnd - overlapStart;
+                int payloadSliceStart = overlapStart - frameStart;
+                ReadOnlySpan<byte> overlapBytes = payload.Slice(payloadSliceStart, overlapLen);
+                int frameOffset = slice.FrameOffset + payloadSliceStart;
+                int relStart = overlapStart - bizStart;
+
+                ProtocolDefinition proto = region.Protocol ?? context.Protocol;
+                string effectiveArea = ResolveEffectiveArea(proto, region.Area, isWrite);
+                ByteOrderPolicy? policy = isWrite
+                    ? (region.WritePolicy ?? context.WritePolicy)
+                    : (region.ReadPolicy ?? context.ReadPolicy);
+
+                if (region.IsAlarmBitmap)
+                {
+                    regionNodes.Add(DecodeAlarmBitmapSlice(region.Label, overlapBytes, relStart, frameOffset));
+                    continue;
+                }
+
+                IReadOnlyList<FrameDecodeNode> fieldNodes = DecodeRegionFields(
+                    proto,
+                    effectiveArea,
+                    policy,
+                    overlapBytes,
+                    relStart,
+                    frameOffset);
+
+                if (fieldNodes.Count > 0)
+                {
+                    regionNodes.Add(new FrameDecodeNode(
+                        region.Label,
+                        $"DB{region.DbNumber}.+{relStart}..+{relStart + overlapLen - 1}（{fieldNodes.Count} 项）",
+                        frameOffset,
+                        overlapLen,
+                        fieldNodes));
+                }
+            }
+        }
+
+        if (regionNodes.Count == 0)
+        {
+            return null;
+        }
+
+        return new FrameDecodeNode(
+            "业务字段解码",
+            $"{context.DeviceId} · {regionNodes.Count} 个匹配区段",
+            dataOffset,
+            data.Length,
+            regionNodes);
+    }
+
+    private static List<S7DataSlice> ExtractS7DataSlices(ReadOnlySpan<byte> data, int dataOffset)
+    {
+        List<S7DataSlice> slices = [];
+        int pos = 0;
+        while (pos + 4 <= data.Length)
+        {
+            byte returnCode = data[pos];
+            byte transportSize = data[pos + 1];
+            ushort rawLen = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 2, 2));
+            int byteLen = transportSize == 9 ? rawLen : (rawLen + 7) / 8;
+            pos += 4;
+
+            int actualLen = Math.Min(byteLen, Math.Max(0, data.Length - pos));
+            slices.Add(new S7DataSlice(returnCode, dataOffset + pos, actualLen));
+
+            pos += actualLen;
+            if (actualLen % 2 != 0 && pos < data.Length)
+            {
+                pos++;
+            }
+        }
+
+        return slices;
+    }
+
+    private static string ResolveEffectiveArea(ProtocolDefinition protocol, string regionArea, bool isWrite)
+    {
+        if (protocol.DeviceKind == ProtocolDeviceKind.Srm)
+        {
+            return regionArea;
+        }
+
+        if (isWrite && protocol.GetFields("write").Count > 0)
+        {
+            return "write";
+        }
+
+        return protocol.GetFields(regionArea).Count > 0 ? regionArea : "read";
+    }
+
+    private static FrameDecodeNode DecodeAlarmBitmapSlice(
+        string label,
+        ReadOnlySpan<byte> bytes,
+        int relStart,
+        int frameOffset)
+    {
+        List<FrameDecodeNode> activeNodes = [];
+        int totalBits = 0;
+
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            byte value = bytes[i];
+            if (value == 0)
+            {
+                continue;
+            }
+
+            List<string> bits = [];
+            for (int bit = 0; bit < 8; bit++)
+            {
+                if ((value & (1 << bit)) != 0)
+                {
+                    bits.Add($"bit {bit}");
+                    totalBits++;
+                }
+            }
+
+            activeNodes.Add(Leaf($"报警字节 [{relStart + i}]", $"0x{value:X2} -> {string.Join(", ", bits)}", frameOffset + i, 1));
+        }
+
+        string summary = activeNodes.Count == 0
+            ? $"无活跃报警（全零 {bytes.Length} 字节，偏移 +{relStart}..+{relStart + bytes.Length - 1}）"
+            : $"活跃报警字节 {activeNodes.Count} 个，置位共 {totalBits} 位（偏移 +{relStart}..+{relStart + bytes.Length - 1}）";
+
+        return new FrameDecodeNode(label, summary, frameOffset, bytes.Length, activeNodes);
+    }
+
+    private static IReadOnlyList<FrameDecodeNode> DecodeRegionFields(
+        ProtocolDefinition protocol,
+        string area,
+        ByteOrderPolicy? policy,
+        ReadOnlySpan<byte> overlapBytes,
+        int relStart,
+        int frameOffset)
+    {
+        IReadOnlyList<ProtocolFieldConfig> fields = protocol.GetFields(area);
+        if (fields.Count == 0)
+        {
+            return [];
+        }
+
+        int relEnd = relStart + overlapBytes.Length;
+        byte[] scratch = new byte[relEnd];
+        overlapBytes.CopyTo(scratch.AsSpan(relStart, overlapBytes.Length));
+
+        // 预先找出完整覆盖在当前帧内的组合视图字（如 NTI 的 status U16 @ 28），以便在其下挂载同字节的位语义节点。
+        List<ProtocolFieldConfig> viewFields = [];
+        HashSet<int> coveredViewOffsets = [];
+        foreach (ProtocolFieldConfig field in fields)
+        {
+            if (field.DataType != FieldKind.Bit && field.IsViewOnly && IsFieldCovered(field, policy, relStart, relEnd))
+            {
+                viewFields.Add(field);
+                foreach (int idx in field.ResolvePhysicalByteOffsets())
+                {
+                    coveredViewOffsets.Add(idx);
+                }
+            }
+        }
+
+        Dictionary<string, List<FrameDecodeNode>> attachedBits = new(StringComparer.OrdinalIgnoreCase);
+        List<FrameDecodeNode> standaloneBits = [];
+
+        foreach (ProtocolFieldConfig field in fields)
+        {
+            if (field.DataType != FieldKind.Bit)
+            {
+                continue;
+            }
+
+            if (!FieldCodec.TryResolvePhysicalBit(field, policy, out int bitByteOffset, out int bitInByte)
+                || bitByteOffset < relStart
+                || bitByteOffset >= relEnd)
+            {
+                continue;
+            }
+
+            if (!FieldCodec.TryReadInt64(scratch, field, policy, out long bitRaw))
+            {
+                continue;
+            }
+
+            string semantic = FormatFieldSemantic(protocol, area, field, bitRaw);
+            string displayName = BuildFieldLabel(field, includeBitIndex: true);
+            string valueText = string.IsNullOrEmpty(semantic)
+                ? $"{bitRaw}"
+                : $"{bitRaw}（{semantic}）";
+            int nodeFrameOffset = frameOffset + (bitByteOffset - relStart);
+            FrameDecodeNode bitNode = Leaf(displayName, valueText, nodeFrameOffset, 1);
+
+            ProtocolFieldConfig? hostView = viewFields.FirstOrDefault(v =>
+                v.ResolvePhysicalByteOffsets().Contains(bitByteOffset));
+            if (hostView is not null)
+            {
+                if (!attachedBits.TryGetValue(hostView.Name, out List<FrameDecodeNode>? list))
+                {
+                    list = [];
+                    attachedBits[hostView.Name] = list;
+                }
+                list.Add(bitNode);
+            }
+            else
+            {
+                standaloneBits.Add(bitNode);
+            }
+        }
+
+        List<FrameDecodeNode> result = [];
+        foreach (ProtocolFieldConfig field in fields)
+        {
+            if (field.DataType == FieldKind.Bit)
+            {
+                continue;
+            }
+
+            if (!IsFieldCovered(field, policy, relStart, relEnd))
+            {
+                continue;
+            }
+
+            string displayName = BuildFieldLabel(field, includeBitIndex: false);
+            int minOffset = GetFieldMinOffset(field);
+            int size = field.EffectiveSizeInBytes;
+            int nodeFrameOffset = frameOffset + (minOffset - relStart);
+
+            string valueText;
+            if (field.DataType is FieldKind.Ascii or FieldKind.Hex or FieldKind.Float32)
+            {
+                valueText = FieldCodec.ReadText(scratch, field, policy);
+                if (field.DataType == FieldKind.Ascii && valueText.Length == 0)
+                {
+                    valueText = "(空)";
+                }
+            }
+            else if (FieldCodec.TryReadInt64(scratch, field, policy, out long numVal))
+            {
+                string semantic = FormatFieldSemantic(protocol, area, field, numVal);
+                valueText = field.IsViewOnly
+                    ? $"0x{unchecked((ulong)numVal):X4} ({numVal})"
+                    : string.IsNullOrEmpty(semantic)
+                        ? numVal.ToString(CultureInfo.InvariantCulture)
+                        : $"{numVal}（{semantic}）";
+            }
+            else
+            {
+                continue;
+            }
+
+            IReadOnlyList<FrameDecodeNode> children = attachedBits.TryGetValue(field.Name, out List<FrameDecodeNode>? bits)
+                ? bits
+                : [];
+            result.Add(new FrameDecodeNode(displayName, valueText, nodeFrameOffset, size, children));
+        }
+
+        result.AddRange(standaloneBits);
+        return result;
+    }
+
+    private static bool IsFieldCovered(ProtocolFieldConfig field, ByteOrderPolicy? policy, int relStart, int relEnd)
+    {
+        if (field.DataType == FieldKind.Bit)
+        {
+            return FieldCodec.TryResolvePhysicalBit(field, policy, out int byteOffset, out _)
+                && byteOffset >= relStart
+                && byteOffset < relEnd;
+        }
+
+        IReadOnlyList<int> offsets = field.ResolvePhysicalByteOffsets();
+        if (offsets.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (int idx in offsets)
+        {
+            if (idx < relStart || idx >= relEnd)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static int GetFieldMinOffset(ProtocolFieldConfig field)
+    {
+        if (field.ByteIndices is { Count: > 0 } indices)
+        {
+            int min = indices[0];
+            for (int i = 1; i < indices.Count; i++)
+            {
+                if (indices[i] < min)
+                {
+                    min = indices[i];
+                }
+            }
+            return min;
+        }
+
+        return field.ByteOffset;
+    }
+
+    private static string BuildFieldLabel(ProtocolFieldConfig field, bool includeBitIndex)
+    {
+        string baseLabel = string.IsNullOrWhiteSpace(field.DisplayName)
+            ? field.Name
+            : $"{field.DisplayName} ({field.Name})";
+        if (includeBitIndex && field.BitIndex is int bitIndex)
+        {
+            return $"{baseLabel} [bit {bitIndex}]";
+        }
+
+        return baseLabel;
+    }
+
+    private static string FormatFieldSemantic(
+        ProtocolDefinition protocol,
+        string area,
+        ProtocolFieldConfig field,
+        long rawValue)
+    {
+        if (protocol.DeviceKind == ProtocolDeviceKind.Srm)
+        {
+            SrmSemanticsConfig? srm = protocol.SrmSemantics;
+            if (field.Name.Equals(srm?.CommandTypeField ?? "commandtype", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(area, "command", StringComparison.OrdinalIgnoreCase))
+            {
+                return SrmCommandTypeName(unchecked((byte)rawValue));
+            }
+
+            if (field.Name.Equals(srm?.StatusReportField ?? "report", StringComparison.OrdinalIgnoreCase))
+            {
+                return SrmReportName(unchecked((byte)rawValue));
+            }
+
+            if (field.Name.Equals(srm?.StatusModeField ?? "mode", StringComparison.OrdinalIgnoreCase))
+            {
+                return FormatSrmModeBits(unchecked((byte)rawValue));
+            }
+
+            if (field.Name.Equals(srm?.StatusForkStatusField ?? "forkstatus", StringComparison.OrdinalIgnoreCase))
+            {
+                return FormatSrmForkStatus(unchecked((byte)rawValue));
+            }
+
+            if (field.Name.Equals(srm?.CommandForkNoField ?? "forkno", StringComparison.OrdinalIgnoreCase)
+                || field.Name.Equals(srm?.StatusActiveForkField ?? "activefork", StringComparison.OrdinalIgnoreCase))
+            {
+                return SrmForkNoName(unchecked((byte)rawValue));
+            }
+
+            if (field.Name.Equals(srm?.StatusFireField ?? "fire", StringComparison.OrdinalIgnoreCase)
+                || field.Name.Equals(srm?.CommandFireFlagField ?? "fireflag", StringComparison.OrdinalIgnoreCase))
+            {
+                return rawValue == 0 ? "正常" : "火警";
+            }
+        }
+
+        ConveyorSemanticsConfig? conv = protocol.ConveyorSemantics;
+        if (conv is not null && (field.TrueValue.HasValue || field.FalseValue.HasValue || field.DataType == FieldKind.Bit))
+        {
+            long trueVal = field.TrueValue ?? 1;
+            long falseVal = field.FalseValue ?? 0;
+
+            if (field.Name.Equals(conv.LoadedField, StringComparison.OrdinalIgnoreCase))
+            {
+                if (rawValue == trueVal) return "有货";
+                if (rawValue == falseVal) return "无货";
+            }
+            else if (field.Name.Equals(conv.AutoField, StringComparison.OrdinalIgnoreCase))
+            {
+                if (rawValue == trueVal) return "自动";
+                if (rawValue == falseVal) return "手动";
+            }
+            else if (field.Name.Equals(conv.FaultField, StringComparison.OrdinalIgnoreCase))
+            {
+                if (rawValue == trueVal) return "故障";
+                if (rawValue == falseVal) return "正常";
+            }
+            else if (field.TrueValue.HasValue || field.FalseValue.HasValue)
+            {
+                if (rawValue == trueVal) return "置位/有效";
+                if (rawValue == falseVal) return "复位/无效";
+            }
+        }
+
+        return string.Empty;
+    }
+
+    /// <summary>提取 Modbus 原始报文的基础功能码（自动处理 MBAP 头与异常标志位）。</summary>
+    public static byte? TryGetModbusFunctionCode(ReadOnlySpan<byte> raw, FrameDirection direction)
+    {
+        if (raw.Length == 0)
+        {
+            return null;
+        }
+
+        int pduOffset = FrameLogEntry.HasMbapHeader(raw, direction) ? 7 : 0;
+        return pduOffset < raw.Length ? (byte)(raw[pduOffset] & 0x7F) : null;
+    }
+
+    /// <summary>从 Modbus 请求摘要（如 <c>FC=0x03 addr=10 qty=15</c>）解析起始字节偏移。</summary>
+    public static int? TryParseModbusAddrFromSummary(string? summary)
+    {
+        if (string.IsNullOrWhiteSpace(summary))
+        {
+            return null;
+        }
+
+        int idx = summary.IndexOf("addr=", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        int start = idx + 5;
+        int end = start;
+        while (end < summary.Length && char.IsAsciiDigit(summary[end]))
+        {
+            end++;
+        }
+
+        if (end == start)
+        {
+            return null;
+        }
+
+        return int.TryParse(summary.AsSpan(start, end - start), NumberStyles.None, CultureInfo.InvariantCulture, out int addr)
+            ? addr * 2
+            : null;
+    }
+
+    /// <summary>从 S7 日志摘要（如 <c>[S7] 读取 DB61.0，类型 2，数量 23 应答</c>）解析全部 DB 与字节偏移。</summary>
+    public static IReadOnlyList<(int DbNumber, int ByteOffset)> ParseS7DbAddressesFromSummary(string? summary)
+    {
+        if (string.IsNullOrWhiteSpace(summary))
+        {
+            return [];
+        }
+
+        List<(int, int)> result = [];
+        int searchFrom = 0;
+        while (searchFrom < summary.Length)
+        {
+            int idx = summary.IndexOf("DB", searchFrom, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                break;
+            }
+
+            int dbStart = idx + 2;
+            int dbEnd = dbStart;
+            while (dbEnd < summary.Length && char.IsAsciiDigit(summary[dbEnd]))
+            {
+                dbEnd++;
+            }
+
+            if (dbEnd == dbStart || dbEnd >= summary.Length || summary[dbEnd] != '.')
+            {
+                searchFrom = idx + 2;
+                continue;
+            }
+
+            int offStart = dbEnd + 1;
+            int offEnd = offStart;
+            while (offEnd < summary.Length && char.IsAsciiDigit(summary[offEnd]))
+            {
+                offEnd++;
+            }
+
+            if (offEnd > offStart
+                && int.TryParse(summary.AsSpan(dbStart, dbEnd - dbStart), NumberStyles.None, CultureInfo.InvariantCulture, out int dbNum)
+                && int.TryParse(summary.AsSpan(offStart, offEnd - offStart), NumberStyles.None, CultureInfo.InvariantCulture, out int byteOff))
+            {
+                result.Add((dbNum, byteOff));
+            }
+
+            searchFrom = Math.Max(idx + 2, offEnd);
+        }
+
+        return result;
     }
 }

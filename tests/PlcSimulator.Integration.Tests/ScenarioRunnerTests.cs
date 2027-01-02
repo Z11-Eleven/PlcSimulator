@@ -262,4 +262,57 @@ public class ScenarioRunnerTests
         var bareEmptyReport = new ScenarioRunReport("empty", DateTime.UtcNow, DateTime.UtcNow, 0, []);
         Assert.False(bareEmptyReport.AllPassed);
     }
+
+    [Fact]
+    public async Task ScenarioRunner_AssertLoadedUnloadedManualAutoAndFaultToggleModes_WorkAsExpected()
+    {
+        await using SimulatorHost host = CreateConveyorHost();
+        var runner = new ScenarioRunner();
+
+        // 覆盖：显式开启 / 显式关闭 / 翻转（全局与指定规则），以及有货 / 无货 / 手动 / 自动断言
+        var scenario = new ScenarioDefinition
+        {
+            Name = "断言与故障开关模式验证",
+            Steps =
+            [
+                // 初始状态：1001 无货且自动
+                new ScenarioStep { Action = ScenarioAction.AssertStation, StationNo = "1001", ExpectLoaded = false, ExpectManual = false },
+                // 切手动并上货
+                new ScenarioStep { Action = ScenarioAction.Manual, StationNo = "1001" },
+                new ScenarioStep { Action = ScenarioAction.Load, StationNo = "1001" },
+                new ScenarioStep { Action = ScenarioAction.AssertStation, StationNo = "1001", ExpectLoaded = true, ExpectManual = true },
+                // 恢复自动并清空
+                new ScenarioStep { Action = ScenarioAction.Auto, StationNo = "1001" },
+                new ScenarioStep { Action = ScenarioAction.Clear, StationNo = "1001" },
+                new ScenarioStep { Action = ScenarioAction.AssertStation, StationNo = "1001", ExpectLoaded = false, ExpectManual = false },
+                // 全局故障开关：初始 false → 翻转 true → 显式 false → 显式 true
+                new ScenarioStep { Action = ScenarioAction.FaultToggle, Enabled = null },
+                new ScenarioStep { Action = ScenarioAction.FaultToggle, Enabled = false },
+                new ScenarioStep { Action = ScenarioAction.FaultToggle, Enabled = true },
+                // 指定规则开关：初始 true → 显式 false → 翻转 true
+                new ScenarioStep { Action = ScenarioAction.FaultToggle, RuleName = "rule-delay", Enabled = false },
+                new ScenarioStep { Action = ScenarioAction.FaultToggle, RuleName = "rule-delay", Enabled = null },
+            ],
+        };
+
+        ScenarioRunReport report = await runner.RunAsync(host, scenario);
+        Assert.True(report.AllPassed, report.ToTextReport());
+        Assert.Equal(12, report.PassedCount);
+        Assert.True(host.FaultInjector.GlobalEnabled);
+        Assert.True(host.FaultInjector.Rules[0].RuntimeEnabled);
+
+        // 验证旧 JSON 省略 expectLoaded/expectManual/enabled 字段仍兼容反序列化
+        ScenarioDefinition legacy = ScenarioDefinition.ParseJson("""
+            {
+              "name": "旧版剧本",
+              "steps": [
+                { "action": "faultToggle", "ruleName": "rule-delay" },
+                { "action": "assertStation", "stationNo": "1001" }
+              ]
+            }
+            """);
+        Assert.Null(legacy.Steps[0].Enabled);
+        Assert.Null(legacy.Steps[1].ExpectLoaded);
+        Assert.Null(legacy.Steps[1].ExpectManual);
+    }
 }
