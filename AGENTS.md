@@ -44,7 +44,7 @@ dotnet test PlcSimulator.slnx -c Release --no-build
 
 （若从工作区根目录执行，路径加上 `PlcSimulator/` 前缀。）
 
-当前主线 `0b9a1ef` 基线：**17 个项目 0 警告 0 错误，全套单元测试 456/456 通过**（`Core: 136` / `Protocol.Modbus: 32` / `Import: 40` / `Devices: 138` / `Integration: 110`）。
+当前主线基线（验收完善 Batch 1~3 后）：**17 个项目 0 警告 0 错误，全套单元测试 478/478 通过**（`Core: 139` / `Protocol.Modbus: 32` / `Import: 58` / `Devices: 138` / `Integration: 111`）。
 
 按改动选择配置校验、状态机测试、真实 TCP 冒烟和界面检查。仅修改文档时验证内容、链接和 `git diff --check` 即可。
 界面变更需检查输送机、堆垛机 Socket/S7 模式，并保留截图供审阅。
@@ -242,7 +242,11 @@ Socket 版本同一设备曾以 2000/4000/6000 三行表示，应合并为一台
 | `REQ-P1-03` | `ConveyorSelfTestView.cs`、`SrmSelfTestView.cs` | 内置模拟 WCS 发单面板、可选自动上货/握手清零、堆垛机 Pick→Put 循环与活动循环单步锁 |
 | `REQ-P1-04` | `ConnectionsView.cs`、`EventTimelineView.cs` | 监听端点与在线客户端监视、单条踢断/全断（区分 `manualKick`）、统一事件时间线与跳转报文 |
 | `REQ-P2-01` | `PlcSimulator.App/Workbench/WorkbenchForm.cs`、`WorkbenchDrawerControl.cs` | 轻量单工作台、导航树、左右分屏对照、弹出独立窗口、底部全局抽屉与三主题切换（`Dispose` 幂等解绑 `UiTheme.Changed`） |
-| `REQ-P2-02` | `ScenarioRunner.cs`、`ScenarioRunnerForm.cs`、`LocalControlApiServer.cs` | JSON 测试剧本引擎（含空/null 入口校验）与默认关闭的 `127.0.0.1` 5 端点 HTTP 控制 API |
+| `REQ-P2-02` | `ScenarioRunner.cs`、`ScenarioRunnerForm.cs`、`LocalControlApiServer.cs` | JSON 测试剧本引擎（含空/null 入口校验、双击原地编辑、`assertStation`/`faultToggle` 增强）与默认关闭的 `127.0.0.1` 5 端点 HTTP 控制 API |
+| `SQL-SAFE` | `PlcSimulator.Import/PlcIpUpdateSqlGenerator.cs` | 自动生成 `<配置名>.update-plc-ip.sql`（含回滚注释块），支持链式/互换 IP 重叠 `-- [冲突]` 警示、堆垛机 `equipmentnum` 限定与输送机同原 IP 拆分默认注释化 |
+| `OUT-PATH` | `PlcSimulator.App/ConfigOutputPaths.cs` | 统一默认配置输出目录（`DefaultConfigDirectory`）及回环 SQL 同目录推导 |
+| `UI-ICONS` | `PlcSimulator.App.Shared/UiIcons.cs`、`UiTheme.cs` | 零依赖轻量 GDI+ 品牌图标与 16×16 单色矢量工具栏图标缓存工厂，三套主题禁用态/暗色原生滚动条/`ComboBox`/复选框自绘与 DPI `Scale()` |
+| `FRAME-BIZ` | `PlcSimulator.Core/Frames/FrameInspector.cs`、`SimulatorHost.cs`、`FrameLogView.cs` | 基于 `FieldCodec` + `ProtocolDefinition` 的 S7 DB（含输送机读/写 DB 与堆垛机 DB60/61/70）与 Modbus 寄存器业务字段级解码及位语义展开（严格遵守 `App.Shared` 不引用 `Devices`） |
 
 ## 证据边界与维护提醒
 

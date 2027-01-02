@@ -18,9 +18,11 @@ public sealed class TopologyMapView : UserControl
 
     private readonly ToolStrip _toolStrip = new() { Dock = DockStyle.Top, GripStyle = ToolStripGripStyle.Hidden };
     private readonly ToolStripComboBox _deviceCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160 };
-    private readonly ToolStripButton _fitButton = new("适应全图");
-    private readonly ToolStripButton _zoom100Button = new("100%");
-    private readonly ToolStripLabel _zoomLabel = new("100%");
+    private readonly ToolStripButton _fitButton = new("适应全图") { ToolTipText = "缩放并居中展示全部站台" };
+    private readonly ToolStripButton _zoomOutButton = new("-") { ToolTipText = "缩小", DisplayStyle = ToolStripItemDisplayStyle.ImageAndText };
+    private readonly ToolStripLabel _zoomLabel = new("100%") { AutoSize = false, Width = 46, TextAlign = ContentAlignment.MiddleCenter };
+    private readonly ToolStripButton _zoomInButton = new("+") { ToolTipText = "放大", DisplayStyle = ToolStripItemDisplayStyle.ImageAndText };
+    private readonly ToolStripButton _zoom100Button = new("100%") { ToolTipText = "恢复 100% 实际比例" };
     private readonly ToolStripButton _zonesButton = new("显示分区背景") { CheckOnClick = true, Checked = true };
     private readonly ToolStripButton _detailToggleButton = new("详情栏") { CheckOnClick = true, Checked = true };
     private readonly ToolStripButton _clearHighlightButton = new("清除路径高亮") { Enabled = false };
@@ -196,6 +198,11 @@ public sealed class TopologyMapView : UserControl
         UiTheme.AccentButton(_richLoadButton);
         _legendBar.ApplyTheme();
         _canvas.ApplyTheme();
+        _fitButton.Image = UiIcons.GetToolbarIcon(UiIconKind.FitAll, UiTheme.Colors.Text);
+        _zoomOutButton.Text = string.Empty;
+        _zoomOutButton.Image = UiIcons.GetToolbarIcon(UiIconKind.ZoomOut, UiTheme.Colors.Text);
+        _zoomInButton.Text = string.Empty;
+        _zoomInButton.Image = UiIcons.GetToolbarIcon(UiIconKind.ZoomIn, UiTheme.Colors.Text);
         _zoomLabel.ForeColor = UiTheme.Colors.Muted;
         _infoLabel.ForeColor = !_highlight.IsEmpty ? UiTheme.Colors.Accent : UiTheme.Colors.Muted;
     }
@@ -223,6 +230,8 @@ public sealed class TopologyMapView : UserControl
         };
 
         _fitButton.Click += (_, _) => _canvas.FitAll();
+        _zoomOutButton.Click += (_, _) => _canvas.ZoomOut();
+        _zoomInButton.Click += (_, _) => _canvas.ZoomIn();
         _zoom100Button.Click += (_, _) => _canvas.ResetZoom100();
         _zonesButton.CheckedChanged += (_, _) => _canvas.ShowZones = _zonesButton.Checked;
         _detailToggleButton.CheckedChanged += (_, _) => _split.Panel2Collapsed = !_detailToggleButton.Checked;
@@ -232,8 +241,11 @@ public sealed class TopologyMapView : UserControl
         _toolStrip.Items.Add(_deviceCombo);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_fitButton);
-        _toolStrip.Items.Add(_zoom100Button);
+        _toolStrip.Items.Add(new ToolStripSeparator());
+        _toolStrip.Items.Add(_zoomOutButton);
         _toolStrip.Items.Add(_zoomLabel);
+        _toolStrip.Items.Add(_zoomInButton);
+        _toolStrip.Items.Add(_zoom100Button);
         _toolStrip.Items.Add(new ToolStripSeparator());
         _toolStrip.Items.Add(_zonesButton);
         _toolStrip.Items.Add(_detailToggleButton);
@@ -297,9 +309,9 @@ public sealed class TopologyMapView : UserControl
 
         _detailTitle.Margin = new Padding(0, 0, 0, 6);
         _detailMeta.Margin = new Padding(0, 0, 0, 8);
-        _detailMeta.MaximumSize = new Size(256, 0);
         _detailState.Margin = new Padding(0, 0, 0, 10);
-        _detailState.MaximumSize = new Size(256, 0);
+        _detailCard.Resize += (_, _) => UpdateDetailWrapWidths();
+        UpdateDetailWrapWidths();
         _detailNeighborsTitle.Margin = new Padding(0, 4, 0, 4);
         _neighborsList.Dock = DockStyle.Top;
         _neighborsList.DoubleClick += OnNeighborDoubleClick;
@@ -555,6 +567,13 @@ public sealed class TopologyMapView : UserControl
         _host.Engine.Enqueue(() => action(machine));
     }
 
+    private void UpdateDetailWrapWidths()
+    {
+        int available = Math.Max(140, _detailCard.ClientSize.Width - _detailCard.Padding.Horizontal - 22);
+        _detailMeta.MaximumSize = new Size(available, 0);
+        _detailState.MaximumSize = new Size(available, 0);
+    }
+
     private void OpenRichInjectForSelected()
     {
         ConveyorStationMachine? machine = ResolveSelectedMachine();
@@ -576,13 +595,19 @@ public sealed class TopologyMapView : UserControl
         bool toStationRequiresInteger = !string.IsNullOrWhiteSpace(sem.ToField)
             && protocol.TryGetField("read", sem.ToField, out ProtocolFieldConfig toField)
             && toField.DataType is not FieldKind.Ascii and not FieldKind.Hex;
+        int? maxBarcodeBytes = !string.IsNullOrWhiteSpace(sem.BarcodeField)
+            && protocol.TryGetFieldWithFallback("read", sem.BarcodeField, out ProtocolFieldConfig barcodeField, out _)
+            && barcodeField.EffectiveSizeInBytes > 0
+            ? barcodeField.EffectiveSizeInBytes
+            : null;
 
         using var dialog = new CargoInjectDialog(
             $"站台 {machine.Station.StationNo}",
             choices,
             machine.Snapshot().Barcode,
             taskNumRequiresInteger,
-            toStationRequiresInteger);
+            toStationRequiresInteger,
+            maxBarcodeBytes);
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;

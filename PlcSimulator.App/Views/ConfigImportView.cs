@@ -71,6 +71,13 @@ internal sealed class ConfigImportView : UserControl
     private readonly Button _clearLog = new() { Text = "清空日志", Width = 80, Height = 26 };
     private readonly CardPanel _logCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
     private readonly TextBox _log = new();
+    private readonly Label _logEmptyLabel = new()
+    {
+        Text = "暂无生成日志：选择导入文件并点击「生成配置」后在此显示详细输出",
+        Dock = DockStyle.Fill,
+        TextAlign = ContentAlignment.MiddleCenter,
+        Visible = true,
+    };
 
     // 卡片 1 控件
     private readonly Label _kindLabel = new() { Text = "设备类型", AutoSize = true };
@@ -184,16 +191,23 @@ internal sealed class ConfigImportView : UserControl
 
         _log.Multiline = true;
         _log.ReadOnly = true;
-        _log.ScrollBars = ScrollBars.Both;
+        _log.ScrollBars = ScrollBars.None;
         _log.WordWrap = false;
         _log.Font = UiTheme.MonoFont;
         _log.Dock = DockStyle.Fill;
+        _log.Visible = false;
 
         _browseCsv.Click += OnBrowseCsvClick;
         _browseOutput.Click += OnBrowseOutputClick;
         _refreshPreview.Click += (_, _) => TriggerPreviewNow();
         _generate.Click += OnGenerateClick;
-        _clearLog.Click += (_, _) => _log.Clear();
+        _clearLog.Click += (_, _) =>
+        {
+            _log.Clear();
+            _log.ScrollBars = ScrollBars.None;
+            _log.Visible = false;
+            _logEmptyLabel.Visible = true;
+        };
 
         _kind.SelectedIndexChanged += (_, _) =>
         {
@@ -285,6 +299,7 @@ internal sealed class ConfigImportView : UserControl
         logHeader.Controls.Add(_clearLog);
 
         _logCard.Controls.Add(_log);
+        _logCard.Controls.Add(_logEmptyLabel);
         _logSection.Controls.Add(_logCard);
         _logSection.Controls.Add(logHeader);
 
@@ -344,6 +359,8 @@ internal sealed class ConfigImportView : UserControl
         UiTheme.SectionTitle(_previewTitle);
         UiTheme.SectionTitle(_logTitle);
         UiTheme.MutedLabel(_hint);
+        UiTheme.MutedLabel(_logEmptyLabel);
+        _logEmptyLabel.BackColor = UiTheme.Colors.Surface;
         UiTheme.AccentButton(_generate);
         ApplyPreviewBadgeStyle();
         _log.BorderStyle = BorderStyle.None;
@@ -1072,7 +1089,7 @@ internal sealed class ConfigImportView : UserControl
         return true;
     }
 
-    private void OnGenerateClick(object? sender, EventArgs e)
+    private async void OnGenerateClick(object? sender, EventArgs e)
     {
         string csvPath = _csvPath.Text.Trim();
 
@@ -1111,18 +1128,39 @@ internal sealed class ConfigImportView : UserControl
         }
 
         _generate.Enabled = false;
+        _refreshPreview.Enabled = false;
         LastGeneratedSqlPath = null;
+        string? previousStatus = _previewBadge.Text;
+        SetPreviewDisplay(PreviewStateKind.Running, "生成中…", $"正在后台解析 {Path.GetFileName(csvPath)} 并构建配置…");
+        _generate.Enabled = false;
         Log($"读取 {Path.GetFullPath(csvPath)} …");
 
         try
         {
-            ImportTable table = ImportTable.Load(csvPath);
-            Log($"已读取 {table.Rows.Count} 行。");
+            string fullOutputDir = Path.GetDirectoryName(Path.GetFullPath(outputPath))!;
+            var buildResult = await Task.Run(() =>
+            {
+                ImportTable loadedTable = ImportTable.Load(csvPath);
+                SimulatorConfig built = ConfigBuilder.Build(
+                    loadedTable,
+                    options,
+                    out List<string> buildNotes,
+                    out IReadOnlyList<PlcIpRewriteEntry> buildInitialRewrites);
+                ConfigLoadResult initialValidation = ConfigLoader.Validate(built, fullOutputDir);
+                return (loadedTable.Rows.Count, built, buildNotes, buildInitialRewrites, initialValidation);
+            }).ConfigureAwait(true);
 
-            SimulatorConfig config = ConfigBuilder.Build(table, options, out List<string> notes, out IReadOnlyList<PlcIpRewriteEntry> initialIpRewrites);
-            ConfigLoadResult validation = ConfigLoader.Validate(
-                config,
-                Path.GetDirectoryName(Path.GetFullPath(outputPath)));
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            Log($"已读取 {buildResult.Count} 行。");
+            SimulatorConfig config = buildResult.built;
+            List<string> notes = buildResult.buildNotes;
+            IReadOnlyList<PlcIpRewriteEntry> initialIpRewrites = buildResult.buildInitialRewrites;
+            ConfigLoadResult validation = buildResult.initialValidation;
+
             if (!validation.IsValid)
             {
                 throw new InvalidDataException(string.Join("；", validation.Errors));
@@ -1150,13 +1188,14 @@ internal sealed class ConfigImportView : UserControl
                 if (choice == DialogResult.Cancel)
                 {
                     Log("已取消生成配置。");
+                    SetPreviewDisplay(PreviewStateKind.Warning, previousStatus ?? "已取消", "用户取消本次生成。");
                     return;
                 }
 
                 if (choice == DialogResult.Yes)
                 {
                     loopbackRewrites = LocalNetworkChecker.ReplaceUnbindableWithLoopback(config);
-                    validation = ConfigLoader.Validate(config, Path.GetDirectoryName(Path.GetFullPath(outputPath)));
+                    validation = ConfigLoader.Validate(config, fullOutputDir);
                     if (!validation.IsValid)
                     {
                         throw new InvalidDataException(string.Join("；", validation.Errors));
@@ -1169,7 +1208,7 @@ internal sealed class ConfigImportView : UserControl
             string json = JsonSerializer.Serialize(config, ConfigLoader.SerializerOptions);
 
             // 不带 BOM：ConfigLoader 能读，但别的 JSON 工具对 BOM 支持不一。
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
+            Directory.CreateDirectory(fullOutputDir);
             File.WriteAllText(outputPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
             IReadOnlyList<PlcIpRewriteEntry> finalIpRewrites = PlcIpUpdateSqlGenerator.BuildFinalEntries(
@@ -1205,6 +1244,11 @@ internal sealed class ConfigImportView : UserControl
                     string devices = rewrite.DeviceIds.Count > 0 ? $"（{string.Join("、", rewrite.DeviceIds)}）" : string.Empty;
                     Log($"  {rewrite.OriginalIp} -> {rewrite.NewIp}{devices}");
                 }
+            }
+            else if (!string.IsNullOrWhiteSpace(options.IpOverride))
+            {
+                Log("");
+                Log("已使用手动 IP 覆盖，未触发回环 IP 变更，不生成数据库 PLC IP 更新 SQL。");
             }
 
             Log("");
@@ -1242,6 +1286,11 @@ internal sealed class ConfigImportView : UserControl
                 {
                     Log($"[警告] {line}");
                 }
+                SetPreviewDisplay(PreviewStateKind.Warning, "已生成（含警告）", $"已生成 {Path.GetFileName(outputPath)}，存在本机不可绑定 IP 提醒。");
+            }
+            else
+            {
+                SetPreviewDisplay(PreviewStateKind.Ok, "生成完成", $"已成功生成 {Path.GetFileName(outputPath)}。");
             }
 
             Log("");
@@ -1250,10 +1299,15 @@ internal sealed class ConfigImportView : UserControl
         catch (Exception ex)
         {
             Log($"生成失败：{ex.Message}");
+            SetPreviewDisplay(PreviewStateKind.Error, "生成失败", ex.Message);
         }
         finally
         {
-            _generate.Enabled = _previewState != PreviewStateKind.Error;
+            if (!IsDisposed)
+            {
+                _refreshPreview.Enabled = true;
+                _generate.Enabled = _previewState != PreviewStateKind.Error;
+            }
         }
     }
 
@@ -1279,6 +1333,13 @@ internal sealed class ConfigImportView : UserControl
 
     private void Log(string message)
     {
+        if (!_log.Visible)
+        {
+            _logEmptyLabel.Visible = false;
+            _log.ScrollBars = ScrollBars.Both;
+            _log.Visible = true;
+        }
+
         _log.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
         _log.SelectionStart = _log.TextLength;
         _log.ScrollToCaret();

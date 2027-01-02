@@ -25,6 +25,8 @@ public sealed class TopologyCanvasControl : Control
     private string _lastToolTipText = string.Empty;
     private bool _showZones = true;
     private bool _fittedOnce;
+    private int _lastSnapshotSignature;
+    private int _lastSnapshotCount = -1;
 
     private bool _panning;
     private bool _panDragged;
@@ -110,7 +112,12 @@ public sealed class TopologyCanvasControl : Control
     public void UpdateSnapshots(IReadOnlyDictionary<string, StationSnapshot> snapshots)
     {
         _snapshots = snapshots;
-        if (Visible)
+        int sig = ComputeSnapshotSignature(snapshots);
+        bool changed = snapshots.Count != _lastSnapshotCount || sig != _lastSnapshotSignature;
+        _lastSnapshotCount = snapshots.Count;
+        _lastSnapshotSignature = sig;
+
+        if (Visible && changed)
         {
             if (_hoveredStationNo is not null && !_panning)
             {
@@ -119,6 +126,24 @@ public sealed class TopologyCanvasControl : Control
 
             Invalidate();
         }
+    }
+
+    private static int ComputeSnapshotSignature(IReadOnlyDictionary<string, StationSnapshot> snapshots)
+    {
+        int hash = 17;
+        foreach ((string key, StationSnapshot s) in snapshots)
+        {
+            int item = HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(key),
+                (int)s.State,
+                s.Manual,
+                s.Loaded,
+                s.TaskDisplay,
+                s.Barcode);
+            hash ^= item;
+        }
+
+        return hash;
     }
 
     public void SetHighlight(TopologyHighlightOverlay highlight)
@@ -151,11 +176,32 @@ public sealed class TopologyCanvasControl : Control
             return;
         }
 
-        _viewport.FitBounds(_layout.WorldBounds, ClientSize.Width, ClientSize.Height, padding: 24f);
+        // 四周留出 32px 安全边距，确保 462+ 站台大图精准居中不上下裁切。
+        _viewport.FitBounds(_layout.WorldBounds, ClientSize.Width, ClientSize.Height, padding: 32f);
         _fittedOnce = true;
         _renderer.InvalidateStaticLayer();
         ZoomChanged?.Invoke(this, _viewport.Zoom);
         Invalidate();
+    }
+
+    public void ZoomIn() => ZoomCentered(1.2f);
+
+    public void ZoomOut() => ZoomCentered(1f / 1.2f);
+
+    private void ZoomCentered(float factor)
+    {
+        if (ClientSize.Width <= 10 || ClientSize.Height <= 10)
+        {
+            return;
+        }
+
+        if (_viewport.ZoomAt(ClientSize.Width * 0.5f, ClientSize.Height * 0.5f, factor))
+        {
+            _fittedOnce = true;
+            _renderer.InvalidateStaticLayer();
+            ZoomChanged?.Invoke(this, _viewport.Zoom);
+            Invalidate();
+        }
     }
 
     public void ResetZoom100()

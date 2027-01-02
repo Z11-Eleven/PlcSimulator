@@ -39,6 +39,18 @@ internal sealed class AppSettings
     /// <summary>界面外观主题名称（对应 <c>AppTheme</c> 枚举名）。</summary>
     public string? Theme { get; set; }
 
+    /// <summary>单工作台左侧导航栏是否展开（默认展开）。</summary>
+    public bool WorkbenchNavVisible { get; set; } = true;
+
+    /// <summary>单工作台是否开启左右分屏对照（默认关闭）。</summary>
+    public bool WorkbenchSplitCompare { get; set; }
+
+    /// <summary>单工作台左右分屏比例（0.2～0.8，默认 0.5）。</summary>
+    public double WorkbenchSplitRatio { get; set; } = 0.5;
+
+    /// <summary>单工作台底部全局抽屉是否展开（默认关闭）。</summary>
+    public bool WorkbenchDrawerVisible { get; set; }
+
     public static AppSettings Load() => Load(SettingsFile);
 
     internal static AppSettings Load(string settingsFile)

@@ -54,6 +54,7 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
         Dictionary<string, TopologyNodeLayout> nodeByNo = BuildNodeLookup(state.Layout);
 
         DrawHighlightEdges(graphics, state.Viewport, nodeByNo, state.Highlight);
+        DrawHoverNeighborEdges(graphics, state.Viewport, nodeByNo, state.Layout.Edges, state.HoveredStationNo);
         DrawDynamicNodes(graphics, in state);
     }
 
@@ -177,8 +178,10 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
         Dictionary<string, TopologyNodeLayout> nodeByNo,
         IReadOnlyList<TopologyEdgeLayout> edges)
     {
-        Color edgeColor = UiTheme.Blend(UiTheme.Colors.Muted, UiTheme.Colors.Line, 0.35f);
-        using var pen = new Pen(edgeColor, Math.Clamp(1.4f * viewport.Zoom, 1.0f, 2.2f));
+        // 非路径/未选中边默认降低不透明度（alpha=82），提升大规模产线拓扑可读性。
+        Color baseRgb = UiTheme.Blend(UiTheme.Colors.Muted, UiTheme.Colors.Line, 0.25f);
+        Color edgeColor = Color.FromArgb(82, baseRgb);
+        using var pen = new Pen(edgeColor, Math.Clamp(1.3f * viewport.Zoom, 1.0f, 2.0f));
         using var arrowBrush = new SolidBrush(edgeColor);
 
         HashSet<(string From, string To)> edgeSet = new(edges.Count);
@@ -206,7 +209,57 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
                 pen,
                 arrowBrush,
                 arrowSize: Math.Clamp(6.5f * viewport.Zoom, 4.5f, 9f),
-                lateralOffset: hasReverse ? bidirectionalOffset : 0f);
+                lateralOffset: hasReverse ? bidirectionalOffset : 0f,
+                allowOrthogonal: true);
+        }
+    }
+
+    private static void DrawHoverNeighborEdges(
+        Graphics g,
+        TopologyViewport viewport,
+        Dictionary<string, TopologyNodeLayout> nodeByNo,
+        IReadOnlyList<TopologyEdgeLayout> edges,
+        string? hoveredStationNo)
+    {
+        if (string.IsNullOrEmpty(hoveredStationNo))
+        {
+            return;
+        }
+
+        Color upstreamColor = UiTheme.IsDark ? Color.FromArgb(0x4E, 0xD1, 0xB8) : Color.FromArgb(0x18, 0x8F, 0x7A);
+        Color downstreamColor = UiTheme.Colors.Accent;
+        float stroke = Math.Clamp(2.5f * viewport.Zoom, 1.8f, 3.8f);
+        float arrowSize = Math.Clamp(8.0f * viewport.Zoom, 5.5f, 11.0f);
+
+        using var upPen = new Pen(upstreamColor, stroke);
+        using var upBrush = new SolidBrush(upstreamColor);
+        using var downPen = new Pen(downstreamColor, stroke);
+        using var downBrush = new SolidBrush(downstreamColor);
+
+        foreach (TopologyEdgeLayout edge in edges)
+        {
+            bool isUpstream = string.Equals(edge.ToStationNo, hoveredStationNo, StringComparison.Ordinal);
+            bool isDownstream = string.Equals(edge.FromStationNo, hoveredStationNo, StringComparison.Ordinal);
+            if (!isUpstream && !isDownstream)
+            {
+                continue;
+            }
+
+            if (!nodeByNo.TryGetValue(edge.FromStationNo, out TopologyNodeLayout? from)
+                || !nodeByNo.TryGetValue(edge.ToStationNo, out TopologyNodeLayout? to))
+            {
+                continue;
+            }
+
+            DrawDirectedSegment(
+                g,
+                viewport,
+                from.Bounds,
+                to.Bounds,
+                isUpstream ? upPen : downPen,
+                isUpstream ? upBrush : downBrush,
+                arrowSize,
+                allowOrthogonal: true);
         }
     }
 
@@ -285,6 +338,27 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
             ? new HashSet<string>(state.Highlight.ExpectedPathNodes, StringComparer.Ordinal)
             : null;
 
+        HashSet<string>? upstreamNeighbors = null;
+        HashSet<string>? downstreamNeighbors = null;
+        if (!string.IsNullOrEmpty(state.HoveredStationNo))
+        {
+            upstreamNeighbors = new HashSet<string>(StringComparer.Ordinal);
+            downstreamNeighbors = new HashSet<string>(StringComparer.Ordinal);
+            foreach (TopologyEdgeLayout edge in state.Layout.Edges)
+            {
+                if (string.Equals(edge.ToStationNo, state.HoveredStationNo, StringComparison.Ordinal))
+                {
+                    upstreamNeighbors.Add(edge.FromStationNo);
+                }
+
+                if (string.Equals(edge.FromStationNo, state.HoveredStationNo, StringComparison.Ordinal))
+                {
+                    downstreamNeighbors.Add(edge.ToStationNo);
+                }
+            }
+        }
+        Color upstreamAccent = UiTheme.IsDark ? Color.FromArgb(0x4E, 0xD1, 0xB8) : Color.FromArgb(0x18, 0x8F, 0x7A);
+
         foreach (TopologyNodeLayout node in state.Layout.Nodes)
         {
             TopologyRect s = state.Viewport.WorldToScreen(node.Bounds);
@@ -341,7 +415,17 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
             else if (isHovered)
             {
                 border = p.Accent;
-                borderWidth = 1.9f;
+                borderWidth = 2.2f;
+            }
+            else if (upstreamNeighbors is not null && upstreamNeighbors.Contains(node.StationNo))
+            {
+                border = upstreamAccent;
+                borderWidth = 2.0f;
+            }
+            else if (downstreamNeighbors is not null && downstreamNeighbors.Contains(node.StationNo))
+            {
+                border = p.Accent;
+                borderWidth = 2.0f;
             }
 
             borderPen.Color = border;
@@ -357,20 +441,25 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
                 g.DrawPath(warnOuterPen, outerPath);
             }
 
-            // 右上角有货托盘圆点或手动徽标
+            // 右上角有货微缩托盘圆角矩形图标与圆角手动 M 徽标
             if (hasSnapshot && rect.Width >= 18 && rect.Height >= 14)
             {
                 if (snap.Loaded)
                 {
-                    int dot = Math.Clamp(rect.Height / 5, 5, 9);
-                    Rectangle dotRect = new(rect.Right - dot - 4, rect.Top + 4, dot, dot);
-                    g.FillEllipse(accentDotBrush, dotRect);
+                    int pw = Math.Clamp(rect.Width / 5, 7, 13);
+                    int ph = Math.Clamp(rect.Height / 5, 5, 9);
+                    Rectangle palletRect = new(rect.Right - pw - 4, rect.Top + 4, pw, ph);
+                    using var palletPath = UiTheme.CreateRoundedRect(palletRect, 2);
+                    using var palletBorder = new Pen(p.Surface, 1f);
+                    g.FillPath(accentDotBrush, palletPath);
+                    g.DrawPath(palletBorder, palletPath);
                 }
 
                 if (snap.Manual && rect.Width >= 32 && rect.Height >= 18)
                 {
-                    Rectangle mRect = new(rect.Right - 16, rect.Bottom - 15, 13, 12);
-                    g.FillRectangle(manualBadgeBrush, mRect);
+                    Rectangle mRect = new(rect.Right - 17, rect.Bottom - 16, 14, 13);
+                    using var badgePath = UiTheme.CreateRoundedRect(mRect, 3);
+                    g.FillPath(manualBadgeBrush, badgePath);
                     TextRenderer.DrawText(
                         g,
                         "M",
@@ -465,7 +554,8 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
         Pen pen,
         Brush arrowBrush,
         float arrowSize,
-        float lateralOffset = 0f)
+        float lateralOffset = 0f,
+        bool allowOrthogonal = false)
     {
         TopologyPoint startCenter = viewport.WorldToScreen(new TopologyPoint(fromWorld.CenterX, fromWorld.CenterY));
         TopologyPoint endCenter = viewport.WorldToScreen(new TopologyPoint(toWorld.CenterX, toWorld.CenterY));
@@ -511,10 +601,42 @@ public sealed class GdiTopologyCanvasRenderer : ITopologyCanvasRenderer
             return;
         }
 
-        g.DrawLine(pen, pStart, pEnd);
+        float ux;
+        float uy;
 
-        float ux = segDx / segDist;
-        float uy = segDy / segDist;
+        // 跨区/长边（|dx|>30 && |dy|>30）采用曼哈顿正交折线（L/Z 形）提升可读性。
+        if (allowOrthogonal && MathF.Abs(segDx) > 30f && MathF.Abs(segDy) > 30f)
+        {
+            float midX = (pStart.X + pEnd.X) * 0.5f;
+            float midY = (pStart.Y + pEnd.Y) * 0.5f;
+            PointF[] ortho = MathF.Abs(segDx) >= MathF.Abs(segDy)
+                ? [pStart, new(midX, pStart.Y), new(midX, pEnd.Y), pEnd]
+                : [pStart, new(pStart.X, midY), new(pEnd.X, midY), pEnd];
+
+            g.DrawLines(pen, ortho);
+
+            PointF prev = ortho[^2];
+            float adx = pEnd.X - prev.X;
+            float ady = pEnd.Y - prev.Y;
+            float adist = MathF.Sqrt((adx * adx) + (ady * ady));
+            if (adist > 0.1f)
+            {
+                ux = adx / adist;
+                uy = ady / adist;
+            }
+            else
+            {
+                ux = segDx / segDist;
+                uy = segDy / segDist;
+            }
+        }
+        else
+        {
+            g.DrawLine(pen, pStart, pEnd);
+            ux = segDx / segDist;
+            uy = segDy / segDist;
+        }
+
         PointF tip = pEnd;
         PointF left = new(
             tip.X - (ux * arrowSize) - (uy * arrowSize * 0.45f),

@@ -144,9 +144,71 @@ public sealed class HelpCenter : Form
     {
         var article = _topics.SelectedItem as HelpArticle;
         _title.Text = article?.Title ?? "未找到匹配章节";
-        _body.Text = article?.Body ?? "试试更短的关键词，或按 Esc 清除搜索。";
+        string bodyText = article?.Body ?? "试试更短的关键词，或按 Esc 清除搜索。";
+        RenderStyledBody(bodyText);
         _body.Select(0, 0);
         _body.ScrollToCaret();
+    }
+
+    private void RenderStyledBody(string text)
+    {
+        UiTheme.Palette palette = UiTheme.Colors;
+        _body.SuspendLayout();
+        try
+        {
+            _body.Clear();
+            string[] lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                int start = _body.TextLength;
+                _body.AppendText(line);
+                if (i < lines.Length - 1)
+                {
+                    _body.AppendText(Environment.NewLine);
+                }
+
+                string trimmed = line.TrimStart();
+                bool isStepLine = trimmed.Length >= 3
+                    && char.IsAsciiDigit(trimmed[0])
+                    && (trimmed[1] == '.' || (char.IsAsciiDigit(trimmed[1]) && trimmed[2] == '.'));
+                bool isSubHeading = trimmed.EndsWith('：') && trimmed.Length <= 24;
+
+                _body.Select(start, line.Length);
+                if (isSubHeading)
+                {
+                    _body.SelectionFont = UiTheme.UiFontBold;
+                    _body.SelectionColor = palette.Accent;
+                }
+                else if (isStepLine)
+                {
+                    int dotIdx = line.IndexOf('.');
+                    if (dotIdx > 0 && dotIdx <= 3)
+                    {
+                        _body.Select(start, dotIdx + 1);
+                        _body.SelectionFont = UiTheme.UiFontBold;
+                        _body.SelectionColor = palette.Accent;
+                        _body.Select(start + dotIdx + 1, Math.Max(0, line.Length - dotIdx - 1));
+                        _body.SelectionFont = UiTheme.UiFont;
+                        _body.SelectionColor = palette.Text;
+                    }
+                    else
+                    {
+                        _body.SelectionFont = UiTheme.UiFont;
+                        _body.SelectionColor = palette.Text;
+                    }
+                }
+                else
+                {
+                    _body.SelectionFont = UiTheme.UiFont;
+                    _body.SelectionColor = string.IsNullOrWhiteSpace(trimmed) ? palette.Muted : palette.Text;
+                }
+            }
+        }
+        finally
+        {
+            _body.ResumeLayout();
+        }
     }
 
     private void DrawTopic(object? sender, DrawItemEventArgs e)
@@ -160,11 +222,21 @@ public sealed class HelpCenter : Form
         UiTheme.Palette palette = UiTheme.Colors;
         using var background = new SolidBrush(selected ? palette.Selection : palette.Surface);
         e.Graphics.FillRectangle(background, e.Bounds);
-        Rectangle textBounds = Rectangle.Inflate(e.Bounds, -6, 0);
-        TextRenderer.DrawText(e.Graphics, article.Title, _topics.Font, textBounds,
+
+        if (selected)
+        {
+            using var barBrush = new SolidBrush(palette.Accent);
+            e.Graphics.FillRectangle(barBrush, e.Bounds.X, e.Bounds.Y + 2, 3, Math.Max(4, e.Bounds.Height - 4));
+        }
+
+        Rectangle textBounds = new(e.Bounds.X + 10, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 14), e.Bounds.Height);
+        TextRenderer.DrawText(
+            e.Graphics,
+            article.Title,
+            selected ? UiTheme.UiFontBold : _topics.Font,
+            textBounds,
             selected ? palette.Accent : palette.Text,
             TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        e.DrawFocusRectangle();
     }
 
     private void OnThemeChanged(object? sender, EventArgs e) => ApplyTheme();
@@ -178,6 +250,10 @@ public sealed class HelpCenter : Form
         UiTheme.MutedLabel(_searchLabel);
         UiTheme.MutedLabel(_result);
         _body.BorderStyle = BorderStyle.None;
+        if (_topics.SelectedItem is HelpArticle)
+        {
+            DisplayArticle();
+        }
     }
 
     private void PlaceBeside(Form owner)

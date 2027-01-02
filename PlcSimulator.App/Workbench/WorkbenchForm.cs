@@ -14,6 +14,7 @@ internal sealed class WorkbenchForm : Form
     private const int UiRefreshMs = 300;
 
     private readonly IWorkbenchHost _host;
+    private readonly AppSettings? _settings;
     private readonly System.Windows.Forms.Timer _uiTimer = new();
 
     private readonly ToolStrip _toolStrip = new() { GripStyle = ToolStripGripStyle.Hidden };
@@ -88,11 +89,18 @@ internal sealed class WorkbenchForm : Form
     private bool _outerSplitInitialized;
     private bool _navSplitInitialized;
     private bool _workspaceSplitInitialized;
+    private double _preferredSplitRatio = 0.50;
     private bool _closing;
 
     public WorkbenchForm(IWorkbenchHost host)
+        : this(host, settings: null)
+    {
+    }
+
+    public WorkbenchForm(IWorkbenchHost host, AppSettings? settings)
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
+        _settings = settings;
 
         Text = "PLC 模拟器 — 单工作台";
         Font = UiTheme.UiFont;
@@ -103,6 +111,7 @@ internal sealed class WorkbenchForm : Form
             Math.Min(900, Math.Max(MinimumSize.Height, workArea.Height - 24)));
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = true;
+        UiIcons.ApplyAppIcon(this);
 
         _primaryPane = new WorkbenchPane(isSecondary: false);
         _secondaryPane = new WorkbenchPane(isSecondary: true);
@@ -111,6 +120,14 @@ internal sealed class WorkbenchForm : Form
         BuildNavPanel();
         BuildWorkspacePanes();
         BuildLayout();
+
+        if (_settings is not null)
+        {
+            _preferredSplitRatio = Math.Clamp(_settings.WorkbenchSplitRatio, 0.2, 0.8);
+            SetNavVisible(_settings.WorkbenchNavVisible);
+            SetSplitCompareMode(_settings.WorkbenchSplitCompare);
+            SetDrawerVisible(_settings.WorkbenchDrawerVisible);
+        }
 
         UiTheme.Changed += OnThemeChanged;
         ApplyTheme();
@@ -322,6 +339,18 @@ internal sealed class WorkbenchForm : Form
         _closing = true;
         _uiTimer.Stop();
 
+        if (_settings is not null)
+        {
+            _settings.WorkbenchNavVisible = !_navSplit.Panel1Collapsed;
+            _settings.WorkbenchSplitCompare = !_workspaceSplit.Panel2Collapsed;
+            _settings.WorkbenchDrawerVisible = !_outerSplit.Panel2Collapsed;
+            if (!_workspaceSplit.Panel2Collapsed && _workspaceSplit.Width > 50)
+            {
+                _settings.WorkbenchSplitRatio = Math.Clamp((double)_workspaceSplit.SplitterDistance / _workspaceSplit.Width, 0.2, 0.8);
+            }
+            _settings.Save();
+        }
+
         // 仅回收工作台内嵌的视图（不停任何运行中的后台引擎），回到总览后服务照常运行。
         foreach (EmbeddedEntry entry in _embedded.Values.ToList())
         {
@@ -521,6 +550,15 @@ internal sealed class WorkbenchForm : Form
         };
 
         _drawer.SessionLocateRequested += (_, session) => OpenSessionInPrimary(session);
+        _drawer.EventLocateRequested += (_, args) =>
+        {
+            OpenSessionInPrimary(args.Session);
+            if (_embedded.TryGetValue(args.Session.Path, out EmbeddedEntry? entry))
+            {
+                string status = entry.Window.LocateFrameByTimestamp(args.Timestamp, args.DeviceId);
+                SetStatus(status);
+            }
+        };
         _drawer.CollapseRequested += (_, _) => SetDrawerVisible(false);
     }
 
@@ -569,7 +607,7 @@ internal sealed class WorkbenchForm : Form
 
         if (!_workspaceSplit.Panel2Collapsed)
         {
-            if (UiTheme.ApplySafeSplit(_workspaceSplit, 280, 280, ratio: 0.50, applyRatio: forceRatio || !_workspaceSplitInitialized))
+            if (UiTheme.ApplySafeSplit(_workspaceSplit, 280, 280, ratio: _preferredSplitRatio, applyRatio: forceRatio || !_workspaceSplitInitialized))
             {
                 _workspaceSplitInitialized = true;
             }
@@ -888,6 +926,14 @@ internal sealed class WorkbenchForm : Form
         _primaryPane.ApplyTheme();
         _secondaryPane.ApplyTheme();
         _drawer.ApplyTheme();
+
+        Color iconColor = UiTheme.Colors.Text;
+        _startAllButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Start, iconColor);
+        _stopAllButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Stop, iconColor);
+        _openConfigButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Open, iconColor);
+        _scenarioApiButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Scenario, iconColor);
+        _overviewButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Window, iconColor);
+        _helpButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Help, iconColor);
 
         foreach (ToolStripMenuItem item in _themeMenuItems)
         {

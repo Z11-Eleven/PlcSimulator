@@ -1,15 +1,18 @@
 using System.Globalization;
+using System.Text;
 using PlcSimulator.App.Shared;
 
 namespace PlcSimulator.App.Conveyor;
 
-/// <summary>富信息上货参数弹窗：输入条码（仅 ASCII，支持一键随机生成）、货物类型、任务号与目标站台。</summary>
+/// <summary>富信息上货参数弹窗：输入条码（仅 ASCII，支持一键随机生成与最大字节校验）、货物类型、任务号与目标站台。</summary>
 internal sealed class CargoInjectDialog : Form
 {
     private readonly bool _taskNumRequiresInteger;
     private readonly bool _toStationRequiresInteger;
+    private readonly int? _maxBarcodeBytes;
 
     private readonly TextBox _barcode = new() { PlaceholderText = "仅可打印 ASCII，如 P122610301234（可留空）" };
+    private readonly Label _barcodeCount = new() { AutoSize = true };
     private readonly Button _randomBarcode = new() { Text = "随机生成", Width = 86, Height = 26 };
     private readonly NumericUpDown _goodsType = new() { Minimum = 0, Maximum = 65535, Value = 1 };
     private readonly TextBox _taskCode = new() { PlaceholderText = "可选，留空仅上货等待 WCS 派单" };
@@ -27,10 +30,12 @@ internal sealed class CargoInjectDialog : Form
         IReadOnlyList<string> stationChoices,
         string? initialBarcode = null,
         bool taskNumRequiresInteger = true,
-        bool toStationRequiresInteger = false)
+        bool toStationRequiresInteger = false,
+        int? maxBarcodeBytes = null)
     {
         _taskNumRequiresInteger = taskNumRequiresInteger;
         _toStationRequiresInteger = toStationRequiresInteger;
+        _maxBarcodeBytes = maxBarcodeBytes is > 0 ? maxBarcodeBytes : null;
 
         Text = $"上货（带托盘信息）— {targetTitle}";
         Font = UiTheme.UiFont;
@@ -38,9 +43,12 @@ internal sealed class CargoInjectDialog : Form
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(460, 256);
+        ClientSize = new Size(460, 276);
 
-        _barcode.Text = string.IsNullOrWhiteSpace(initialBarcode) ? GenerateRandomBarcode() : initialBarcode.Trim();
+        string seedBarcode = string.IsNullOrWhiteSpace(initialBarcode) ? GenerateRandomBarcode(_maxBarcodeBytes) : initialBarcode.Trim();
+        _barcode.Text = seedBarcode;
+        _barcode.TextChanged += (_, _) => UpdateBarcodeCounter();
+
         _toStation.Items.Add(string.Empty);
         foreach (string stationNo in stationChoices)
         {
@@ -51,8 +59,31 @@ internal sealed class CargoInjectDialog : Form
         UiTheme.Apply(this);
         UiTheme.MutedLabel(_hint);
         UiTheme.AccentButton(_ok);
+        UpdateBarcodeCounter();
         AcceptButton = _ok;
         CancelButton = _cancel;
+    }
+
+    public static bool ValidateBarcodeBytes(string barcode, int? maxBytes, out string error)
+    {
+        error = string.Empty;
+        if (barcode.Any(static ch => ch is < (char)0x20 or > (char)0x7E))
+        {
+            error = "托盘条码仅支持可打印 ASCII 字符（0x20～0x7E），不允许中文或控制字符，避免协议截断乱码。";
+            return false;
+        }
+
+        if (maxBytes is > 0)
+        {
+            int byteCount = Encoding.UTF8.GetByteCount(barcode);
+            if (byteCount > maxBytes.Value)
+            {
+                error = $"托盘条码长度为 {byteCount} 字节，超出当前协议条码字段上限 {maxBytes.Value} 字节，请缩短后再提交（避免静默截断）。";
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public string Barcode => _barcode.Text.Trim();
@@ -79,9 +110,12 @@ internal sealed class CargoInjectDialog : Form
 
         AddRow("托盘条码", _barcode, y, inputX, inputWidth - 94);
         _randomBarcode.SetBounds(inputX + inputWidth - 86, y - 1, 86, 26);
-        _randomBarcode.Click += (_, _) => _barcode.Text = GenerateRandomBarcode();
+        _randomBarcode.Click += (_, _) => _barcode.Text = GenerateRandomBarcode(_maxBarcodeBytes);
         Controls.Add(_randomBarcode);
-        y += 38;
+        _barcodeCount.Location = new Point(inputX, y + 26);
+        _barcodeCount.Font = UiTheme.SmallFont;
+        Controls.Add(_barcodeCount);
+        y += 48;
 
         AddRow("货物类型", _goodsType, y, inputX, 130);
         y += 38;
@@ -111,14 +145,30 @@ internal sealed class CargoInjectDialog : Form
         ClientSize = new Size(ClientSize.Width, y + _ok.Height + pad);
     }
 
+    private void UpdateBarcodeCounter()
+    {
+        string text = _barcode.Text.Trim();
+        int bytes = Encoding.UTF8.GetByteCount(text);
+        if (_maxBarcodeBytes is int max)
+        {
+            _barcodeCount.Text = $"条码长度：{bytes} / {max} 字节";
+            _barcodeCount.ForeColor = bytes > max ? UiTheme.Colors.Error.Fore : UiTheme.Colors.Muted;
+        }
+        else
+        {
+            _barcodeCount.Text = $"条码长度：{bytes} 字节";
+            _barcodeCount.ForeColor = UiTheme.Colors.Muted;
+        }
+    }
+
     private void OnOkClick(object? sender, EventArgs e)
     {
         string barcode = Barcode;
-        if (barcode.Any(static ch => ch is < (char)0x20 or > (char)0x7E))
+        if (!ValidateBarcodeBytes(barcode, _maxBarcodeBytes, out string barcodeError))
         {
             MessageBox.Show(
                 this,
-                "托盘条码仅支持可打印 ASCII 字符（0x20～0x7E），不允许中文或控制字符，避免协议截断乱码。",
+                barcodeError,
                 "条码格式无效",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
@@ -171,6 +221,14 @@ internal sealed class CargoInjectDialog : Form
         Controls.Add(editor);
     }
 
-    private static string GenerateRandomBarcode()
-        => $"P{DateTime.Now:MMddHHmm}{Random.Shared.Next(1000, 9999)}";
+    private static string GenerateRandomBarcode(int? maxBytes = null)
+    {
+        string full = $"P{DateTime.Now:MMddHHmm}{Random.Shared.Next(1000, 9999)}";
+        if (maxBytes is int max && max > 0 && full.Length > max)
+        {
+            return full[..max];
+        }
+
+        return full;
+    }
 }

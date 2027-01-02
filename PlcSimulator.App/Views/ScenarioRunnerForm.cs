@@ -54,7 +54,7 @@ internal sealed class ScenarioRunnerForm : Form
 
     private readonly Panel _stepEditorBar = new() { Dock = DockStyle.Bottom, Height = 104, Padding = new Padding(8, 6, 8, 6) };
     private readonly ComboBox _actionCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 112 };
-    private readonly TextBox _atMsBox = new() { Width = 62, PlaceholderText = "可空" };
+    private readonly TextBox _atMsBox = new() { Width = 72, PlaceholderText = "时刻(ms)" };
     private readonly TextBox _stationBox = new() { Width = 78, PlaceholderText = "如 1001" };
     private readonly TextBox _barcodeBox = new() { Width = 118, PlaceholderText = "如 PLT-001" };
     private readonly TextBox _taskBox = new() { Width = 76, PlaceholderText = "如 9001" };
@@ -79,7 +79,7 @@ internal sealed class ScenarioRunnerForm : Form
         Dock = DockStyle.Fill,
         Multiline = true,
         ReadOnly = true,
-        ScrollBars = ScrollBars.Both,
+        ScrollBars = ScrollBars.Vertical,
         WordWrap = false,
         BorderStyle = BorderStyle.None,
     };
@@ -126,6 +126,7 @@ internal sealed class ScenarioRunnerForm : Form
         MinimumSize = new Size(920, 620);
         Size = new Size(1160, 760);
         StartPosition = FormStartPosition.CenterParent;
+        UiIcons.ApplyAppIcon(this);
 
         BuildToolbar();
         BuildStepsArea();
@@ -172,7 +173,7 @@ internal sealed class ScenarioRunnerForm : Form
     {
         base.OnLayout(levent);
 
-        if (UiTheme.ApplySafeSplit(_split, 220, 140, ratio: 0.62, applyRatio: !_splitInitialized))
+        if (UiTheme.ApplySafeSplit(_split, 280, 110, ratio: 0.72, applyRatio: !_splitInitialized))
         {
             _splitInitialized = true;
         }

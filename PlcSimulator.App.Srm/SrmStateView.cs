@@ -40,6 +40,8 @@ public sealed class SrmStateView : UserControl
     private List<SrmMachine> _machines = [];
     private string _query = string.Empty;
     private string _activeChip = FilterAll;
+    private int _hoverRow = -1;
+    private int _hoverCol = -1;
 
     public SrmStateView()
     {
@@ -380,7 +382,90 @@ public sealed class SrmStateView : UserControl
         _grid.Columns.Add(new DataGridViewButtonColumn { HeaderText = "复位", FillWeight = 64, MinimumWidth = 72, UseColumnTextForButtonValue = false });
 
         _grid.CellContentClick += OnCellContentClick;
+        _grid.CellPainting += OnButtonCellPainting;
+        _grid.CellMouseEnter += (_, e) =>
+        {
+            if (e.RowIndex >= 0 && e.ColumnIndex is ColumnManual or ColumnFire or ColumnReset)
+            {
+                _hoverRow = e.RowIndex;
+                _hoverCol = e.ColumnIndex;
+                _grid.Cursor = Cursors.Hand;
+                _grid.InvalidateCell(e.ColumnIndex, e.RowIndex);
+            }
+        };
+        _grid.CellMouseLeave += (_, e) =>
+        {
+            if (e.RowIndex == _hoverRow && e.ColumnIndex == _hoverCol)
+            {
+                _hoverRow = -1;
+                _hoverCol = -1;
+                _grid.Cursor = Cursors.Default;
+                if (e.RowIndex >= 0 && e.ColumnIndex >= 0)
+                {
+                    _grid.InvalidateCell(e.ColumnIndex, e.RowIndex);
+                }
+            }
+        };
         _grid.DataError += (_, e) => e.ThrowException = false;
+    }
+
+    private void OnButtonCellPainting(object? sender, DataGridViewCellPaintingEventArgs e)
+    {
+        if (e.RowIndex < 0 || e.ColumnIndex is not (ColumnManual or ColumnFire or ColumnReset) || e.Graphics is null)
+        {
+            return;
+        }
+
+        UiTheme.Palette p = UiTheme.Colors;
+        bool isSelected = (e.State & DataGridViewElementStates.Selected) != 0;
+        bool isHovered = e.RowIndex == _hoverRow && e.ColumnIndex == _hoverCol;
+        bool isDisabled = !_grid.Enabled;
+
+        Color rowBack = isSelected
+            ? p.Selection
+            : (_grid.Rows[e.RowIndex].DefaultCellStyle.BackColor.IsEmpty
+                ? p.Surface
+                : _grid.Rows[e.RowIndex].DefaultCellStyle.BackColor);
+        using (var bg = new SolidBrush(rowBack))
+        {
+            e.Graphics.FillRectangle(bg, e.CellBounds);
+        }
+
+        using (var gridLine = new Pen(p.Line))
+        {
+            e.Graphics.DrawLine(gridLine, e.CellBounds.Left, e.CellBounds.Bottom - 1, e.CellBounds.Right, e.CellBounds.Bottom - 1);
+        }
+
+        Rectangle btnRect = Rectangle.Inflate(e.CellBounds, -5, -4);
+        btnRect.Height = Math.Max(16, btnRect.Height);
+        if (btnRect.Width > 8 && btnRect.Height > 8)
+        {
+            Color btnBack = isDisabled ? p.DisabledBack : (isHovered ? p.Selection : p.Panel);
+            Color btnBorder = isDisabled ? p.Line : (isHovered ? p.Accent : p.Line);
+            Color btnFore = isDisabled ? p.DisabledFore : p.Text;
+
+            var prev = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var path = UiTheme.CreateRoundedRect(btnRect, 4))
+            using (var fill = new SolidBrush(btnBack))
+            using (var border = new Pen(btnBorder))
+            {
+                e.Graphics.FillPath(fill, path);
+                e.Graphics.DrawPath(border, path);
+            }
+            e.Graphics.SmoothingMode = prev;
+
+            string text = e.FormattedValue?.ToString() ?? string.Empty;
+            TextRenderer.DrawText(
+                e.Graphics,
+                text,
+                UiTheme.SmallFont,
+                btnRect,
+                btnFore,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        e.Handled = true;
     }
 
     private void OnCellContentClick(object? sender, DataGridViewCellEventArgs e)

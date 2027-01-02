@@ -45,6 +45,13 @@ public static class UiTheme
     public static Font SmallFont { get; } = new("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
     public static Font MonoFont { get; } = new("Consolas", 9f, FontStyle.Regular);
 
+    /// <summary>按当前控件 DPI（基准 96 DPI）缩放像素值。</summary>
+    public static int Scale(int px, Control? control = null)
+    {
+        float dpi = control is { IsDisposed: false, DeviceDpi: > 0 } ? control.DeviceDpi : 96f;
+        return (int)Math.Round(px * (dpi / 96f));
+    }
+
     public readonly record struct Tone(Color Back, Color Fore)
     {
         public void Apply(DataGridViewCellStyle style)

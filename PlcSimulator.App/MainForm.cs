@@ -107,6 +107,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = true;
         AllowDrop = true;
+        UiIcons.ApplyAppIcon(this);
 
         UiTheme.Select(UiTheme.ParseOrDefault(_settings.Theme));
         _controlApi = new LocalControlApiServer(
@@ -531,7 +532,7 @@ internal sealed class MainForm : Form, IWorkbenchHost
     {
         if (_workbench is null || _workbench.IsDisposed)
         {
-            _workbench = new WorkbenchForm(this);
+            _workbench = new WorkbenchForm(this, _settings);
             _workbench.FormClosed += (_, _) => _workbench = null;
             _workbench.Show();
         }
@@ -880,6 +881,19 @@ internal sealed class MainForm : Form, IWorkbenchHost
         UiTheme.AccentButton(_gettingStartedButton);
         _summaryLabel.ForeColor = UiTheme.Colors.Muted;
 
+        Color iconColor = UiTheme.Colors.Text;
+        _startAllButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Start, iconColor);
+        _stopAllButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Stop, iconColor);
+        _openConfigButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Open, iconColor);
+        _openWindowButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Window, iconColor);
+        _workbenchButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Workbench, iconColor);
+        _closeConfigButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Close, iconColor);
+        _generateConfigButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Generate, iconColor);
+        _manageProtocolsButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Protocol, iconColor);
+        _scenarioApiButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Scenario, iconColor);
+        _helpButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Help, iconColor);
+        _settingsButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Settings, iconColor);
+
         foreach (ToolStripMenuItem item in _themeMenuItems)
         {
             item.Checked = item.Tag is AppTheme theme && theme == UiTheme.Current;
@@ -1119,9 +1133,11 @@ internal sealed class MainForm : Form, IWorkbenchHost
 
         string startFrom = _configs.FirstOrDefault()?.Path
             ?? _settings.OpenConfigPaths.FirstOrDefault(SafeFileExists)
-            ?? Path.Combine("config", "simulator.json");
+            ?? ConfigOutputPaths.DefaultConfigDirectory;
 
-        string? directory = TryGetExistingDirectory(startFrom);
+        string? directory = Directory.Exists(startFrom)
+            ? Path.GetFullPath(startFrom)
+            : TryGetExistingDirectory(startFrom);
         if (!string.IsNullOrEmpty(directory))
         {
             dialog.InitialDirectory = directory;
@@ -1295,6 +1311,11 @@ internal sealed class MainForm : Form, IWorkbenchHost
         if (tableFiles.Length > 0)
         {
             string sourcePath = tableFiles[0];
+            if (tableFiles.Length > 1)
+            {
+                SetStatus($"已拖入 {tableFiles.Length} 个表格文件，仅打开首个：{Path.GetFileName(sourcePath)}");
+            }
+
             string defaultOutput = ConfigOutputPaths.GetDefaultOutputPathForSource(sourcePath);
             OpenConfigGenerator(sourcePath, defaultOutput, autoPreview: true);
         }
@@ -1618,9 +1639,11 @@ internal sealed class MainForm : Form, IWorkbenchHost
 
         string startFrom = _configs.FirstOrDefault()?.Path
             ?? _settings.OpenConfigPaths.FirstOrDefault(SafeFileExists)
-            ?? Path.Combine("config", "simulator.json");
+            ?? ConfigOutputPaths.DefaultConfigDirectory;
 
-        string? directory = TryGetExistingDirectory(startFrom);
+        string? directory = Directory.Exists(startFrom)
+            ? Path.GetFullPath(startFrom)
+            : TryGetExistingDirectory(startFrom);
         if (!string.IsNullOrEmpty(directory))
         {
             dialog.InitialDirectory = directory;

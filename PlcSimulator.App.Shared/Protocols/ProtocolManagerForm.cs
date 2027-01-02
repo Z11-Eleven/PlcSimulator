@@ -109,6 +109,7 @@ public sealed class ProtocolManagerForm : Form
         StartPosition = FormStartPosition.CenterParent;
         Font = UiTheme.UiFont;
         KeyPreview = true;
+        UiIcons.ApplyAppIcon(this);
 
         BuildLayout();
         ApplyTheme();

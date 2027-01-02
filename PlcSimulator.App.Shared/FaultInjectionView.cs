@@ -121,6 +121,7 @@ public sealed class FaultInjectionView : UserControl
 
         _loading = true;
         bool stateChanged = false;
+        FaultInjectionConfig snapshot = _injector.GetConfigSnapshot();
 
         try
         {
@@ -133,9 +134,21 @@ public sealed class FaultInjectionView : UserControl
             for (int i = 0; i < rules.Count; i++)
             {
                 FaultRuleStatus status = rules[i];
+                FaultRuleConfig? config = i < snapshot.Rules.Count ? snapshot.Rules[i] : null;
+                bool exhausted = config is { MaxTimes: > 0 } && status.HitCount >= config.MaxTimes;
+
                 if (_grid.Rows[i].Cells[ColumnEnabled].Value is not bool currentEnabled || currentEnabled != status.RuntimeEnabled)
                 {
                     _grid.Rows[i].Cells[ColumnEnabled].Value = status.RuntimeEnabled;
+                    stateChanged = true;
+                }
+
+                string desiredName = exhausted ? $"{status.Name}（已耗尽）" : status.Name;
+                if (!string.Equals(_grid.Rows[i].Cells[ColumnName].Value?.ToString(), desiredName, StringComparison.Ordinal))
+                {
+                    _grid.Rows[i].Cells[ColumnName].Value = desiredName;
+                    _grid.Rows[i].Cells[ColumnParams].Value = FormatParams(config, exhausted);
+                    ApplyRowExhaustedStyle(_grid.Rows[i], exhausted);
                     stateChanged = true;
                 }
 
@@ -309,13 +322,15 @@ public sealed class FaultInjectionView : UserControl
             {
                 FaultRuleStatus status = statuses[i];
                 FaultRuleConfig? config = i < snapshot.Rules.Count ? snapshot.Rules[i] : null;
-                _grid.Rows.Add(
+                bool exhausted = config is { MaxTimes: > 0 } && status.HitCount >= config.MaxTimes;
+                int rowIdx = _grid.Rows.Add(
                     status.RuntimeEnabled,
-                    status.Name,
+                    exhausted ? $"{status.Name}（已耗尽）" : status.Name,
                     FormatEffect(status.Effect),
                     status.MatchSummary,
-                    FormatParams(config),
+                    FormatParams(config, exhausted),
                     status.HitCount);
+                ApplyRowExhaustedStyle(_grid.Rows[rowIdx], exhausted);
             }
 
             if (_grid.Rows.Count > 0)
@@ -704,7 +719,14 @@ public sealed class FaultInjectionView : UserControl
         _ => effect,
     };
 
-    private static string FormatParams(FaultRuleConfig? config)
+    private static void ApplyRowExhaustedStyle(DataGridViewRow row, bool exhausted)
+    {
+        UiTheme.Palette p = UiTheme.Colors;
+        row.DefaultCellStyle.ForeColor = exhausted ? p.Muted : p.Text;
+        row.Cells[ColumnParams].Style.ForeColor = exhausted ? p.Warning.Fore : p.Text;
+    }
+
+    private static string FormatParams(FaultRuleConfig? config, bool exhausted = false)
     {
         if (config is null)
         {
@@ -730,6 +752,11 @@ public sealed class FaultInjectionView : UserControl
         }
 
         parts.Add(config.MaxTimes > 0 ? $"限 {config.MaxTimes} 次" : "不限次数");
+        if (exhausted)
+        {
+            parts.Add("已耗尽");
+        }
+
         return string.Join(" · ", parts);
     }
 }

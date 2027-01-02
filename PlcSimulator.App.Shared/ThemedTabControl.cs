@@ -25,6 +25,30 @@ public sealed class ThemedTabControl : TabControl
         set => base.BackColor = value;
     }
 
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        UpdateCompactPadding();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UpdateCompactPadding();
+    }
+
+    private void UpdateCompactPadding()
+    {
+        bool compact = Width > 0 && Width < UiTheme.Scale(700, this);
+        Point desired = compact
+            ? new Point(UiTheme.Scale(8, this), UiTheme.Scale(6, this))
+            : new Point(UiTheme.Scale(16, this), UiTheme.Scale(7, this));
+        if (Padding != desired)
+        {
+            Padding = desired;
+        }
+    }
+
     protected override void OnSelectedIndexChanged(EventArgs e)
     {
         base.OnSelectedIndexChanged(e);
@@ -74,6 +98,11 @@ public sealed class ThemedTabControl : TabControl
         for (int i = 0; i < TabCount; i++)
         {
             Rectangle tabRect = GetTabRect(i);
+            if (tabRect.Right < 0 || tabRect.Left > ClientSize.Width)
+            {
+                continue;
+            }
+
             bool selected = i == SelectedIndex;
             bool hovered = !selected && i == _hoverIndex;
 

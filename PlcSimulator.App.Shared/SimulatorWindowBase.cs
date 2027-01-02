@@ -78,6 +78,7 @@ public abstract class SimulatorWindowBase : Form
         Font = UiTheme.UiFont;
         MinimumSize = new Size(920, 600);
         Size = new Size(1240, 800);
+        UiIcons.ApplyAppIcon(this);
 
         // 位置由主窗口给（层叠错开）。用 CenterParent 的话多个子窗口会全部落在主窗口
         // 正中央、完全重叠，同时开两个状态机就只能看见最上面那个。
@@ -135,6 +136,16 @@ public abstract class SimulatorWindowBase : Form
                 return;
             }
         }
+    }
+
+    /// <summary>切换至「报文日志」页签并按时间戳定位到对应报文（供工作台全局时间线跳转联动）。</summary>
+    public string LocateFrameByTimestamp(DateTimeOffset timestamp, string? deviceId = null)
+    {
+        PullFrameLog();
+        SelectTab("报文日志");
+        string status = _frameView.JumpToTimestamp(timestamp, deviceId);
+        SetStatus(status);
+        return status;
     }
 
     protected override void OnLoad(EventArgs e)
@@ -228,6 +239,14 @@ public abstract class SimulatorWindowBase : Form
         UiTheme.Apply(this);
         UiTheme.Banner(_banner, _bannerLabel);
         _pathLabel.ForeColor = UiTheme.Colors.Muted;
+
+        Color iconColor = UiTheme.Colors.Text;
+        _reloadButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Reload, iconColor);
+        _resetButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Reset, iconColor);
+        _stepButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Step, iconColor);
+        _timingOverrideButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Timing, iconColor);
+        _helpButton.Image = UiIcons.GetToolbarIcon(UiIconKind.Help, iconColor);
+
         _connectionsView.ApplyTheme();
         _timelineView.ApplyTheme();
         _frameView.ApplyTheme();
@@ -457,6 +476,7 @@ public abstract class SimulatorWindowBase : Form
         SimulationTimingSnapshot timing = Session.TimingSnapshot;
 
         _startStopButton.Text = running ? "停止" : "启动";
+        _startStopButton.Image = UiIcons.GetToolbarIcon(running ? UiIconKind.Stop : UiIconKind.Start, UiTheme.Colors.Text);
 
         if (!running)
         {
@@ -509,6 +529,7 @@ public abstract class SimulatorWindowBase : Form
         }
 
         _pauseResumeButton.Text = timing.Paused ? "继续" : "暂停";
+        _pauseResumeButton.Image = UiIcons.GetToolbarIcon(timing.Paused ? UiIconKind.Start : UiIconKind.Pause, timing.Paused ? UiTheme.Colors.Warning.Fore : UiTheme.Colors.Text);
         _pauseResumeButton.BackColor = timing.Paused ? UiTheme.Colors.Warning.Back : UiTheme.Colors.Header;
         _pauseResumeButton.ForeColor = timing.Paused ? UiTheme.Colors.Warning.Fore : UiTheme.Colors.Text;
         _stepButton.Enabled = running && timing.Paused;

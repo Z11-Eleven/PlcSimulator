@@ -43,13 +43,13 @@ dotnet test PlcSimulator/PlcSimulator.slnx -c Release --no-build
 
 - **在线连接（`ConnectionsView`）**：上半区展示监听端点与活跃连接数，下半区展示在线客户端连接时长、收发字节/帧数与最近活动时间；支持单条精确踢断（“踢断选中连接”/右键）与“断开全部连接”（记入时间线为「管理员手动踢断」）。
 - **事件时间线（`EventTimelineView`）**：汇总状态流转、堆垛机↔输送机交接、握手超时、故障规则命中、客户端连入/断开与系统启停/倍率事件；支持分类芯片、级别、设备与关键词筛选，双击事件行或点击“定位到报文”可跳转至“报文日志”对应时间戳（必要时自动放宽筛选）。
-- **报文日志（`FrameLogView`）**：支持按设备、方向（`RX →` / `TX ←` 分色）、全协议“仅看写入”、“仅看异常/故障”与关键词防抖搜索组合筛选；支持“暂停捕获”冻结列表与选中行；下分屏详情区左侧提供完整 Hex + ASCII 转储，右侧提供协议字段树状解码，支持一键复制完整 Hex / Hex+ASCII / 摘要及导出当前筛选结果为 CSV。
+- **报文日志（`FrameLogView`）**：支持按设备、方向（`RX →` / `TX ←` 分色）、全协议“仅看写入”、“仅看异常/故障”与关键词防抖搜索组合筛选；支持“暂停捕获”冻结列表与选中行；下分屏详情区左侧提供完整 Hex + ASCII 转储，右侧提供协议字段树状解码（传入设备协议上下文后可展开 S7 DB 与 Modbus 寄存器业务字段及位语义），支持一键复制完整 Hex / Hex+ASCII / 摘要及导出当前筛选结果为 CSV。
 
-命令行也可以校验和运行配置：
+命令行也可以校验和运行配置（以下路径需替换为实际存在的配置文件路径）：
 
 ```powershell
-dotnet run --project PlcSimulator/PlcSimulator.Cli -- check PlcSimulator/config/simulator.json
-dotnet run --project PlcSimulator/PlcSimulator.Cli -- serve --config PlcSimulator/config/simulator.json --log-frames
+dotnet run --project PlcSimulator/PlcSimulator.Cli -- check <实际配置文件.json>
+dotnet run --project PlcSimulator/PlcSimulator.Cli -- serve --config <实际配置文件.json> --log-frames
 ```
 
 `check` 只校验配置，不启动通信。`serve` 启动通信与状态机。
@@ -61,7 +61,13 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- serve --config PlcSimulato
 主窗口点击“配置生成…”（`ConfigImportView`），界面按三张独立卡片组织参数：**1. 数据源与设备类型**、**2. 通信与地址映射**、**3. 仿真时序参数**。
 选定 CSV 或 `.xlsx` 输入文件后，会自动调用只读预检服务（`ImportPreviewAnalyzer`）展示总行数、预计设备/站台数、跳过原因、推荐设备类型以及本机不可绑定 IP 警告，与命令行 `PlcSimulator.Import` 共用同一套解析、生成与校验代码。
 读取 Excel 时使用第一个工作表；旧版 `.xls` 需先转换为 `.xlsx` 或 CSV。
-配置通过校验后才写入输出文件，生成完成后可以立即加载。默认输出路径位于应用程序所在目录下的 `config` 子目录（例如 `PlcSimulator.App\bin\Release\net10.0-windows\config\simulator.generated.json`），目录不存在时会自动创建；如触发回环 IP 更新 SQL，将保存在同一目录下。
+配置通过校验后才写入输出文件，生成完成后可以立即加载。默认输出路径位于应用程序所在目录下的 `config` 子目录（例如 `PlcSimulator.App\bin\Release\net10.0-windows\config\simulator.generated.json`），目录不存在时会自动创建。
+
+#### 数据库 PLC IP 修改 SQL（`<配置名>.update-plc-ip.sql`）
+
+- **触发条件**：当堆垛机勾选“每台使用独立回环 IP”或本机网卡检查弹窗选择将不可绑定 IP 替换为 `127.0.0.x` 且最终发生地址变更时，生成器会在输出配置文件同目录产出 `<配置名>.update-plc-ip.sql`；若手动覆盖 IP 且未触发回环变更，则不生成 SQL。
+- **适用表与列**：输送机对应 `wcs_opcitem`（更新 `userid`）；堆垛机对应 `wcs_equipmentinfo`（同时更新 `ripaddr` 与 `wipaddr`，不修改 `l_addrip` / `r_addrip`）。
+- **安全保护与回滚**：仅落盘供人工核对，**模拟器绝不直连或自动修改数据库**。脚本末尾附带注释块回滚 SQL；检测到同批存在链式/互换 IP 重叠时输出显著 `-- [冲突]` 警示并建议改用临时中转 IP 或按设备条件分步执行；输送机同一原 IP 拆分为多个回环 IP 时默认将 `UPDATE` 注释化，提示人工补齐 `stationno / belong / field1` 条件后再取消注释执行；堆垛机在拆分或重叠且具备编号时按 `equipmentnum` 精准限定。
 
 ### 输送机
 
@@ -159,14 +165,14 @@ S7 中 `value`、`signaltype` 按字节使用，不乘 2；NTI 条码按原始 A
 
 站台的人工操作、任务搬运、完成握手、WCS 写零清空及堆垛机交接复用原有状态机。
 CATL S7 在写入区偏移 2 写入命令字 1 才执行，上报回执后写命令字 0 清除回执。
-报警区按配置提供只读零位图；独立扫码 DB 尚未模拟，站台条码通过读写区传输。
+独立扫码 DB 尚未模拟，站台条码通过读写区传输；输送机站台级报警区默认提供零位图读取（堆垛机报警位图已支持实时注入）。
 
 ## 输送机模拟
 
 输送机窗口提供**点位监视**、**流程状态机**、**产线拓扑**、**路径诊断**、**故障注入**、**模拟 WCS 自测**以及公共的**在线连接**、**事件时间线**、**报文日志**。
 
-- **流程状态机（`StationStateView`）**：顶部提供 KPI 摘要胶囊条（连接数、有货、阻塞、手动、故障；点击故障胶囊直达“故障注入”）与快捷筛选芯片，支持 Ctrl/Shift 多选右键批量操控（批量打手动/恢复自动/清空/复位、富信息上货“上货（带托盘信息）…”）及“一键全部复位”。
-- **产线拓扑（`TopologyMapView`）**：原生 GDI+ 双缓冲 2D 画布，支持按设备筛选、“适应全图”/`100%` 缩放、“显示分区背景”、“详情栏”折叠、双击上下游邻居定位、右键快捷操作（快捷有货/富信息上货/清空/打手动/复位），并与“路径诊断”高亮叠加联动。
+- **流程状态机（`StationStateView`）**：顶部精简为状态筛选栏（含「在线连接」只读徽章、带计数的语义筛选芯片与「故障注入」跳转芯片）+ 搜索与快捷操作栏，行内操作按钮采用圆角留白自绘；支持 Ctrl/Shift 多选右键批量操控（批量打手动/恢复自动/清空/复位、富信息上货“上货（带托盘信息）…”并按协议字段校验条码字节上限）及“一键全部复位”。
+- **产线拓扑（`TopologyMapView`）**：原生 GDI+ 双缓冲 2D 画布，支持按设备筛选、`[适应全图] | [-] [%] [+] [100%]` 步进缩放、跨区/长边曼哈顿正交折线、悬停高亮 1 跳上下游邻居、“显示分区背景”、“详情栏”动态自适应折行、双击邻居定位、右键快捷操作（快捷有货/富信息上货/清空/打手动/复位），并与“路径诊断”高亮叠加联动。
 - **模拟 WCS 自测（`ConveyorSelfTestView`）**：按当前设备协议写入指令区触发逐站搬运，可选“起点无货时自动先上货”与“自动应答完成握手清零”（取消勾选可观察 `Done` 态停留），实时追踪发单记录流转。
 
 ### 执行层与状态
@@ -456,7 +462,7 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimu
 |---|---|---|---|
 | 指令 | `DB60.0` | 26 字节 | 读写 |
 | 状态 | `DB61.0` | 74 字节 | 只读 |
-| 报警 | `DB70.0` | 100 字节 | 只读 |
+| 报警 | `DB70.0` | 100 字节 | 只读（支持模拟器内 `SrmAlarmInjectionView` 注入位图） |
 
 通过 `s7.command/status/alarm` 的 `dbNumber`、`byteOffset` 设置映射地址。
 允许在同一 DB 中使用不重叠区段。业务数据不做字节交换。
@@ -542,5 +548,5 @@ dotnet run --project PlcSimulator/PlcSimulator.Cli -- srm cycle --config PlcSimu
 
 模拟器验证通信与设备状态流转，不模拟机械运动、实际生产或外部业务系统。
 堆垛机可在配置或协议管理器中选择或定制自定义协议，CSV/XLSX 导入的原始 `protocoltype` 过滤仍以已列出的 NTI 数据为主。
-报警区目前以默认零位图或自定义协议字段提供读取。
+堆垛机报警位图已支持通过 `SrmAlarmInjectionView` 实时注入（同步生效于 S7 DB70、Socket 6000 与 Modbus 报警区）；输送机独立扫码 DB 尚未模拟。
 生成后应核对监听地址、动作点与数据长度，并使用 `check` 校验。

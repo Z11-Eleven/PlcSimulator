@@ -31,14 +31,27 @@ public sealed class StationStateView : UserControl
     private const string FilterManual = "manual";
     private const string FilterFault = "fault";
 
-    private const string KpiConnections = "kpi_conn";
-    private const string KpiLoaded = "kpi_loaded";
-    private const string KpiBlocked = "kpi_blocked";
-    private const string KpiManual = "kpi_manual";
-    private const string KpiFault = "kpi_fault";
-
-    private readonly FilterChipBar _kpiBar = new() { SelectionMode = false };
-    private readonly FilterChipBar _filterChips = new() { SelectionMode = true };
+    private readonly Panel _statusFilterBar = new() { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(6, 3, 6, 3) };
+    private readonly Label _connectionsBadge = new()
+    {
+        Text = "在线连接 0",
+        AutoSize = true,
+        Padding = new Padding(8, 4, 8, 4),
+        Margin = new Padding(0, 2, 8, 2),
+        Dock = DockStyle.Left,
+    };
+    private readonly FilterChipBar _filterChips = new() { SelectionMode = true, Dock = DockStyle.Fill };
+    private readonly Button _faultJumpChip = new()
+    {
+        Text = "故障注入 未启用",
+        AutoSize = true,
+        Height = 26,
+        Padding = new Padding(8, 2, 8, 2),
+        Margin = new Padding(8, 2, 0, 2),
+        FlatStyle = FlatStyle.Flat,
+        Dock = DockStyle.Right,
+        Cursor = Cursors.Hand,
+    };
     private readonly DeviceSearchBar _search = new();
     private readonly ToolStripButton _richInjectButton = new("上货(带托盘信息)…")
     {
@@ -62,6 +75,8 @@ public sealed class StationStateView : UserControl
     private List<ConveyorStationMachine> _machines = [];
     private IReadOnlyList<StationSnapshot> _latestSnapshots = [];
     private string _activeChip = FilterAll;
+    private int _hoverRow = -1;
+    private int _hoverCol = -1;
 
     public StationStateView()
     {
@@ -70,11 +85,10 @@ public sealed class StationStateView : UserControl
         BuildContextMenu();
         BuildGrid();
 
-        // Dock Z-order：Fill 先加，Top 后加（最后加的位于最上方）。
+        // Dock Z-order：精简为 3 层（状态筛选栏 + 搜索操作栏 + 表格）
         Controls.Add(_grid);
-        Controls.Add(_filterChips);
         Controls.Add(_search);
-        Controls.Add(_kpiBar);
+        Controls.Add(_statusFilterBar);
     }
 
     /// <summary>用户点击顶部「故障注入」KPI 胶囊时触发，供父窗口切至故障注入页。</summary>
@@ -185,8 +199,11 @@ public sealed class StationStateView : UserControl
     public void ApplyTheme()
     {
         UiTheme.Apply(this);
-        _kpiBar.ApplyTheme();
+        _statusFilterBar.BackColor = UiTheme.Colors.Panel;
         _filterChips.ApplyTheme();
+        _connectionsBadge.Font = UiTheme.SmallFont;
+        _faultJumpChip.Font = UiTheme.SmallFont;
+        _faultJumpChip.FlatAppearance.BorderSize = 1;
         if (_engine is not null)
         {
             Update(_engine.Snapshots());
@@ -197,16 +214,15 @@ public sealed class StationStateView : UserControl
 
     private void BuildKpiAndFilterBars()
     {
-        _kpiBar.AddChip(KpiConnections, "在线连接 0", ChipToneKind.Neutral, "当前活跃客户端 TCP 连接总数", clickable: false);
-        _kpiBar.AddChip(KpiLoaded, "有货/作业 0", ChipToneKind.Active, "点击筛选有货或作业中的站台");
-        _kpiBar.AddChip(KpiBlocked, "等待下游 0", ChipToneKind.Neutral, "点击筛选处于等待下游堵塞的站台");
-        _kpiBar.AddChip(KpiManual, "手动 0", ChipToneKind.Neutral, "点击筛选处于手动状态的站台");
-        _kpiBar.AddChip(KpiFault, "故障注入 未启用", ChipToneKind.Neutral, "点击切换到「故障注入」页签");
-        _kpiBar.ChipClicked += OnKpiChipClicked;
+        _connectionsBadge.Font = UiTheme.SmallFont;
+        _connectionsBadge.TextAlign = ContentAlignment.MiddleCenter;
+        _faultJumpChip.Font = UiTheme.SmallFont;
+        _faultJumpChip.FlatAppearance.BorderSize = 1;
+        _faultJumpChip.Click += (_, _) => FaultKpiClicked?.Invoke(this, EventArgs.Empty);
 
         _filterChips.AddChip(FilterAll, "全部", ChipToneKind.Neutral);
-        _filterChips.AddChip(FilterActive, "有货或作业中", ChipToneKind.Active);
-        _filterChips.AddChip(FilterBlocked, "堵塞(等下游)", ChipToneKind.Warning);
+        _filterChips.AddChip(FilterActive, "有货/作业", ChipToneKind.Active);
+        _filterChips.AddChip(FilterBlocked, "等待下游", ChipToneKind.Warning);
         _filterChips.AddChip(FilterManual, "手动", ChipToneKind.Warning);
         _filterChips.AddChip(FilterFault, "故障", ChipToneKind.Error);
         _filterChips.SelectionChanged += (_, key) =>
@@ -214,6 +230,15 @@ public sealed class StationStateView : UserControl
             _activeChip = key;
             ApplyFilter(resetCursor: true);
         };
+
+        var connHost = new Panel { Dock = DockStyle.Left, AutoSize = true, Padding = new Padding(0, 3, 8, 2) };
+        connHost.Controls.Add(_connectionsBadge);
+        var faultHost = new Panel { Dock = DockStyle.Right, AutoSize = true, Padding = new Padding(8, 3, 0, 2) };
+        faultHost.Controls.Add(_faultJumpChip);
+
+        _statusFilterBar.Controls.Add(_filterChips);
+        _statusFilterBar.Controls.Add(connHost);
+        _statusFilterBar.Controls.Add(faultHost);
 
         _search.Items.Add(new ToolStripSeparator());
         _search.Items.Add(_richInjectButton);
@@ -257,25 +282,6 @@ public sealed class StationStateView : UserControl
         };
     }
 
-    private void OnKpiChipClicked(object? sender, string key)
-    {
-        switch (key)
-        {
-            case KpiLoaded:
-                _filterChips.SelectChip(FilterActive);
-                break;
-            case KpiBlocked:
-                _filterChips.SelectChip(FilterBlocked);
-                break;
-            case KpiManual:
-                _filterChips.SelectChip(FilterManual);
-                break;
-            case KpiFault:
-                FaultKpiClicked?.Invoke(this, EventArgs.Empty);
-                break;
-        }
-    }
-
     private void UpdateKpisAndChips(int total, int loadedOrBusy, int blocked, int manual, int fault)
     {
         int connections = _host?.ActiveConnectionCount ?? 0;
@@ -286,34 +292,22 @@ public sealed class StationStateView : UserControl
         int faultHits = rules.Sum(static r => r.HitCount);
         bool faultActive = globalEnabled && activeRules > 0;
 
+        UiTheme.Palette p = UiTheme.Colors;
+        _connectionsBadge.Text = $"在线连接 {connections}";
+        _connectionsBadge.BackColor = connections > 0 ? p.Ready.Back : p.Surface;
+        _connectionsBadge.ForeColor = connections > 0 ? p.Ready.Fore : p.Muted;
+
         string faultText = faultActive
             ? $"故障注入 {activeRules}规则 · 命中{faultHits}"
             : (rules.Count > 0 ? "故障注入 已暂停" : "故障注入 未启用");
-
-        _kpiBar.UpdateChip(
-            KpiConnections,
-            $"在线连接 {connections}",
-            connections > 0 ? ChipToneKind.Ready : ChipToneKind.Neutral);
-        _kpiBar.UpdateChip(
-            KpiLoaded,
-            $"有货/作业 {loadedOrBusy}",
-            loadedOrBusy > 0 ? ChipToneKind.Active : ChipToneKind.Neutral);
-        _kpiBar.UpdateChip(
-            KpiBlocked,
-            $"等待下游 {blocked}",
-            blocked > 0 ? ChipToneKind.Warning : ChipToneKind.Neutral);
-        _kpiBar.UpdateChip(
-            KpiManual,
-            $"手动 {manual}",
-            manual > 0 ? ChipToneKind.Warning : ChipToneKind.Neutral);
-        _kpiBar.UpdateChip(
-            KpiFault,
-            faultText,
-            faultActive ? ChipToneKind.Error : ChipToneKind.Neutral);
+        _faultJumpChip.Text = faultText;
+        _faultJumpChip.BackColor = faultActive ? p.Error.Back : p.Surface;
+        _faultJumpChip.ForeColor = faultActive ? p.Error.Fore : p.Muted;
+        _faultJumpChip.FlatAppearance.BorderColor = faultActive ? UiTheme.Blend(p.Error.Fore, p.Line, 0.55f) : p.Line;
 
         _filterChips.UpdateChip(FilterAll, $"全部 ({total})");
-        _filterChips.UpdateChip(FilterActive, $"有货或作业中 ({loadedOrBusy})");
-        _filterChips.UpdateChip(FilterBlocked, $"堵塞(等下游) ({blocked})");
+        _filterChips.UpdateChip(FilterActive, $"有货/作业 ({loadedOrBusy})");
+        _filterChips.UpdateChip(FilterBlocked, $"等待下游 ({blocked})");
         _filterChips.UpdateChip(FilterManual, $"手动 ({manual})");
         _filterChips.UpdateChip(FilterFault, $"故障 ({fault})");
     }
@@ -450,10 +444,93 @@ public sealed class StationStateView : UserControl
 
         _grid.CellContentClick += OnCellContentClick;
         _grid.CellMouseDown += OnCellMouseDown;
+        _grid.CellPainting += OnButtonCellPainting;
+        _grid.CellMouseEnter += (_, e) =>
+        {
+            if (e.RowIndex >= 0 && e.ColumnIndex is ColumnInject or ColumnManual or ColumnReset)
+            {
+                _hoverRow = e.RowIndex;
+                _hoverCol = e.ColumnIndex;
+                _grid.Cursor = Cursors.Hand;
+                _grid.InvalidateCell(e.ColumnIndex, e.RowIndex);
+            }
+        };
+        _grid.CellMouseLeave += (_, e) =>
+        {
+            if (e.RowIndex == _hoverRow && e.ColumnIndex == _hoverCol)
+            {
+                _hoverRow = -1;
+                _hoverCol = -1;
+                _grid.Cursor = Cursors.Default;
+                if (e.RowIndex >= 0 && e.ColumnIndex >= 0)
+                {
+                    _grid.InvalidateCell(e.ColumnIndex, e.RowIndex);
+                }
+            }
+        };
         _grid.Columns[ColumnInject].CellTemplate!.ToolTipText = "有货：快捷注入模拟货物（右键或工具栏可带托盘信息上货）。清空：取消本站搬运。";
         _grid.Columns[ColumnManual].CellTemplate!.ToolTipText = "暂停或恢复本站机械动作。手动时暂停接货。";
         _grid.Columns[ColumnReset].CellTemplate!.ToolTipText = "按配置初值重建本站状态，包括手动／自动模式。";
         _grid.DataError += (_, e) => e.ThrowException = false;
+    }
+
+    private void OnButtonCellPainting(object? sender, DataGridViewCellPaintingEventArgs e)
+    {
+        if (e.RowIndex < 0 || e.ColumnIndex is not (ColumnInject or ColumnManual or ColumnReset) || e.Graphics is null)
+        {
+            return;
+        }
+
+        UiTheme.Palette p = UiTheme.Colors;
+        bool isSelected = (e.State & DataGridViewElementStates.Selected) != 0;
+        bool isHovered = e.RowIndex == _hoverRow && e.ColumnIndex == _hoverCol;
+        bool isDisabled = !_grid.Enabled;
+
+        Color rowBack = isSelected
+            ? p.Selection
+            : (_grid.Rows[e.RowIndex].DefaultCellStyle.BackColor.IsEmpty
+                ? p.Surface
+                : _grid.Rows[e.RowIndex].DefaultCellStyle.BackColor);
+        using (var bg = new SolidBrush(rowBack))
+        {
+            e.Graphics.FillRectangle(bg, e.CellBounds);
+        }
+
+        using (var gridLine = new Pen(p.Line))
+        {
+            e.Graphics.DrawLine(gridLine, e.CellBounds.Left, e.CellBounds.Bottom - 1, e.CellBounds.Right, e.CellBounds.Bottom - 1);
+        }
+
+        Rectangle btnRect = Rectangle.Inflate(e.CellBounds, -5, -4);
+        btnRect.Height = Math.Max(16, btnRect.Height);
+        if (btnRect.Width > 8 && btnRect.Height > 8)
+        {
+            Color btnBack = isDisabled ? p.DisabledBack : (isHovered ? p.Selection : p.Panel);
+            Color btnBorder = isDisabled ? p.Line : (isHovered ? p.Accent : p.Line);
+            Color btnFore = isDisabled ? p.DisabledFore : p.Text;
+
+            var prev = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var path = UiTheme.CreateRoundedRect(btnRect, 4))
+            using (var fill = new SolidBrush(btnBack))
+            using (var border = new Pen(btnBorder))
+            {
+                e.Graphics.FillPath(fill, path);
+                e.Graphics.DrawPath(border, path);
+            }
+            e.Graphics.SmoothingMode = prev;
+
+            string text = e.FormattedValue?.ToString() ?? string.Empty;
+            TextRenderer.DrawText(
+                e.Graphics,
+                text,
+                UiTheme.SmallFont,
+                btnRect,
+                btnFore,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        e.Handled = true;
     }
 
     private void OnCellMouseDown(object? sender, DataGridViewCellMouseEventArgs e)
@@ -560,10 +637,11 @@ public sealed class StationStateView : UserControl
 
         bool taskRequiresInt = targets.All(static m => IsIntegerField(m.Station.Device.ProtocolDefinition, m.Station.Device.ProtocolDefinition.ConveyorSemantics?.TaskNumField));
         bool toRequiresInt = targets.All(static m => IsIntegerField(m.Station.Device.ProtocolDefinition, m.Station.Device.ProtocolDefinition.ConveyorSemantics?.ToField));
+        int? maxBarcodeBytes = ResolveMinBarcodeMaxBytes(targets);
 
         string? initialBarcode = targets.Count == 1 ? targets[0].Snapshot().Barcode : null;
 
-        using var dialog = new CargoInjectDialog(title, stationChoices, initialBarcode, taskRequiresInt, toRequiresInt);
+        using var dialog = new CargoInjectDialog(title, stationChoices, initialBarcode, taskRequiresInt, toRequiresInt, maxBarcodeBytes);
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;
@@ -589,12 +667,30 @@ public sealed class StationStateView : UserControl
             MessageBox.Show(
                 this,
                 applied > 0
-                    ? $"已对 {applied} 个站台执行上货；另有 {busyCount} 个站台正在作业中，已跳过以免中断在途任务。"
+                    ? $"已提交 {applied} 个站台的上货指令；另有 {busyCount} 个站台正在作业中，已跳过以免中断在途任务。"
                     : $"选中的 {busyCount} 个站台均正在作业中，已跳过上货。",
                 "批量上货提示",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
         }
+    }
+
+    private static int? ResolveMinBarcodeMaxBytes(IReadOnlyList<ConveyorStationMachine> targets)
+    {
+        int? min = null;
+        foreach (ConveyorStationMachine m in targets)
+        {
+            ProtocolDefinition protocol = m.Station.Device.ProtocolDefinition;
+            string? barcodeFieldName = protocol.ConveyorSemantics?.BarcodeField;
+            if (!string.IsNullOrWhiteSpace(barcodeFieldName)
+                && protocol.TryGetFieldWithFallback("read", barcodeFieldName, out ProtocolFieldConfig field, out _)
+                && field.EffectiveSizeInBytes > 0)
+            {
+                min = min.HasValue ? Math.Min(min.Value, field.EffectiveSizeInBytes) : field.EffectiveSizeInBytes;
+            }
+        }
+
+        return min;
     }
 
     private static bool IsIntegerField(ProtocolDefinition protocol, string? fieldName)

@@ -10,12 +10,16 @@ namespace PlcSimulator.App.Shared.Protocols;
 /// </summary>
 public sealed class ByteLayoutGridControl : UserControl
 {
-    private const int BytesPerRow = 16;
-    private const int CellWidth = 72;
-    private const int CellHeight = 58;
-    private const int CellGap = 5;
-    private const int PaddingPx = 12;
-    private const int RowHeaderWidth = 52;
+    private const int DefaultBytesPerRow = 16;
+    private const int BaseCellWidth = 72;
+    private const int MinCompactCellWidth = 60;
+    private const int CellHeight = 60;
+    private const int CellGap = 4;
+    private const int PaddingPx = 10;
+    private const int RowHeaderWidth = 48;
+
+    private int _effectiveBytesPerRow = DefaultBytesPerRow;
+    private int _effectiveCellWidth = BaseCellWidth;
 
     private static readonly Color[] LightFieldPalette =
     [
@@ -117,6 +121,12 @@ public sealed class ByteLayoutGridControl : UserControl
         Invalidate();
     }
 
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        UpdateScrollBounds();
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
@@ -136,11 +146,14 @@ public sealed class ByteLayoutGridControl : UserControl
             return;
         }
 
+        RecalculateMetrics();
         g.TranslateTransform(AutoScrollPosition.X, AutoScrollPosition.Y);
 
-        int rows = (_cells.Count + BytesPerRow - 1) / BytesPerRow;
-        using var headerFont = new Font(Font.FontFamily, 7.8f, FontStyle.Bold);
-        using var bitFont = new Font("Consolas", 6.8f, FontStyle.Regular);
+        int bytesPerRow = _effectiveBytesPerRow;
+        int cellWidth = _effectiveCellWidth;
+        int rows = (_cells.Count + bytesPerRow - 1) / bytesPerRow;
+        using var headerFont = new Font(UiTheme.UiFont.FontFamily, 8.5f, FontStyle.Bold);
+        using var bitFont = new Font("Consolas", 7.5f, FontStyle.Regular);
         using var viewPen = new Pen(palette.Muted, 1f) { DashStyle = DashStyle.Dash };
         using var normalPen = new Pen(palette.Line, 1f);
         using var conflictPen = new Pen(palette.Error.Fore, 2f);
@@ -149,8 +162,8 @@ public sealed class ByteLayoutGridControl : UserControl
         for (int row = 0; row < rows; row++)
         {
             int y = PaddingPx + row * (CellHeight + CellGap);
-            int rowStart = row * BytesPerRow;
-            Rectangle rowLabelRect = new(PaddingPx, y, RowHeaderWidth - 6, CellHeight);
+            int rowStart = row * bytesPerRow;
+            Rectangle rowLabelRect = new(PaddingPx, y, RowHeaderWidth - 4, CellHeight);
             TextRenderer.DrawText(
                 g,
                 $"B{rowStart}+",
@@ -159,7 +172,7 @@ public sealed class ByteLayoutGridControl : UserControl
                 palette.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
 
-            for (int col = 0; col < BytesPerRow; col++)
+            for (int col = 0; col < bytesPerRow; col++)
             {
                 int index = rowStart + col;
                 if (index >= _cells.Count)
@@ -168,8 +181,8 @@ public sealed class ByteLayoutGridControl : UserControl
                 }
 
                 ByteOccupancyCell cell = _cells[index];
-                int x = PaddingPx + RowHeaderWidth + col * (CellWidth + CellGap);
-                Rectangle rect = new(x, y, CellWidth, CellHeight);
+                int x = PaddingPx + RowHeaderWidth + col * (cellWidth + CellGap);
+                Rectangle rect = new(x, y, cellWidth, CellHeight);
 
                 DrawCell(g, cell, rect, palette, headerFont, bitFont, normalPen, viewPen, conflictPen, accentPen);
             }
@@ -455,6 +468,31 @@ public sealed class ByteLayoutGridControl : UserControl
         return sb.ToString().TrimEnd();
     }
 
+    private void RecalculateMetrics()
+    {
+        int available = Math.Max(0, ClientSize.Width - PaddingPx * 2 - RowHeaderWidth - 8);
+        if (available <= 0)
+        {
+            _effectiveBytesPerRow = DefaultBytesPerRow;
+            _effectiveCellWidth = BaseCellWidth;
+            return;
+        }
+
+        int fit16 = (available - (DefaultBytesPerRow - 1) * CellGap) / DefaultBytesPerRow;
+        if (fit16 >= MinCompactCellWidth)
+        {
+            // 在 1280px 的协议管理窗体下自适应压缩列宽，确保 B0~B15 单行完整展示不截断。
+            _effectiveBytesPerRow = DefaultBytesPerRow;
+            _effectiveCellWidth = Math.Min(BaseCellWidth, fit16);
+        }
+        else
+        {
+            int perRow = Math.Max(4, (available + CellGap) / (MinCompactCellWidth + CellGap));
+            _effectiveBytesPerRow = Math.Min(DefaultBytesPerRow, perRow);
+            _effectiveCellWidth = Math.Clamp((available - (_effectiveBytesPerRow - 1) * CellGap) / _effectiveBytesPerRow, MinCompactCellWidth, BaseCellWidth);
+        }
+    }
+
     private void UpdateScrollBounds()
     {
         if (_cells.Count == 0)
@@ -463,8 +501,9 @@ public sealed class ByteLayoutGridControl : UserControl
             return;
         }
 
-        int rows = (_cells.Count + BytesPerRow - 1) / BytesPerRow;
-        int totalWidth = PaddingPx * 2 + RowHeaderWidth + BytesPerRow * (CellWidth + CellGap);
+        RecalculateMetrics();
+        int rows = (_cells.Count + _effectiveBytesPerRow - 1) / _effectiveBytesPerRow;
+        int totalWidth = PaddingPx * 2 + RowHeaderWidth + _effectiveBytesPerRow * (_effectiveCellWidth + CellGap);
         int totalHeight = PaddingPx * 2 + rows * (CellHeight + CellGap);
         AutoScrollMinSize = new Size(totalWidth, totalHeight);
     }
@@ -479,17 +518,17 @@ public sealed class ByteLayoutGridControl : UserControl
             return -1;
         }
 
-        int colStep = CellWidth + CellGap;
+        int colStep = _effectiveCellWidth + CellGap;
         int rowStep = CellHeight + CellGap;
         int col = x / colStep;
         int row = y / rowStep;
 
-        if (col < 0 || col >= BytesPerRow || x % colStep >= CellWidth || y % rowStep >= CellHeight)
+        if (col < 0 || col >= _effectiveBytesPerRow || x % colStep >= _effectiveCellWidth || y % rowStep >= CellHeight)
         {
             return -1;
         }
 
-        int index = row * BytesPerRow + col;
+        int index = row * _effectiveBytesPerRow + col;
         return index >= 0 && index < _cells.Count ? index : -1;
     }
 }

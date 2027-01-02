@@ -29,7 +29,7 @@ internal sealed class WorkbenchDrawerControl : UserControl
     private readonly Label _titleLabel = new() { Text = "全局日志与运行摘要", Dock = DockStyle.Left, AutoSize = true, Padding = new Padding(0, 4, 12, 0) };
     private readonly Label _kpiLabel = new() { Dock = DockStyle.Left, AutoSize = true, Padding = new Padding(0, 5, 12, 0) };
     private readonly ComboBox _sessionFilter = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 170, Dock = DockStyle.Right };
-    private readonly Button _clearButton = new() { Text = "清空流水", Dock = DockStyle.Right, Width = 78 };
+    private readonly Button _clearButton = new() { Text = "清空流水", Dock = DockStyle.Right, Width = 84 };
     private readonly Button _collapseButton = new() { Text = "收起", Dock = DockStyle.Right, Width = 60 };
 
     private readonly ThemedTabControl _tabs = new() { Dock = DockStyle.Fill };
@@ -41,7 +41,9 @@ internal sealed class WorkbenchDrawerControl : UserControl
     private readonly EventTimelineView _globalTimelineView = new();
     private readonly List<AggregatedEntry> _allEntries = [];
     private readonly List<AggregatedEntry> _visibleEntries = [];
+    private readonly Dictionary<string, SimulatorSession> _sessionsByName = new(StringComparer.OrdinalIgnoreCase);
     private bool _updatingFilter;
+    private AggregatedEntry? _selectedEntry;
 
     public WorkbenchDrawerControl()
     {
@@ -57,6 +59,9 @@ internal sealed class WorkbenchDrawerControl : UserControl
 
     /// <summary>用户双击流水行时触发，定位到对应会话工作页。</summary>
     public event EventHandler<SimulatorSession>? SessionLocateRequested;
+
+    /// <summary>用户在全局事件时间线双击或点击定位时触发，跳转对应会话并定位到报文。</summary>
+    public event EventHandler<(SimulatorSession Session, DateTimeOffset Timestamp, string? DeviceId)>? EventLocateRequested;
 
     /// <summary>用户点击抽屉右上角「收起」按钮时触发。</summary>
     public event EventHandler? CollapseRequested;
@@ -79,6 +84,11 @@ internal sealed class WorkbenchDrawerControl : UserControl
     public void SyncSessions(IReadOnlyList<SimulatorSession> sessions)
     {
         HashSet<string> alive = new(sessions.Select(static s => s.Path), StringComparer.OrdinalIgnoreCase);
+        _sessionsByName.Clear();
+        foreach (SimulatorSession s in sessions)
+        {
+            _sessionsByName[s.DisplayName] = s;
+        }
         foreach (string key in _cursors.Keys.Where(k => !alive.Contains(k)).ToList())
         {
             _cursors.Remove(key);
@@ -216,8 +226,23 @@ internal sealed class WorkbenchDrawerControl : UserControl
 
         _clearButton.Click += (_, _) =>
         {
-            _allEntries.Clear();
-            RebuildVisibleGrid();
+            if (_tabs.SelectedIndex == 1)
+            {
+                _globalEventLog.Clear();
+                _globalTimelineView.PullEvents();
+            }
+            else
+            {
+                _allEntries.Clear();
+                _selectedEntry = null;
+                RebuildVisibleGrid();
+            }
+        };
+
+        _tabs.SelectedIndexChanged += (_, _) =>
+        {
+            _clearButton.Text = _tabs.SelectedIndex == 1 ? "清空时间线" : "清空流水";
+            _sessionFilter.Enabled = _tabs.SelectedIndex != 1;
         };
 
         _collapseButton.Click += (_, _) => CollapseRequested?.Invoke(this, EventArgs.Empty);
@@ -237,6 +262,7 @@ internal sealed class WorkbenchDrawerControl : UserControl
     private void BuildTabs()
     {
         _grid.Dock = DockStyle.Fill;
+        _grid.VirtualMode = true;
         _grid.AllowUserToAddRows = false;
         _grid.AllowUserToDeleteRows = false;
         _grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
@@ -245,14 +271,24 @@ internal sealed class WorkbenchDrawerControl : UserControl
         _grid.ReadOnly = true;
         _grid.RowHeadersVisible = false;
 
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "时间", FillWeight = 78 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "会话", FillWeight = 110 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 86 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "方向", FillWeight = 48 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "协议", FillWeight = 62 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "报文摘要（双击定位对应会话）", FillWeight = 320 });
-        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "耗时(ms)", FillWeight = 62 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "时间", FillWeight = 78, MinimumWidth = 92 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "会话", FillWeight = 110, MinimumWidth = 110 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "设备", FillWeight = 86, MinimumWidth = 84 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "方向", FillWeight = 48, MinimumWidth = 48 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "协议", FillWeight = 62, MinimumWidth = 56 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "报文摘要（双击定位对应会话）", FillWeight = 320, MinimumWidth = 160 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "耗时(ms)", FillWeight = 62, MinimumWidth = 68 });
         _grid.DataError += (_, e) => e.ThrowException = false;
+        _grid.CellValueNeeded += OnGridCellValueNeeded;
+        _grid.CellFormatting += OnGridCellFormatting;
+        _grid.SelectionChanged += (_, _) =>
+        {
+            if (_grid.SelectedRows.Count > 0)
+            {
+                int idx = _grid.SelectedRows[0].Index;
+                _selectedEntry = idx >= 0 && idx < _visibleEntries.Count ? _visibleEntries[idx] : null;
+            }
+        };
         _grid.CellDoubleClick += OnGridDoubleClick;
 
         var summaryPage = new TabPage("全局实时流水") { Padding = new Padding(2) };
@@ -260,7 +296,78 @@ internal sealed class WorkbenchDrawerControl : UserControl
         _tabs.TabPages.Add(summaryPage);
 
         _globalTimelineView.Bind(_globalEventLog);
+        _globalTimelineView.EventActivated += OnGlobalTimelineEventActivated;
         RegisterExtensionTab("全局事件时间线", _globalTimelineView);
+    }
+
+    private void OnGlobalTimelineEventActivated(DateTimeOffset timestamp, string? deviceTag)
+    {
+        SimulatorSession? targetSession = null;
+        string? rawDeviceId = deviceTag;
+
+        if (!string.IsNullOrWhiteSpace(deviceTag))
+        {
+            int slash = deviceTag.IndexOf('/');
+            if (slash > 0)
+            {
+                string sessionName = deviceTag[..slash];
+                rawDeviceId = deviceTag[(slash + 1)..];
+                _sessionsByName.TryGetValue(sessionName, out targetSession);
+            }
+            else if (_sessionsByName.TryGetValue(deviceTag, out SimulatorSession? exactSession))
+            {
+                targetSession = exactSession;
+                rawDeviceId = null;
+            }
+        }
+
+        targetSession ??= _allEntries.LastOrDefault().Session ?? _sessionsByName.Values.FirstOrDefault();
+        if (targetSession is not null)
+        {
+            EventLocateRequested?.Invoke(this, (targetSession, timestamp, rawDeviceId));
+        }
+    }
+
+    private void OnGridCellValueNeeded(object? sender, DataGridViewCellValueEventArgs e)
+    {
+        if (e.RowIndex < 0 || e.RowIndex >= _visibleEntries.Count)
+        {
+            return;
+        }
+
+        AggregatedEntry item = _visibleEntries[e.RowIndex];
+        FrameLogEntry entry = item.Entry;
+        e.Value = e.ColumnIndex switch
+        {
+            ColTime => entry.Timestamp.ToLocalTime().ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture),
+            ColSession => item.Session.DisplayName,
+            ColDevice => entry.DeviceId,
+            ColDirection => entry.Direction == FrameDirection.Sent ? "TX" : "RX",
+            ColProtocol => entry.ProtocolTag,
+            ColSummary => entry.Summary,
+            ColElapsed => entry.LatencyMs > 0 ? entry.LatencyMs.ToString("F1", CultureInfo.InvariantCulture) : string.Empty,
+            _ => null,
+        };
+    }
+
+    private void OnGridCellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)
+    {
+        if (e.RowIndex < 0 || e.RowIndex >= _visibleEntries.Count || e.CellStyle is null)
+        {
+            return;
+        }
+
+        FrameLogEntry entry = _visibleEntries[e.RowIndex].Entry;
+        if (entry.IsFaultOrError)
+        {
+            UiTheme.Colors.Error.Apply(e.CellStyle);
+        }
+        else if (e.ColumnIndex == ColDirection)
+        {
+            e.CellStyle.ForeColor = entry.Direction == FrameDirection.Sent
+                ? UiTheme.Colors.Ready.Fore
+                : UiTheme.Colors.Active.Fore;
+        }
     }
 
     private void OnGridDoubleClick(object? sender, DataGridViewCellEventArgs e)
@@ -280,6 +387,7 @@ internal sealed class WorkbenchDrawerControl : UserControl
             return;
         }
 
+        AggregatedEntry? prevSelection = _selectedEntry;
         string? filterName = _sessionFilter.SelectedIndex > 0 ? _sessionFilter.SelectedItem as string : null;
         _visibleEntries.Clear();
 
@@ -296,53 +404,19 @@ internal sealed class WorkbenchDrawerControl : UserControl
             _visibleEntries.Add(item);
         }
 
-        _grid.SuspendLayout();
-        try
+        _grid.RowCount = _visibleEntries.Count;
+        if (prevSelection is { } prev)
         {
-            while (_grid.Rows.Count > _visibleEntries.Count)
+            int idx = _visibleEntries.FindIndex(x =>
+                ReferenceEquals(x.Session, prev.Session) && Equals(x.Entry, prev.Entry));
+            if (idx >= 0 && idx < _grid.RowCount)
             {
-                _grid.Rows.RemoveAt(_grid.Rows.Count - 1);
-            }
-
-            while (_grid.Rows.Count < _visibleEntries.Count)
-            {
-                _grid.Rows.Add();
-            }
-
-            for (int i = 0; i < _visibleEntries.Count; i++)
-            {
-                AggregatedEntry item = _visibleEntries[i];
-                FrameLogEntry entry = item.Entry;
-                DataGridViewRow row = _grid.Rows[i];
-
-                row.Cells[ColTime].Value = entry.Timestamp.ToLocalTime().ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
-                row.Cells[ColSession].Value = item.Session.DisplayName;
-                row.Cells[ColDevice].Value = entry.DeviceId;
-                row.Cells[ColDirection].Value = entry.Direction == FrameDirection.Sent ? "TX" : "RX";
-                row.Cells[ColProtocol].Value = entry.ProtocolTag;
-                row.Cells[ColSummary].Value = entry.Summary;
-                row.Cells[ColElapsed].Value = entry.LatencyMs > 0
-                    ? entry.LatencyMs.ToString("F1", CultureInfo.InvariantCulture)
-                    : string.Empty;
-
-                if (entry.IsFaultOrError)
-                {
-                    UiTheme.Colors.Error.Apply(row.DefaultCellStyle);
-                }
-                else
-                {
-                    row.DefaultCellStyle.BackColor = UiTheme.Colors.Surface;
-                    row.DefaultCellStyle.ForeColor = UiTheme.Colors.Text;
-                    row.Cells[ColDirection].Style.ForeColor = entry.Direction == FrameDirection.Sent
-                        ? UiTheme.Colors.Ready.Fore
-                        : UiTheme.Colors.Active.Fore;
-                }
+                _grid.ClearSelection();
+                _grid.Rows[idx].Selected = true;
             }
         }
-        finally
-        {
-            _grid.ResumeLayout();
-        }
+
+        _grid.Invalidate();
     }
 
     private readonly record struct AggregatedEntry(SimulatorSession Session, FrameLogEntry Entry);

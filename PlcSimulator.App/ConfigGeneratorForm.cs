@@ -24,6 +24,7 @@ internal sealed class ConfigGeneratorForm : Form
         Size = new Size(1000, 760);
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
+        UiIcons.ApplyAppIcon(this);
 
         _view.Dock = DockStyle.Fill;
         _view.PrefillPaths(csvPath, outputPath, autoDetectDeviceKind: autoPreview);

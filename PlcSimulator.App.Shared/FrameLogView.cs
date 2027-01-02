@@ -57,10 +57,24 @@ public sealed class FrameLogView : UserControl
     private readonly CardPanel _hexCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
     private readonly Label _hexHeader = new() { Text = "完整 Hex + ASCII", Dock = DockStyle.Top, Height = 24, Padding = new Padding(8, 4, 8, 0) };
     private readonly TextBox _hexDumpBox = new();
+    private readonly Label _hexEmptyLabel = new()
+    {
+        Text = "未选中报文：在上方列表单击任意一行查看完整 Hex + ASCII 转储",
+        Dock = DockStyle.Fill,
+        TextAlign = ContentAlignment.MiddleCenter,
+        Visible = true,
+    };
 
     private readonly CardPanel _treeCard = new() { Dock = DockStyle.Fill, Padding = new Padding(1) };
     private readonly Label _treeHeader = new() { Text = "协议字段解码", Dock = DockStyle.Top, Height = 24, Padding = new Padding(8, 4, 8, 0) };
     private readonly TreeView _decodeTree = new();
+    private readonly Label _treeEmptyLabel = new()
+    {
+        Text = "未选中报文：选中后展开协议头与 S7/Modbus 业务字段解码",
+        Dock = DockStyle.Fill,
+        TextAlign = ContentAlignment.MiddleCenter,
+        Visible = true,
+    };
 
     private readonly System.Windows.Forms.Timer _keywordDebounce = new() { Interval = 220 };
 
@@ -253,11 +267,15 @@ public sealed class FrameLogView : UserControl
         _hexDumpBox.BorderStyle = BorderStyle.None;
         _hexDumpBox.BackColor = UiTheme.Colors.Surface;
         _hexDumpBox.ForeColor = UiTheme.Colors.Text;
+        UiTheme.MutedLabel(_hexEmptyLabel);
+        _hexEmptyLabel.BackColor = UiTheme.Colors.Surface;
 
         _decodeTree.BorderStyle = BorderStyle.None;
         _decodeTree.BackColor = UiTheme.Colors.Surface;
         _decodeTree.ForeColor = UiTheme.Colors.Text;
         _decodeTree.LineColor = UiTheme.Colors.Line;
+        UiTheme.MutedLabel(_treeEmptyLabel);
+        _treeEmptyLabel.BackColor = UiTheme.Colors.Surface;
 
         _detailTitleLabel.ForeColor = UiTheme.Colors.Muted;
         _statsLabel.ForeColor = _paused ? UiTheme.Colors.Warning.Fore : UiTheme.Colors.Muted;
@@ -529,10 +547,12 @@ public sealed class FrameLogView : UserControl
         _hexDumpBox.Multiline = true;
         _hexDumpBox.ReadOnly = true;
         _hexDumpBox.WordWrap = false;
-        _hexDumpBox.ScrollBars = ScrollBars.Both;
+        _hexDumpBox.ScrollBars = ScrollBars.None;
         _hexDumpBox.Font = UiTheme.MonoFont;
+        _hexDumpBox.Visible = false;
 
         _hexCard.Controls.Add(_hexDumpBox);
+        _hexCard.Controls.Add(_hexEmptyLabel);
         _hexCard.Controls.Add(_hexHeader);
 
         _decodeTree.Dock = DockStyle.Fill;
@@ -542,8 +562,10 @@ public sealed class FrameLogView : UserControl
         _decodeTree.FullRowSelect = true;
         _decodeTree.HideSelection = false;
         _decodeTree.Font = UiTheme.UiFont;
+        _decodeTree.Visible = false;
 
         _treeCard.Controls.Add(_decodeTree);
+        _treeCard.Controls.Add(_treeEmptyLabel);
         _treeCard.Controls.Add(_treeHeader);
 
         _detailSplit.Panel1.Controls.Add(_hexCard);
@@ -792,11 +814,16 @@ public sealed class FrameLogView : UserControl
         _copyDumpButton.Enabled = hasRaw;
         _copySummaryButton.Enabled = true;
 
+        _hexEmptyLabel.Visible = false;
+        _hexDumpBox.Visible = true;
+        _hexDumpBox.ScrollBars = hasRaw ? ScrollBars.Both : ScrollBars.None;
         _hexDumpBox.Text = hasRaw
             ? HexFormat.FormatDump(entry.Raw)
             : "（此条报文没有原始字节记录；若需抓包请确认配置中 server.recordRawFrames 为 true）";
         _hexDumpBox.SelectionStart = 0;
 
+        _treeEmptyLabel.Visible = false;
+        _decodeTree.Visible = true;
         FrameDecodeContext? context = ResolveDecodeContextForEntry(in entry);
         IReadOnlyList<FrameDecodeNode> nodes = FrameInspector.Decode(in entry, context);
         _decodeTree.BeginUpdate();
@@ -948,7 +975,12 @@ public sealed class FrameLogView : UserControl
         _copyDumpButton.Enabled = false;
         _copySummaryButton.Enabled = false;
         _hexDumpBox.Clear();
+        _hexDumpBox.ScrollBars = ScrollBars.None;
+        _hexDumpBox.Visible = false;
+        _hexEmptyLabel.Visible = true;
         _decodeTree.Nodes.Clear();
+        _decodeTree.Visible = false;
+        _treeEmptyLabel.Visible = true;
     }
 
     private static TreeNode BuildTreeNode(FrameDecodeNode node)
